@@ -96,6 +96,31 @@ curl -i -X POST http://localhost:8080/api/auth/logout \
   -H "Authorization: Bearer $TOKEN_STUDENT"
 ```
 
+## Catalogue public
+
+Une fois connecté (ou sans token, l'endpoint étant public), consulter le catalogue :
+
+```bash
+curl -s http://localhost:8080/api/rooms
+```
+
+Réponse attendue (exemple) :
+
+```json
+[
+  {
+    "id": "...",
+    "code": "A101",
+    "name": "Amphi A",
+    "building": "Sciences",
+    "capacity": 30,
+    "equipment": [{ "id": "...", "name": "Projecteur" }]
+  }
+]
+```
+
+Les salles désactivées sont absentes de cette liste. Un catalogue vide est `[]`.
+
 ## Sécurité
 
 - Aucun mot de passe réel n'est stocké dans le dépôt.

@@ -1,5 +1,6 @@
 package com.example.demo.controller;
 
+import com.example.demo.dto.RoomCatalogueResponse;
 import com.example.demo.dto.RoomRequest;
 import com.example.demo.dto.RoomResponse;
 import com.example.demo.service.RoomService;
@@ -27,8 +28,8 @@ public class RoomController {
     }
 
     @GetMapping
-    public List<RoomResponse> findAll() {
-        return service.findAll();
+    public List<RoomCatalogueResponse> findCatalogue() {
+        return service.findCatalogue();
     }
 
     @GetMapping("/{id}")

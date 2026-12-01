@@ -100,11 +100,13 @@ Les collections retournent des tableaux JSON sans pagination.
 | Ressource | Liste — GET | Détail — GET | Création — POST | Modification — PUT | Suppression — DELETE |
 | --- | --- | --- | --- | --- | --- |
 | Équipements | `/api/equipment` | `/api/equipment/{id}` | `/api/equipment` | `/api/equipment/{id}` | `/api/equipment/{id}` |
-| Salles | `/api/rooms` | `/api/rooms/{id}` | `/api/rooms` | `/api/rooms/{id}` | `/api/rooms/{id}` |
+| Salles | `/api/rooms` (catalogue public : actives uniquement) | `/api/rooms/{id}` | `/api/rooms` | `/api/rooms/{id}` | `/api/rooms/{id}` |
 | Utilisateurs | `/api/users` | `/api/users/{id}` | `/api/users` | `/api/users/{id}` | `/api/users/{id}` |
 | Réservations | `/api/reservations` | `/api/reservations/{id}` | `/api/reservations` | `/api/reservations/{id}` | `/api/reservations/{id}` |
 
 `{id}` est un **UUID**.
+
+Le catalogue public `GET /api/rooms` retourne uniquement les salles actives, triées par bâtiment puis code, avec `id`, `code`, `name`, `building`, `capacity` et `equipment` (`id`, `name`). Une salle désactivée est absente de cette liste mais reste accessible via `GET /api/rooms/{id}` pour l'administration. Un catalogue vide est un tableau JSON `[]`.
 
 | Statut HTTP | Signification |
 | --- | --- |
