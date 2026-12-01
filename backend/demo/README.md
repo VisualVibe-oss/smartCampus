@@ -2,7 +2,7 @@
 
 API Spring Boot du projet SmartCampus : gestion des équipements, des salles et des réservations. Les contrôleurs échangent des DTO, les services portent les règles métier et les transactions, les repositories assurent la persistance.
 
-Cette version pédagogique n'a pas encore d'authentification : les endpoints sont accessibles directement. Les mots de passe sont hachés avec BCrypt et ne sont jamais retournés, même sous forme de hash.
+L'API implémente l'authentification par jeton Bearer (session opaque côté serveur) et un contrôle d'accès par rôles (RBAC). Les règles `/api/admin/**` sont appliquées par Spring Security ; l'interface ne constitue jamais une protection suffisante. Les mots de passe sont hachés avec BCrypt et ne sont jamais retournés, même sous forme de hash.
 
 Le modèle de données est conforme au **Rapport technique SmartCampus v1.0** : identifiants **UUID**, réservations d'une **durée fixe de 7 jours**, statuts `CONFIRMED`/`CANCELLED`/`REVOKED` et révocation administrative.
 
@@ -85,6 +85,13 @@ docker compose logs -f api
 ```
 
 `compose.yaml` démarre **PostgreSQL 17** (initialisé avec `backend/demo/docs/schema.sql`) et l'**API** exposée sur `http://localhost:8080`. Le service `api` attend que PostgreSQL soit `healthy`.
+
+## Comptes de démonstration
+
+Des comptes de test `STUDENT`, `STAFF` et `ADMIN` peuvent être initialisés au démarrage (opt-in). Aucun mot de passe réel n'est commité ; les mots de passe de démo sont configurables par variables d'environnement.
+
+- Activation : profil `demo` ou `SMARTCAMPUS_DEMO_SEED=true`.
+- Détail, variables et scénario de démonstration : [`docs/demo-comptes.md`](docs/demo-comptes.md).
 
 ## Endpoints
 
