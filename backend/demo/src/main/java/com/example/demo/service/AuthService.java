@@ -64,11 +64,11 @@ public class AuthService {
                 .orElseThrow(() -> new UnauthorizedException(INVALID_CREDENTIALS));
 
         if (request.password().getBytes(StandardCharsets.UTF_8).length > 72
-                || !passwordEncoder.matches(request.password(), user.getPassword())) {
+                || !passwordEncoder.matches(request.password(), user.getPasswordHash())) {
             throw new UnauthorizedException(INVALID_CREDENTIALS);
         }
 
-        if (!user.isEnabled()) {
+        if (!user.isActive()) {
             throw new ForbiddenException(DISABLED_ACCOUNT);
         }
 
@@ -90,6 +90,10 @@ public class AuthService {
         return toResponse(session.getUser());
     }
 
+    public User authenticateBearerToken(String bearerToken) {
+        return findActiveSession(bearerToken).getUser();
+    }
+
     @Transactional
     public void logout(String bearerToken) {
         AuthSession session = findActiveSession(bearerToken);
@@ -104,7 +108,7 @@ public class AuthService {
         AuthSession session = sessionRepository
                 .findByTokenHashAndExpiresAtAfter(hashToken(bearerToken.trim()), Instant.now())
                 .orElseThrow(() -> new UnauthorizedException(INVALID_SESSION));
-        if (!session.getUser().isEnabled()) {
+        if (!session.getUser().isActive()) {
             throw new ForbiddenException(DISABLED_ACCOUNT);
         }
         return session;
@@ -153,6 +157,6 @@ public class AuthService {
 
     private UserResponse toResponse(User user) {
         return new UserResponse(user.getId(), user.getEmail(), user.getFullName(), user.getRole(),
-                user.isEnabled(), user.getCreatedAt());
+                user.isActive(), user.getCreatedAt());
     }
 }
