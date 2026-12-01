@@ -7,6 +7,7 @@ import com.example.demo.repository.UserRepository;
 import com.jayway.jsonpath.JsonPath;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -37,8 +38,11 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @ActiveProfiles("test")
 class DemoApplicationTests {
 
-    private static final String FUTURE_START = "2026-12-01T09:00:00Z";
-    private static final String FUTURE_END = "2026-12-08T09:00:00Z";
+    private static final Instant FUTURE_START_INSTANT = Instant.now().plus(Duration.ofDays(30))
+            .truncatedTo(ChronoUnit.SECONDS);
+    private static final Instant FUTURE_END_INSTANT = FUTURE_START_INSTANT.plus(Duration.ofDays(7));
+    private static final String FUTURE_START = FUTURE_START_INSTANT.toString();
+    private static final String FUTURE_END = FUTURE_END_INSTANT.toString();
 
     @Autowired MockMvc mvc;
     @Autowired EquipmentRepository equipmentRepository;
@@ -69,6 +73,13 @@ class DemoApplicationTests {
                 .andExpect(jsonPath("$.equipmentIds[0]").value(equipmentId))
                 .andExpect(jsonPath("$.equipment").doesNotExist())
                 .andExpect(jsonPath("$.description").doesNotExist());
+        mvc.perform(get("/api/rooms"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].code").value("A101"))
+                .andExpect(jsonPath("$[0].name").value("A101"))
+                .andExpect(jsonPath("$[0].building").value("Sciences"))
+                .andExpect(jsonPath("$[0].capacity").value(30))
+                .andExpect(jsonPath("$[0].equipment[0].name").value("Projecteur"));
         mvc.perform(get("/api/users/{id}", userId))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.active").value(true))
                 .andExpect(jsonPath("$.createdAt").isString())
@@ -78,7 +89,7 @@ class DemoApplicationTests {
                 .andExpect(status().isOk()).andExpect(jsonPath("$.roomId").value(roomId))
                 .andExpect(jsonPath("$.userId").value(userId))
                 .andExpect(jsonPath("$.status").value("CONFIRMED"))
-                .andExpect(jsonPath("$.startAt").value("2026-12-01T09:00:00Z"))
+                .andExpect(jsonPath("$.startAt").value(FUTURE_START))
                 .andExpect(jsonPath("$.endAt").value(FUTURE_END))
                 .andExpect(jsonPath("$.createdAt").isString())
                 .andExpect(jsonPath("$.room").doesNotExist())
@@ -126,11 +137,10 @@ class DemoApplicationTests {
         createReservation(roomId, userId);
 
         postJson("/api/reservations", reservationJson(roomId, otherUserId,
-                "2026-12-05T09:00:00Z", ""))
+                FUTURE_START_INSTANT.plus(Duration.ofDays(4)).toString(), ""))
                 .andExpect(status().isConflict());
 
-        postJson("/api/reservations", reservationJson(roomId, otherUserId,
-                "2026-12-08T09:00:00Z", ""))
+        postJson("/api/reservations", reservationJson(roomId, otherUserId, FUTURE_END, ""))
                 .andExpect(status().isCreated());
     }
 

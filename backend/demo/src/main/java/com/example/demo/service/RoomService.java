@@ -1,5 +1,7 @@
 package com.example.demo.service;
 
+import com.example.demo.dto.EquipmentSummary;
+import com.example.demo.dto.RoomCatalogueResponse;
 import com.example.demo.dto.RoomRequest;
 import com.example.demo.dto.RoomResponse;
 import com.example.demo.entity.Equipment;
@@ -31,8 +33,10 @@ public class RoomService {
         this.reservationRepository = reservationRepository;
     }
 
-    public List<RoomResponse> findAll() {
-        return roomRepository.findAll().stream().map(this::toResponse).toList();
+    public List<RoomCatalogueResponse> findCatalogue() {
+        return roomRepository.findAllByActiveTrueOrderByBuildingAscCodeAsc().stream()
+                .map(this::toCatalogueResponse)
+                .toList();
     }
 
     public RoomResponse findById(UUID id) {
@@ -91,6 +95,15 @@ public class RoomService {
         }
         room.getEquipment().clear();
         room.getEquipment().addAll(equipment);
+    }
+
+    private RoomCatalogueResponse toCatalogueResponse(Room room) {
+        List<EquipmentSummary> equipment = room.getEquipment().stream()
+                .sorted((left, right) -> left.getName().compareToIgnoreCase(right.getName()))
+                .map(item -> new EquipmentSummary(item.getId(), item.getName()))
+                .toList();
+        return new RoomCatalogueResponse(room.getId(), room.getCode(), room.getName(), room.getBuilding(),
+                room.getCapacity(), equipment);
     }
 
     private RoomResponse toResponse(Room room) {

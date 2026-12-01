@@ -1,0 +1,93 @@
+package com.example.demo;
+
+import com.example.demo.repository.EquipmentRepository;
+import com.example.demo.repository.ReservationRepository;
+import com.example.demo.repository.RoomRepository;
+import com.example.demo.repository.UserRepository;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.http.MediaType;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.web.servlet.MockMvc;
+
+import static org.hamcrest.Matchers.hasSize;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+@SpringBootTest(properties = {
+        "spring.datasource.url=jdbc:h2:mem:smartcampus-catalogue-test;DB_CLOSE_DELAY=-1",
+        "spring.datasource.username=sa",
+        "spring.datasource.password="
+})
+@AutoConfigureMockMvc
+@ActiveProfiles("test")
+class RoomCatalogueTests {
+
+    @Autowired MockMvc mvc;
+    @Autowired RoomRepository roomRepository;
+    @Autowired EquipmentRepository equipmentRepository;
+    @Autowired ReservationRepository reservationRepository;
+    @Autowired UserRepository userRepository;
+
+    @BeforeEach
+    void resetDatabase() {
+        reservationRepository.deleteAll();
+        roomRepository.deleteAll();
+        equipmentRepository.deleteAll();
+        userRepository.deleteAll();
+    }
+
+    @Test
+    void catalogueListsOnlyActiveRoomsWithCodeNameBuildingCapacityAndEquipment() throws Exception {
+        String equipmentId = createEquipment("Projecteur");
+        createRoom("A101", "Amphi A", "Sciences", 30, true, equipmentId);
+        createRoom("B202", "Salle B", "Lettres", 20, true, null);
+        createRoom("C303", "Salle fermée", "Sciences", 10, false, null);
+
+        mvc.perform(get("/api/rooms"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(2)))
+                .andExpect(jsonPath("$[?(@.code == 'A101')].name").value("Amphi A"))
+                .andExpect(jsonPath("$[?(@.code == 'A101')].building").value("Sciences"))
+                .andExpect(jsonPath("$[?(@.code == 'A101')].capacity").value(30))
+                .andExpect(jsonPath("$[?(@.code == 'A101')].equipment[0].name").value("Projecteur"))
+                .andExpect(jsonPath("$[?(@.code == 'A101')].equipment[0].id").value(equipmentId))
+                .andExpect(jsonPath("$[?(@.code == 'B202')].equipment").isArray())
+                .andExpect(jsonPath("$[?(@.code == 'B202')].equipment[0]").doesNotExist())
+                .andExpect(jsonPath("$[?(@.code == 'C303')]").isEmpty());
+    }
+
+    @Test
+    void emptyCatalogueReturnsExplicitEmptyArray() throws Exception {
+        mvc.perform(get("/api/rooms"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(0)));
+    }
+
+    private String createEquipment(String name) throws Exception {
+        String body = mvc.perform(post("/api/equipment")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"" + name + "\"}"))
+                .andExpect(status().isCreated())
+                .andReturn().getResponse().getContentAsString();
+        return com.jayway.jsonpath.JsonPath.read(body, "$.id");
+    }
+
+    private void createRoom(String code, String name, String building, int capacity,
+            boolean active, String equipmentId) throws Exception {
+        String equipmentJson = equipmentId == null ? "" : ",\"" + equipmentId + "\"";
+        mvc.perform(post("/api/rooms")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"code":"%s","name":"%s","building":"%s","capacity":%d,
+                                 "active":%s,"equipmentIds":[%s]}
+                                """.formatted(code, name, building, capacity, active,
+                                equipmentId == null ? "" : equipmentJson.substring(1))))
+                .andExpect(status().isCreated());
+    }
+}
