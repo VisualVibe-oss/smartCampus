@@ -51,7 +51,7 @@ class AuthControllerTests {
                 .andExpect(jsonPath("$.expiresAt").isString())
                 .andExpect(jsonPath("$.user.email").value("etudiant@univ.test"))
                 .andExpect(jsonPath("$.user.role").value("STUDENT"))
-                .andExpect(jsonPath("$.user.enabled").value(true))
+                .andExpect(jsonPath("$.user.active").value(true))
                 .andExpect(jsonPath("$.user.password").doesNotExist())
                 .andReturn();
 
@@ -168,30 +168,29 @@ class AuthControllerTests {
 
     @Test
     void deletingUserRemovesItsSessions() throws Exception {
-        long userId = createUser("etudiant@univ.test", "secret123", true);
+        String userId = createUser("etudiant@univ.test", "secret123", true);
         MvcResult result = login("etudiant@univ.test", "secret123")
                 .andExpect(status().isOk()).andReturn();
         String token = JsonPath.read(result.getResponse().getContentAsString(), "$.token");
 
         mvc.perform(delete("/api/users/{id}", userId)).andExpect(status().isNoContent());
 
-        assertThat(userRepository.existsById(userId)).isFalse();
+        assertThat(userRepository.existsById(java.util.UUID.fromString(userId))).isFalse();
         assertThat(authSessionRepository.count()).isZero();
         mvc.perform(get("/api/auth/me").header(HttpHeaders.AUTHORIZATION, "Bearer " + token))
                 .andExpect(status().isUnauthorized());
     }
 
-    private long createUser(String email, String password, boolean enabled) throws Exception {
+    private String createUser(String email, String password, boolean enabled) throws Exception {
         MvcResult result = mvc.perform(post("/api/users")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"email":"%s","password":"%s","fullName":"Amina Benali",
-                                 "role":"STUDENT","enabled":%s}
+                                 "role":"STUDENT","active":%s}
                                 """.formatted(email, password, enabled)))
                 .andExpect(status().isCreated())
                 .andReturn();
-        Number id = JsonPath.read(result.getResponse().getContentAsString(), "$.id");
-        return id.longValue();
+        return JsonPath.read(result.getResponse().getContentAsString(), "$.id");
     }
 
     private org.springframework.test.web.servlet.ResultActions login(String email, String password)

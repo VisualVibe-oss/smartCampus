@@ -11,7 +11,7 @@ public interface AuthSessionRepository extends JpaRepository<AuthSession, Long> 
 
     Optional<AuthSession> findByTokenHash(String tokenHash);
 
-    long deleteByUser_Id(Long userId);
+    long deleteByUser_Id(java.util.UUID userId);
 
     long deleteByExpiresAtBefore(Instant cutoff);
 }

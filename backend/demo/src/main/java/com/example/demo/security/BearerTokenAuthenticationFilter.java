@@ -1,0 +1,52 @@
+package com.example.demo.security;
+
+import com.example.demo.entity.User;
+import com.example.demo.exception.ForbiddenException;
+import com.example.demo.exception.UnauthorizedException;
+import com.example.demo.service.AuthService;
+import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import java.io.IOException;
+import java.util.List;
+import org.springframework.context.annotation.Lazy;
+import org.springframework.http.HttpHeaders;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.stereotype.Component;
+import org.springframework.web.filter.OncePerRequestFilter;
+
+@Component
+public class BearerTokenAuthenticationFilter extends OncePerRequestFilter {
+
+    private static final String BEARER_PREFIX = "Bearer ";
+
+    private final AuthService authService;
+
+    public BearerTokenAuthenticationFilter(@Lazy AuthService authService) {
+        this.authService = authService;
+    }
+
+    @Override
+    protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
+            FilterChain filterChain) throws ServletException, IOException {
+        String authorization = request.getHeader(HttpHeaders.AUTHORIZATION);
+        if (authorization != null
+                && authorization.regionMatches(true, 0, BEARER_PREFIX, 0, BEARER_PREFIX.length())) {
+            String token = authorization.substring(BEARER_PREFIX.length()).trim();
+            if (!token.isBlank() && SecurityContextHolder.getContext().getAuthentication() == null) {
+                try {
+                    User user = authService.authenticateBearerToken(token);
+                    var authorities = List.of(new SimpleGrantedAuthority("ROLE_" + user.getRole().name()));
+                    var authentication = new UsernamePasswordAuthenticationToken(user, token, authorities);
+                    SecurityContextHolder.getContext().setAuthentication(authentication);
+                } catch (UnauthorizedException | ForbiddenException ignored) {
+                    SecurityContextHolder.clearContext();
+                }
+            }
+        }
+        filterChain.doFilter(request, response);
+    }
+}
