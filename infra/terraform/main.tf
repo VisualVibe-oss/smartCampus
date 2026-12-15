@@ -17,5 +17,5 @@ module "demo" {
   source    = "./modules/web"
   name      = "${local.prefix}-demo"
   image_id  = docker_image.nginx.image_id
-  host_port = 8082
+  host_port = 8083
 }
