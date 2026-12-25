@@ -22,3 +22,21 @@ k8s/secrets/
 k8s/*.env
 k8s/.env
 k8s/.env.*
+
+# Terraform — caches, etats, plans et variables locales
+**/.terraform
+**/.terraform/
+**/*.tfstate
+**/*.tfstate.*
+**/*.tfvars
+**/*.tfvars.json
+**/tfplan
+**/*.tfplan
+**/crash.log
+**/crash.*.log
+**/override.tf
+**/override.tf.json
+**/*_override.tf
+**/*_override.tf.json
+**/.terraformrc
+**/terraform.rc
