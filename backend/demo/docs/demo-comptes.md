@@ -96,6 +96,46 @@ curl -i -X POST http://localhost:8080/api/auth/logout \
   -H "Authorization: Bearer $TOKEN_STUDENT"
 ```
 
+## Catalogue des salles (authentification requise)
+
+La consultation du catalogue et du détail d'une salle exige un jeton Bearer valide (rôles `STUDENT`, `STAFF` ou `ADMIN`). Après connexion, avec `$TOKEN_STUDENT` obtenu comme ci-dessus (valeur fictive) :
+
+```bash
+curl -s http://localhost:8080/api/rooms \
+  -H "Authorization: Bearer $TOKEN_STUDENT"
+
+# Détail d'une salle (DTO de détail : active + equipmentIds)
+curl -s http://localhost:8080/api/rooms/00000000-0000-0000-0000-000000000001 \
+  -H "Authorization: Bearer $TOKEN_STUDENT"
+```
+
+Réponse attendue (exemple) :
+
+```json
+[
+  {
+    "id": "...",
+    "code": "A101",
+    "name": "Amphi A",
+    "building": "Sciences",
+    "capacity": 30,
+    "equipment": [{ "id": "...", "name": "Projecteur" }]
+  }
+]
+```
+
+Les salles désactivées sont absentes de cette liste. Un catalogue vide est `[]`, et une salle active sans équipement retourne `"equipment": []`.
+
+Réponses :
+
+| Statut | Cas |
+| --- | --- |
+| `200` | Jeton valide, quel que soit le rôle |
+| `401` | Jeton absent, invalide, expiré ou révoqué après `POST /api/auth/logout` |
+| `404` | `GET /api/rooms/{id}` d'une salle inexistante (utilisateur authentifié) |
+
+Le détail `GET /api/rooms/{id}` retourne le DTO de détail (`id`, `code`, `name`, `building`, `capacity`, `active`, `equipmentIds`), différent du DTO de liste (`equipment[{id, name}]`, sans `active`).
+
 ## Sécurité
 
 - Aucun mot de passe réel n'est stocké dans le dépôt.

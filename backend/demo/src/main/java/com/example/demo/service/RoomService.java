@@ -1,5 +1,7 @@
 package com.example.demo.service;
 
+import com.example.demo.dto.EquipmentSummary;
+import com.example.demo.dto.RoomCatalogueResponse;
 import com.example.demo.dto.RoomRequest;
 import com.example.demo.dto.RoomResponse;
 import com.example.demo.entity.Equipment;
@@ -9,6 +11,8 @@ import com.example.demo.exception.ResourceNotFoundException;
 import com.example.demo.repository.EquipmentRepository;
 import com.example.demo.repository.ReservationRepository;
 import com.example.demo.repository.RoomRepository;
+import java.util.Collection;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -20,6 +24,11 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 @Transactional(readOnly = true)
 public class RoomService {
+    private static final Comparator<Equipment> EQUIPMENT_ORDER = Comparator
+            .comparing(Equipment::getName, String.CASE_INSENSITIVE_ORDER)
+            .thenComparing(Equipment::getName)
+            .thenComparing(Equipment::getId);
+
     private final RoomRepository roomRepository;
     private final EquipmentRepository equipmentRepository;
     private final ReservationRepository reservationRepository;
@@ -31,8 +40,10 @@ public class RoomService {
         this.reservationRepository = reservationRepository;
     }
 
-    public List<RoomResponse> findAll() {
-        return roomRepository.findAll().stream().map(this::toResponse).toList();
+    public List<RoomCatalogueResponse> findCatalogue() {
+        return roomRepository.findAllByActiveTrueOrderByBuildingAscCodeAsc().stream()
+                .map(this::toCatalogueResponse)
+                .toList();
     }
 
     public RoomResponse findById(UUID id) {
@@ -91,6 +102,19 @@ public class RoomService {
         }
         room.getEquipment().clear();
         room.getEquipment().addAll(equipment);
+    }
+
+    private RoomCatalogueResponse toCatalogueResponse(Room room) {
+        List<EquipmentSummary> equipment = sortedEquipmentSummaries(room.getEquipment());
+        return new RoomCatalogueResponse(room.getId(), room.getCode(), room.getName(), room.getBuilding(),
+                room.getCapacity(), equipment);
+    }
+
+    static List<EquipmentSummary> sortedEquipmentSummaries(Collection<Equipment> equipment) {
+        return equipment.stream()
+                .sorted(EQUIPMENT_ORDER)
+                .map(item -> new EquipmentSummary(item.getId(), item.getName()))
+                .toList();
     }
 
     private RoomResponse toResponse(Room room) {

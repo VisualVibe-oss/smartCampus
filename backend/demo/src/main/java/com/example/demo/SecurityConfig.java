@@ -8,6 +8,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
@@ -54,6 +55,9 @@ public class SecurityConfig {
                 .requestMatchers("/api/auth/**").permitAll()
                 .requestMatchers("/actuator/health").permitAll()
                 .requestMatchers("/api/admin/**").hasRole("ADMIN")
+                // SC-192 (lot 1) : lecture du catalogue et du détail des salles réservée aux comptes authentifiés
+                .requestMatchers(HttpMethod.GET, "/api/rooms", "/api/rooms/**").authenticated()
+                .requestMatchers(HttpMethod.HEAD, "/api/rooms", "/api/rooms/**").authenticated()
                 .anyRequest().permitAll()
             )
             .addFilterBefore(bearerTokenAuthenticationFilter, UsernamePasswordAuthenticationFilter.class);
