@@ -1,5 +1,6 @@
 package com.example.demo;
 
+import com.example.demo.repository.AuthSessionRepository;
 import com.example.demo.repository.EquipmentRepository;
 import com.example.demo.repository.ReservationRepository;
 import com.example.demo.repository.RoomRepository;
@@ -13,6 +14,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.test.context.ActiveProfiles;
@@ -49,9 +51,14 @@ class DemoApplicationTests {
     @Autowired RoomRepository roomRepository;
     @Autowired UserRepository userRepository;
     @Autowired ReservationRepository reservationRepository;
+    @Autowired AuthSessionRepository authSessionRepository;
+
+    private String cachedAuthorization;
 
     @BeforeEach
     void resetDatabase() {
+        cachedAuthorization = null;
+        authSessionRepository.deleteAll();
         reservationRepository.deleteAll();
         roomRepository.deleteAll();
         equipmentRepository.deleteAll();
@@ -67,13 +74,13 @@ class DemoApplicationTests {
 
         mvc.perform(get("/api/equipment/{id}", equipmentId))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.name").value("Projecteur"));
-        mvc.perform(get("/api/rooms/{id}", roomId))
+        mvc.perform(get("/api/rooms/{id}", roomId).header(HttpHeaders.AUTHORIZATION, readerAuthorization()))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.active").value(true))
                 .andExpect(jsonPath("$.code").value("A101"))
                 .andExpect(jsonPath("$.equipmentIds[0]").value(equipmentId))
                 .andExpect(jsonPath("$.equipment").doesNotExist())
                 .andExpect(jsonPath("$.description").doesNotExist());
-        mvc.perform(get("/api/rooms"))
+        mvc.perform(get("/api/rooms").header(HttpHeaders.AUTHORIZATION, readerAuthorization()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[0].code").value("A101"))
                 .andExpect(jsonPath("$[0].name").value("A101"))
@@ -96,8 +103,8 @@ class DemoApplicationTests {
                 .andExpect(jsonPath("$.user").doesNotExist());
 
         for (String resource : new String[]{"equipment", "rooms", "users", "reservations"}) {
-            mvc.perform(get("/api/" + resource))
-                    .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(1));
+            mvc.perform(get("/api/" + resource).header(HttpHeaders.AUTHORIZATION, readerAuthorization()))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value("users".equals(resource) ? 2 : 1));
         }
         mvc.perform(get("/api/users"))
                 .andExpect(jsonPath("$[0].passwordHash").doesNotExist());
@@ -124,7 +131,7 @@ class DemoApplicationTests {
                 "equipment/" + equipmentId, "users/" + userId}) {
             mvc.perform(delete("/api/" + path)).andExpect(status().isNoContent())
                     .andExpect(content().string(""));
-            mvc.perform(get("/api/" + path)).andExpect(status().isNotFound());
+            mvc.perform(get("/api/" + path).header(HttpHeaders.AUTHORIZATION, readerAuthorization())).andExpect(status().isNotFound());
         }
     }
 
@@ -195,7 +202,8 @@ class DemoApplicationTests {
 
     @Test
     void missingResourcesAndRelationsReturn404() throws Exception {
-        mvc.perform(get("/api/rooms/00000000-0000-0000-0000-000000000000")).andExpect(status().isNotFound());
+        mvc.perform(get("/api/rooms/00000000-0000-0000-0000-000000000000")
+                .header(HttpHeaders.AUTHORIZATION, readerAuthorization())).andExpect(status().isNotFound());
         putJson("/api/equipment/00000000-0000-0000-0000-000000000000", "{\"name\":\"Absent\"}")
                 .andExpect(status().isNotFound());
         mvc.perform(delete("/api/users/00000000-0000-0000-0000-000000000000")).andExpect(status().isNotFound());
@@ -221,7 +229,8 @@ class DemoApplicationTests {
                 {"email":"incorrect","password":"secret123","fullName":"Amina","role":"STUDENT"}
                 """).andExpect(status().isBadRequest());
         postJson("/api/reservations", "{\"roomId\":\"abc\"}").andExpect(status().isBadRequest());
-        mvc.perform(get("/api/rooms/not-a-uuid")).andExpect(status().isBadRequest());
+        mvc.perform(get("/api/rooms/not-a-uuid").header(HttpHeaders.AUTHORIZATION, readerAuthorization()))
+                .andExpect(status().isBadRequest());
     }
 
     @Test
@@ -276,6 +285,21 @@ class DemoApplicationTests {
     void healthEndpointIsAvailable() throws Exception {
         mvc.perform(get("/actuator/health"))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("UP"));
+    }
+
+    /** Cree (une fois par test) un compte STAFF via l'API puis s'authentifie via le vrai login. */
+    private String readerAuthorization() throws Exception {
+        if (cachedAuthorization == null) {
+            postJson("/api/users", """
+                    {"email":"lecteur@example.test","password":"secret123","fullName":"Lecteur",
+                     "role":"STAFF","active":true}
+                    """).andExpect(status().isCreated());
+            String body = postJson("/api/auth/login",
+                    "{\"email\":\"lecteur@example.test\",\"password\":\"secret123\"}")
+                    .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+            cachedAuthorization = "Bearer " + JsonPath.<String>read(body, "$.token");
+        }
+        return cachedAuthorization;
     }
 
     private String createEquipment() throws Exception {

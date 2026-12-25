@@ -100,13 +100,21 @@ Les collections retournent des tableaux JSON sans pagination.
 | Ressource | Liste — GET | Détail — GET | Création — POST | Modification — PUT | Suppression — DELETE |
 | --- | --- | --- | --- | --- | --- |
 | Équipements | `/api/equipment` | `/api/equipment/{id}` | `/api/equipment` | `/api/equipment/{id}` | `/api/equipment/{id}` |
-| Salles | `/api/rooms` (catalogue public : actives uniquement) | `/api/rooms/{id}` | `/api/rooms` | `/api/rooms/{id}` | `/api/rooms/{id}` |
+| Salles | `/api/rooms` (authentification requise : actives uniquement) | `/api/rooms/{id}` (authentification requise) | `/api/rooms` | `/api/rooms/{id}` | `/api/rooms/{id}` |
 | Utilisateurs | `/api/users` | `/api/users/{id}` | `/api/users` | `/api/users/{id}` | `/api/users/{id}` |
 | Réservations | `/api/reservations` | `/api/reservations/{id}` | `/api/reservations` | `/api/reservations/{id}` | `/api/reservations/{id}` |
 
 `{id}` est un **UUID**.
 
-Le catalogue public `GET /api/rooms` retourne uniquement les salles actives, triées par bâtiment puis code, avec `id`, `code`, `name`, `building`, `capacity` et `equipment` (`id`, `name`). Une salle désactivée est absente de cette liste mais reste accessible via `GET /api/rooms/{id}` pour l'administration. Un catalogue vide est un tableau JSON `[]`.
+La consultation du catalogue des salles **exige une authentification** : `GET` et `HEAD` sur `/api/rooms` et `/api/rooms/{id}` demandent un jeton Bearer valide (session opaque obtenue via `POST /api/auth/login`, en-tête `Authorization: Bearer <jeton>`). Les rôles `STUDENT`, `STAFF` et `ADMIN` y ont accès. Les autres opérations CRUD ne sont pas encore protégées : leur sécurisation est le reste du périmètre de SC-192.
+
+| Statut | Cas |
+| --- | --- |
+| `200` | Jeton valide (tout rôle). Détail : la salle existe. |
+| `401` | Jeton absent, invalide, expiré ou révoqué par `POST /api/auth/logout` (corps d'erreur JSON standard). |
+| `404` | Détail d'une salle inexistante, pour un utilisateur authentifié. |
+
+`GET /api/rooms` (**DTO de liste**, catalogue) retourne uniquement les salles actives, triées par bâtiment puis code, avec `id`, `code`, `name`, `building`, `capacity` et `equipment` (liste triée de `{id, name}`, `[]` si la salle n'a aucun équipement). Il n'expose ni `active` ni `equipmentIds`. `GET /api/rooms/{id}` (**DTO de détail**) conserve `active` et `equipmentIds` (identifiants seulement) et reste disponible pour une salle désactivée ; une liste d'administration des salles inactives sera traitée dans une mission ultérieure. Un catalogue vide est un tableau JSON `[]`.
 
 | Statut HTTP | Signification |
 | --- | --- |

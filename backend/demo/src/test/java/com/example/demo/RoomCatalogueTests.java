@@ -1,5 +1,6 @@
 package com.example.demo;
 
+import com.example.demo.repository.AuthSessionRepository;
 import com.example.demo.repository.EquipmentRepository;
 import com.example.demo.repository.ReservationRepository;
 import com.example.demo.repository.RoomRepository;
@@ -9,6 +10,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
@@ -33,9 +35,14 @@ class RoomCatalogueTests {
     @Autowired EquipmentRepository equipmentRepository;
     @Autowired ReservationRepository reservationRepository;
     @Autowired UserRepository userRepository;
+    @Autowired AuthSessionRepository authSessionRepository;
+
+    private String cachedAuthorization;
 
     @BeforeEach
     void resetDatabase() {
+        cachedAuthorization = null;
+        authSessionRepository.deleteAll();
         reservationRepository.deleteAll();
         roomRepository.deleteAll();
         equipmentRepository.deleteAll();
@@ -49,9 +56,13 @@ class RoomCatalogueTests {
         createRoom("B202", "Salle B", "Lettres", 20, true, null);
         createRoom("C303", "Salle fermée", "Sciences", 10, false, null);
 
-        mvc.perform(get("/api/rooms"))
+        mvc.perform(get("/api/rooms").header(HttpHeaders.AUTHORIZATION, readerAuthorization()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$", hasSize(2)))
+                .andExpect(jsonPath("$[0].building").value("Lettres"))
+                .andExpect(jsonPath("$[0].code").value("B202"))
+                .andExpect(jsonPath("$[1].building").value("Sciences"))
+                .andExpect(jsonPath("$[1].code").value("A101"))
                 .andExpect(jsonPath("$[?(@.code == 'A101')].name").value("Amphi A"))
                 .andExpect(jsonPath("$[?(@.code == 'A101')].building").value("Sciences"))
                 .andExpect(jsonPath("$[?(@.code == 'A101')].capacity").value(30))
@@ -64,7 +75,7 @@ class RoomCatalogueTests {
 
     @Test
     void emptyCatalogueReturnsExplicitEmptyArray() throws Exception {
-        mvc.perform(get("/api/rooms"))
+        mvc.perform(get("/api/rooms").header(HttpHeaders.AUTHORIZATION, readerAuthorization()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$", hasSize(0)));
     }
@@ -84,7 +95,7 @@ class RoomCatalogueTests {
                                 """.formatted(zoom, lowerHdmi, upperHdmi, micro, audio)))
                 .andExpect(status().isCreated());
 
-        mvc.perform(get("/api/rooms"))
+        mvc.perform(get("/api/rooms").header(HttpHeaders.AUTHORIZATION, readerAuthorization()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[0].equipment", hasSize(5)))
                 .andExpect(jsonPath("$[0].equipment[0].name").value("Audio"))
@@ -94,6 +105,39 @@ class RoomCatalogueTests {
                 .andExpect(jsonPath("$[0].equipment[2].id").value(lowerHdmi))
                 .andExpect(jsonPath("$[0].equipment[3].name").value("Micro"))
                 .andExpect(jsonPath("$[0].equipment[4].name").value("Zoom"));
+    }
+
+    @Test
+    void activeRoomWithoutEquipmentReturnsExactlyAnEmptyEquipmentArray() throws Exception {
+        createRoom("E505", "Salle sans materiel", "Sciences", 8, true, null);
+
+        mvc.perform(get("/api/rooms").header(HttpHeaders.AUTHORIZATION, readerAuthorization()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(1)))
+                .andExpect(jsonPath("$[0].code").value("E505"))
+                .andExpect(jsonPath("$[0].equipment").isArray())
+                .andExpect(jsonPath("$[0].equipment", hasSize(0)))
+                .andExpect(jsonPath("$[0].equipment").isEmpty());
+    }
+
+    /** Cree (une fois par test) un compte STUDENT via l'API puis s'authentifie via le vrai login. */
+    private String readerAuthorization() throws Exception {
+        if (cachedAuthorization == null) {
+            mvc.perform(post("/api/users")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"email":"lecteur@univ.test","password":"secret123",
+                                     "fullName":"Lecteur catalogue","role":"STUDENT","active":true}
+                                    """))
+                    .andExpect(status().isCreated());
+            String body = mvc.perform(post("/api/auth/login")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"email\":\"lecteur@univ.test\",\"password\":\"secret123\"}"))
+                    .andExpect(status().isOk())
+                    .andReturn().getResponse().getContentAsString();
+            cachedAuthorization = "Bearer " + com.jayway.jsonpath.JsonPath.<String>read(body, "$.token");
+        }
+        return cachedAuthorization;
     }
 
     private String createEquipment(String name) throws Exception {
