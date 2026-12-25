@@ -69,6 +69,33 @@ class RoomCatalogueTests {
                 .andExpect(jsonPath("$", hasSize(0)));
     }
 
+    @Test
+    void catalogueOrdersEquipmentDeterministicallyWhenNamesDifferOnlyByCase() throws Exception {
+        String zoom = createEquipment("Zoom");
+        String lowerHdmi = createEquipment("hdmi");
+        String upperHdmi = createEquipment("HDMI");
+        String micro = createEquipment("Micro");
+        String audio = createEquipment("Audio");
+        mvc.perform(post("/api/rooms")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"code":"D404","name":"Salle D","building":"Sciences","capacity":15,
+                                 "active":true,"equipmentIds":["%s","%s","%s","%s","%s"]}
+                                """.formatted(zoom, lowerHdmi, upperHdmi, micro, audio)))
+                .andExpect(status().isCreated());
+
+        mvc.perform(get("/api/rooms"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].equipment", hasSize(5)))
+                .andExpect(jsonPath("$[0].equipment[0].name").value("Audio"))
+                .andExpect(jsonPath("$[0].equipment[1].name").value("HDMI"))
+                .andExpect(jsonPath("$[0].equipment[1].id").value(upperHdmi))
+                .andExpect(jsonPath("$[0].equipment[2].name").value("hdmi"))
+                .andExpect(jsonPath("$[0].equipment[2].id").value(lowerHdmi))
+                .andExpect(jsonPath("$[0].equipment[3].name").value("Micro"))
+                .andExpect(jsonPath("$[0].equipment[4].name").value("Zoom"));
+    }
+
     private String createEquipment(String name) throws Exception {
         String body = mvc.perform(post("/api/equipment")
                         .contentType(MediaType.APPLICATION_JSON)
