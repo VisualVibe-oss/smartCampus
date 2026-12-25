@@ -1,0 +1,9 @@
+# Exemple de configuration locale Terraform (sans secrets).
+# Copier ce fichier vers terraform.tfvars (ignore par Git) pour personnaliser l'environnement local :
+#   cp terraform.tfvars.example terraform.tfvars
+#
+# Ne jamais committer terraform.tfvars ni stocker de valeurs sensibles dans des fichiers suivis par Git.
+# Pour d'eventuelles futures variables sensibles, privilegier les variables d'environnement TF_VAR_<nom>.
+
+environment = "dev"
+naming      = "smartcampus"
