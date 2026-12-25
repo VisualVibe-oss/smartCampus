@@ -13,5 +13,21 @@
 .env.*
 !.env.example
 
+# Secrets Kubernetes locaux (ne jamais versionner)
+k8s/secret.yaml
+k8s/secret.yml
+k8s/secret-*.yaml
+k8s/secret-*.yml
+k8s/secret.*.yaml
+k8s/secret.*.yml
+k8s/*-secret.yaml
+k8s/*-secret.yml
+k8s/*.secret.yaml
+k8s/*.secret.yml
+k8s/secrets/
+k8s/*.env
+k8s/.env
+k8s/.env.*
+
 
 **/photos/*
