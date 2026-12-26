@@ -1,12 +1,12 @@
 package com.example.demo;
 
 import com.example.demo.entity.AuthSession;
+import com.example.demo.entity.Role;
 import com.example.demo.repository.AuthSessionRepository;
 import com.example.demo.repository.EquipmentRepository;
 import com.example.demo.repository.ReservationRepository;
 import com.example.demo.repository.RoomRepository;
 import com.example.demo.repository.UserRepository;
-import com.jayway.jsonpath.JsonPath;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import org.junit.jupiter.api.BeforeEach;
@@ -17,10 +17,9 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.HttpHeaders;
-import org.springframework.http.MediaType;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
-import org.springframework.test.web.servlet.MvcResult;
 
 import static org.hamcrest.Matchers.hasSize;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -31,7 +30,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 /**
  * SC-192 (lot 1) : la lecture du catalogue et du detail des salles exige un jeton Bearer valide.
- * Les comptes sont crees via l'API puis authentifies avec le vrai POST /api/auth/login.
+ * Les comptes de fixture sont initialises via UserRepository + PasswordEncoder puis authentifies
+ * avec le vrai POST /api/auth/login.
  */
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:smartcampus-room-read-security-test;DB_CLOSE_DELAY=-1",
@@ -51,17 +51,22 @@ class RoomReadSecurityTests {
     @Autowired ReservationRepository reservationRepository;
     @Autowired UserRepository userRepository;
     @Autowired AuthSessionRepository authSessionRepository;
+    @Autowired PasswordEncoder passwordEncoder;
 
+    private SecurityTestSupport security;
     private String roomId;
 
     @BeforeEach
     void resetDatabase() throws Exception {
+        security = new SecurityTestSupport(mvc, userRepository, passwordEncoder);
         authSessionRepository.deleteAll();
         reservationRepository.deleteAll();
         roomRepository.deleteAll();
         equipmentRepository.deleteAll();
         userRepository.deleteAll();
-        roomId = createRoom();
+        String adminAuth = security.seedAndAuthenticate("bootstrap-admin@univ.test", PASSWORD, Role.ADMIN);
+        roomId = security.createRoomAsAdmin(adminAuth, "S101", "Salle securite", "Sciences", 12, true);
+        authSessionRepository.deleteAll();
     }
 
     @Test
@@ -187,36 +192,11 @@ class RoomReadSecurityTests {
                 .andExpect(status().isBadRequest());
     }
 
-    private String createRoom() throws Exception {
-        MvcResult result = mvc.perform(post("/api/rooms")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"code":"S101","name":"Salle securite","building":"Sciences","capacity":12,
-                                 "active":true,"equipmentIds":[]}
-                                """))
-                .andExpect(status().isCreated())
-                .andReturn();
-        return JsonPath.read(result.getResponse().getContentAsString(), "$.id");
-    }
-
-    private void createUser(String email, String role) throws Exception {
-        mvc.perform(post("/api/users")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"email":"%s","password":"%s","fullName":"Compte de test",
-                                 "role":"%s","active":true}
-                                """.formatted(email, PASSWORD, role)))
-                .andExpect(status().isCreated());
+    private void createUser(String email, String role) {
+        security.seedUser(email, PASSWORD, "Compte de test", Role.valueOf(role), true);
     }
 
     private String login(String email) throws Exception {
-        MvcResult result = mvc.perform(post("/api/auth/login")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"email":"%s","password":"%s"}
-                                """.formatted(email, PASSWORD)))
-                .andExpect(status().isOk())
-                .andReturn();
-        return JsonPath.read(result.getResponse().getContentAsString(), "$.token");
+        return security.loginAndGetToken(email, PASSWORD);
     }
 }

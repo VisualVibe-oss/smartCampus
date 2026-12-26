@@ -1,21 +1,19 @@
 package com.example.demo;
 
+import com.example.demo.entity.Role;
 import com.example.demo.repository.AuthSessionRepository;
 import com.example.demo.repository.UserRepository;
-import com.jayway.jsonpath.JsonPath;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.HttpHeaders;
-import org.springframework.http.MediaType;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
-import org.springframework.test.web.servlet.MvcResult;
 
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -31,9 +29,13 @@ class RbacSecurityTests {
     @Autowired MockMvc mvc;
     @Autowired UserRepository userRepository;
     @Autowired AuthSessionRepository authSessionRepository;
+    @Autowired PasswordEncoder passwordEncoder;
+
+    private SecurityTestSupport security;
 
     @BeforeEach
     void resetDatabase() {
+        security = new SecurityTestSupport(mvc, userRepository, passwordEncoder);
         authSessionRepository.deleteAll();
         userRepository.deleteAll();
     }
@@ -92,24 +94,11 @@ class RbacSecurityTests {
                 .andExpect(jsonPath("$.path").value("/api/admin/users"));
     }
 
-    private void createUser(String email, String password, String role, boolean enabled) throws Exception {
-        mvc.perform(post("/api/users")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"email":"%s","password":"%s","fullName":"Test User",
-                                 "role":"%s","active":%s}
-                                """.formatted(email, password, role, enabled)))
-                .andExpect(status().isCreated());
+    private void createUser(String email, String password, String role, boolean enabled) {
+        security.seedUser(email, password, "Test User", Role.valueOf(role), enabled);
     }
 
     private String loginAndGetToken(String email, String password) throws Exception {
-        MvcResult result = mvc.perform(post("/api/auth/login")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"email":"%s","password":"%s"}
-                                """.formatted(email, password)))
-                .andExpect(status().isOk())
-                .andReturn();
-        return JsonPath.read(result.getResponse().getContentAsString(), "$.token");
+        return security.loginAndGetToken(email, password);
     }
 }

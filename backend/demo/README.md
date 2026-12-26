@@ -2,7 +2,7 @@
 
 API Spring Boot du projet SmartCampus : gestion des équipements, des salles et des réservations. Les contrôleurs échangent des DTO, les services portent les règles métier et les transactions, les repositories assurent la persistance.
 
-L'API implémente l'authentification par jeton Bearer (session opaque côté serveur) et un contrôle d'accès par rôles (RBAC). Les règles `/api/admin/**` sont appliquées par Spring Security ; l'interface ne constitue jamais une protection suffisante. Les mots de passe sont hachés avec BCrypt et ne sont jamais retournés, même sous forme de hash.
+L'API implémente l'authentification par jeton Bearer (session opaque côté serveur) et un contrôle d'accès par rôles (RBAC) appliqué par Spring Security sur l'ensemble des endpoints REST avec une politique par défaut `denyAll()` ; l'interface ne constitue jamais une protection suffisante. Les mots de passe sont hachés avec BCrypt et ne sont jamais retournés, même sous forme de hash.
 
 Le modèle de données est conforme au **Rapport technique SmartCampus v1.0** : identifiants **UUID**, réservations d'une **durée fixe de 7 jours**, statuts `CONFIRMED`/`CANCELLED`/`REVOKED` et révocation administrative.
 
@@ -36,15 +36,18 @@ Le serveur écoute sur **http://localhost:8080**. Le contrôle de santé est dis
 ```text
 src/main/java/com/example/demo/
 ├── DemoApplication.java
-├── entity/       # Equipment, Room, User, Reservation, Role, ReservationStatus
-├── repository/   # Quatre interfaces JpaRepository (identifiants UUID)
-├── service/      # Quatre services : transactions, règles métier, mappings DTO
-├── controller/   # Quatre contrôleurs REST
+├── SecurityConfig.java          # Chaîne Spring Security, RBAC explicite et denyAll par défaut
+├── config/       # DemoAccountInitializer (seed opt-in des comptes de démonstration)
+├── security/     # BearerTokenAuthenticationFilter (sessions opaques Bearer)
+├── entity/       # Equipment, Room, User, AuthSession, Reservation, Role, ReservationStatus
+├── repository/   # Interfaces JpaRepository (identifiants UUID)
+├── service/      # Services métier : auth, utilisateurs, salles, équipements, réservations
+├── controller/   # Contrôleurs REST (/api/auth, /api/admin, /api/users, /api/rooms, /api/equipment, /api/reservations)
 ├── dto/          # Entrées validées et réponses plates
 └── exception/    # Exceptions métier et @RestControllerAdvice
 src/main/resources/application.properties
-src/test/java/com/example/demo/DemoApplicationTests.java
-docs/schema.sql  # schéma PostgreSQL de référence
+src/test/java/com/example/demo/  # Tests CRUD, authentification, catalogue et sécurité RBAC
+docs/schema.sql                  # Schéma PostgreSQL de référence
 ```
 
 ## Base de données
@@ -93,26 +96,60 @@ Des comptes de test `STUDENT`, `STAFF` et `ADMIN` peuvent être initialisés au 
 - Activation : profil `demo` ou `SMARTCAMPUS_DEMO_SEED=true`.
 - Détail, variables et scénario de démonstration : [`docs/demo-comptes.md`](docs/demo-comptes.md).
 
-## Endpoints
+## Endpoints et matrice des autorisations (RBAC)
 
-Les collections retournent des tableaux JSON sans pagination.
+Les collections retournent des tableaux JSON sans pagination. `{id}` est un **UUID**.
 
-| Ressource | Liste — GET | Détail — GET | Création — POST | Modification — PUT | Suppression — DELETE |
+Toutes les règles ci-dessous sont appliquées côté serveur dans `SecurityConfig.java` avec des sessions opaques (`Authorization: Bearer <jeton>` obtenu via `POST /api/auth/login`) et une politique **refus par défaut (`anyRequest().denyAll()`)** pour toute route ou méthode HTTP non explicitement autorisée. Les dispatches internes Spring (`DispatcherType.ERROR`) restent autorisés afin de préserver les réponses d'erreur standard sans exposer `/error` en accès direct.
+
+| Ressource / Route | Méthodes HTTP | Accès autorisé | Anonyme | `STUDENT` / `STAFF` | `ADMIN` |
 | --- | --- | --- | --- | --- | --- |
-| Équipements | `/api/equipment` | `/api/equipment/{id}` | `/api/equipment` | `/api/equipment/{id}` | `/api/equipment/{id}` |
-| Salles | `/api/rooms` (authentification requise : actives uniquement) | `/api/rooms/{id}` (authentification requise) | `/api/rooms` | `/api/rooms/{id}` | `/api/rooms/{id}` |
-| Utilisateurs | `/api/users` | `/api/users/{id}` | `/api/users` | `/api/users/{id}` | `/api/users/{id}` |
-| Réservations | `/api/reservations` | `/api/reservations/{id}` | `/api/reservations` | `/api/reservations/{id}` | `/api/reservations/{id}` |
+| `/api/auth/login` | `POST` | Public | `200` / `400` / `401` / `403` | `200` | `200` |
+| `/actuator/health` | `GET`, `HEAD` | Public | `200` | `200` | `200` |
+| `/api/auth/me` | `GET` | Authentifié | `401` | `200` | `200` |
+| `/api/auth/logout` | `POST` | Authentifié | `401` | `204` | `204` |
+| `/api/admin/**` (dont `/api/admin/users`) | Toutes | `ROLE_ADMIN` | `401` | `403` | `200` |
+| `/api/users`, `/api/users/{id}` | `GET`, `HEAD` | `ROLE_ADMIN` | `401` | `403` | `200` / `404` |
+| `/api/users` | `POST` | `ROLE_ADMIN` | `401` | `403` | `201` / `400` / `409` |
+| `/api/users/{id}` | `PUT` | `ROLE_ADMIN` | `401` | `403` | `200` / `400` / `404` / `409` |
+| `/api/users/{id}` | `DELETE` | `ROLE_ADMIN` | `401` | `403` | `204` / `404` / `409` |
+| `/api/rooms`, `/api/rooms/{id}` | `GET`, `HEAD` | Authentifié | `401` | `200` / `404` | `200` / `404` |
+| `/api/rooms` | `POST` | `ROLE_ADMIN` | `401` | `403` | `201` / `400` / `404` / `409` |
+| `/api/rooms/{id}` | `PUT` | `ROLE_ADMIN` | `401` | `403` | `200` / `400` / `404` / `409` |
+| `/api/rooms/{id}` | `DELETE` | `ROLE_ADMIN` | `401` | `403` | `204` / `404` / `409` |
+| `/api/equipment`, `/api/equipment/{id}` | `GET`, `HEAD` | Authentifié | `401` | `200` / `404` | `200` / `404` |
+| `/api/equipment` | `POST` | `ROLE_ADMIN` | `401` | `403` | `201` / `400` / `409` |
+| `/api/equipment/{id}` | `PUT` | `ROLE_ADMIN` | `401` | `403` | `200` / `400` / `404` / `409` |
+| `/api/equipment/{id}` | `DELETE` | `ROLE_ADMIN` | `401` | `403` | `204` / `404` / `409` |
+| `/api/reservations`, `/api/reservations/{id}` | `GET`, `HEAD` | Authentifié\* | `401` | `200` / `404`\* | `200` / `404` |
+| `/api/reservations` | `POST` | Authentifié\* | `401` | `201`\* | `201` |
+| `/api/reservations/{id}` | `PUT` | Authentifié\* | `401` | `200`\* | `200` |
+| `/api/reservations/{id}` | `DELETE` | `ROLE_ADMIN` | `401` | `403` | `204` / `404` |
+| Toute autre route ou méthode HTTP | Toutes | `denyAll()` | `401` | `403` | `403` |
 
-`{id}` est un **UUID**.
+### Réponses de sécurité (`401` et `403`)
 
-La consultation du catalogue des salles **exige une authentification** : `GET` et `HEAD` sur `/api/rooms` et `/api/rooms/{id}` demandent un jeton Bearer valide (session opaque obtenue via `POST /api/auth/login`, en-tête `Authorization: Bearer <jeton>`). Les rôles `STUDENT`, `STAFF` et `ADMIN` y ont accès. Les autres opérations CRUD ne sont pas encore protégées : leur sécurisation est le reste du périmètre de SC-192.
+Les refus de sécurité retournent le format JSON standard (`timestamp`, `status`, `error`, `message`, `path`, `details`) sans jamais exposer `passwordHash`, les jetons ni la pile d'exécution :
 
-| Statut | Cas |
-| --- | --- |
-| `200` | Jeton valide (tout rôle). Détail : la salle existe. |
-| `401` | Jeton absent, invalide, expiré ou révoqué par `POST /api/auth/logout` (corps d'erreur JSON standard). |
-| `404` | Détail d'une salle inexistante, pour un utilisateur authentifié. |
+- **`401 Unauthorized`** :
+  - Jeton absent sur une route protégée (`Authentification requise : fournissez un jeton Bearer valide.`).
+  - En-tête `Authorization` mal formé, par exemple `Basic ...` (`Format d'authentification invalide : utilisez « Authorization: Bearer <jeton> ».`).
+  - Jeton inconnu, expiré ou révoqué via `POST /api/auth/logout` (`Session invalide ou expirée. Veuillez vous reconnecter.`).
+  - Identifiants incorrects sur `POST /api/auth/login`.
+- **`403 Forbidden`** :
+  - Utilisateur authentifié (`STUDENT` ou `STAFF`) appelant une route réservée à `ADMIN` (`Accès refusé : vous n'avez pas les droits nécessaires pour cette opération.`).
+  - Compte désactivé (`Ce compte est désactivé. Contactez l'administration.`).
+  - Utilisateur authentifié appelant une route ou méthode refusée par la politique par défaut `denyAll()`.
+
+### Limites restantes sur les réservations (\* périmètre mission 06)
+
+Dans le lot 2 de `SC-192`, les endpoints `/api/reservations` exigent une authentification valide (`401` en anonyme) et la suppression physique `DELETE /api/reservations/{id}` est réservée à `ADMIN` (`403` pour `STUDENT`/`STAFF`). **Les réservations ne sont pas encore complètement sécurisées** — les contrôles métier suivants restent à implémenter lors de la mission 06 :
+
+1. **Contrôle de propriété (IDOR)** : `GET /api/reservations`, `GET /api/reservations/{id}` et `PUT /api/reservations/{id}` ne filtrent pas encore par propriétaire authentifié ; un compte non-admin authentifié peut encore consulter ou modifier une réservation d'un autre utilisateur.
+2. **Identité déduite du principal authentifié** : `userId` (création) et `revokedBy` (révocation) proviennent encore du corps de la requête au lieu d'être imposés depuis le `User` authentifié dans `SecurityContextHolder`.
+3. **Transitions de statut contrôlées** : `PUT /api/reservations/{id}` accepte encore un statut arbitraire (`CANCELLED` / `REVOKED` / `CONFIRMED`) ; les transitions doivent être restreintes (annulation réservée au titulaire avant fin de réservation selon `SC-36`, révocation réservée à `ADMIN` avec traçabilité selon `SC-43`).
+
+### Catalogue des salles (`SC-22`)
 
 `GET /api/rooms` (**DTO de liste**, catalogue) retourne uniquement les salles actives, triées par bâtiment puis code, avec `id`, `code`, `name`, `building`, `capacity` et `equipment` (liste triée de `{id, name}`, `[]` si la salle n'a aucun équipement). Il n'expose ni `active` ni `equipmentIds`. `GET /api/rooms/{id}` (**DTO de détail**) conserve `active` et `equipmentIds` (identifiants seulement) et reste disponible pour une salle désactivée ; une liste d'administration des salles inactives sera traitée dans une mission ultérieure. Un catalogue vide est un tableau JSON `[]`.
 
@@ -120,9 +157,11 @@ La consultation du catalogue des salles **exige une authentification** : `GET` e
 | --- | --- |
 | `200` | Lecture, connexion ou modification réussie |
 | `201` | Création réussie ; l'en-tête `Location` indique la ressource |
-| `204` | Suppression réussie, sans corps |
+| `204` | Suppression ou déconnexion réussie, sans corps |
 | `400` | Entrée invalide, JSON illisible, début dans le passé ou salle/compte désactivé |
-| `404` | Ressource ou identifiant de relation inexistant |
+| `401` | Authentification absente, mal formée, invalide, expirée ou révoquée |
+| `403` | Rôle insuffisant, compte désactivé ou route/méthode interdite |
+| `404` | Ressource ou identifiant de relation inexistant (pour un utilisateur autorisé) |
 | `409` | Unicité en conflit, chevauchement de réservation, ou suppression empêchée par une relation |
 
 ## Règles métier
@@ -163,19 +202,24 @@ La réponse ajoute `id`, `endAt` (= `startAt` + 7 jours), `status`, `createdAt` 
 
 ## Parcours de démonstration
 
-Avec l'API démarrée (localement ou via Docker) :
+Avec l'API démarrée avec le profil `demo` (voir [`docs/demo-comptes.md`](docs/demo-comptes.md)) :
 
 ```bash
 B=http://localhost:8080/api
-EQ=$(curl -s -X POST $B/equipment -H 'Content-Type: application/json' -d '{"name":"Projecteur"}' | jq -r .id)
-US=$(curl -s -X POST $B/users -H 'Content-Type: application/json' \
+TOKEN_ADMIN=$(curl -s -X POST $B/auth/login -H 'Content-Type: application/json' \
+  -d '{"email":"admin.demo@smartcampus.test","password":"DemoAdmin123!"}' | jq -r .token)
+AUTH="Authorization: Bearer $TOKEN_ADMIN"
+
+EQ=$(curl -s -X POST $B/equipment -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"name":"Projecteur"}' | jq -r .id)
+US=$(curl -s -X POST $B/users -H "$AUTH" -H 'Content-Type: application/json' \
   -d '{"email":"amina@ensa.ma","password":"secret123","fullName":"Amina","role":"STUDENT"}' | jq -r .id)
-RM=$(curl -s -X POST $B/rooms -H 'Content-Type: application/json' \
+RM=$(curl -s -X POST $B/rooms -H "$AUTH" -H 'Content-Type: application/json' \
   -d "{\"code\":\"A101\",\"name\":\"A101\",\"building\":\"B1\",\"capacity\":30,\"equipmentIds\":[\"$EQ\"]}" | jq -r .id)
-curl -s -X POST $B/reservations -H 'Content-Type: application/json' \
+curl -s -X POST $B/reservations -H "$AUTH" -H 'Content-Type: application/json' \
   -d "{\"roomId\":\"$RM\",\"userId\":\"$US\",\"startAt\":\"2026-12-01T09:00:00Z\"}" | jq
 ```
 
 ## Vérification automatisée
 
-`./mvnw clean verify` compile, exécute les tests et produit le JAR exécutable. La suite (10 tests) couvre le CRUD complet, les réponses plates, les valeurs par défaut, les références inexistantes, les validations, la durée de 7 jours, le refus des chevauchements, l'annulation, la révocation, le hash BCrypt et `/actuator/health`.
+`./mvnw clean verify` compile, exécute les tests et produit le JAR exécutable. La suite couvre le CRUD complet, l'authentification par sessions opaques, le seed de démonstration, le catalogue de salles et son tri déterministe, les réponses plates, les validations, la durée de 7 jours, le refus des chevauchements, la matrice RBAC globale (`401`/`403`/politique `denyAll`), le hash BCrypt et `/actuator/health`.

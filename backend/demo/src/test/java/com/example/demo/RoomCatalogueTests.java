@@ -1,5 +1,6 @@
 package com.example.demo;
 
+import com.example.demo.entity.Role;
 import com.example.demo.repository.AuthSessionRepository;
 import com.example.demo.repository.EquipmentRepository;
 import com.example.demo.repository.ReservationRepository;
@@ -12,6 +13,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
 
@@ -36,12 +38,17 @@ class RoomCatalogueTests {
     @Autowired ReservationRepository reservationRepository;
     @Autowired UserRepository userRepository;
     @Autowired AuthSessionRepository authSessionRepository;
+    @Autowired PasswordEncoder passwordEncoder;
 
-    private String cachedAuthorization;
+    private SecurityTestSupport security;
+    private String cachedAdminAuthorization;
+    private String cachedReaderAuthorization;
 
     @BeforeEach
     void resetDatabase() {
-        cachedAuthorization = null;
+        security = new SecurityTestSupport(mvc, userRepository, passwordEncoder);
+        cachedAdminAuthorization = null;
+        cachedReaderAuthorization = null;
         authSessionRepository.deleteAll();
         reservationRepository.deleteAll();
         roomRepository.deleteAll();
@@ -88,6 +95,7 @@ class RoomCatalogueTests {
         String micro = createEquipment("Micro");
         String audio = createEquipment("Audio");
         mvc.perform(post("/api/rooms")
+                        .header(HttpHeaders.AUTHORIZATION, adminAuthorization())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"code":"D404","name":"Salle D","building":"Sciences","capacity":15,
@@ -120,45 +128,34 @@ class RoomCatalogueTests {
                 .andExpect(jsonPath("$[0].equipment").isEmpty());
     }
 
-    /** Cree (une fois par test) un compte STUDENT via l'API puis s'authentifie via le vrai login. */
-    private String readerAuthorization() throws Exception {
-        if (cachedAuthorization == null) {
-            mvc.perform(post("/api/users")
-                            .contentType(MediaType.APPLICATION_JSON)
-                            .content("""
-                                    {"email":"lecteur@univ.test","password":"secret123",
-                                     "fullName":"Lecteur catalogue","role":"STUDENT","active":true}
-                                    """))
-                    .andExpect(status().isCreated());
-            String body = mvc.perform(post("/api/auth/login")
-                            .contentType(MediaType.APPLICATION_JSON)
-                            .content("{\"email\":\"lecteur@univ.test\",\"password\":\"secret123\"}"))
-                    .andExpect(status().isOk())
-                    .andReturn().getResponse().getContentAsString();
-            cachedAuthorization = "Bearer " + com.jayway.jsonpath.JsonPath.<String>read(body, "$.token");
+    /** Initialise (une fois par test) un compte ADMIN puis s'authentifie via le vrai login. */
+    private String adminAuthorization() throws Exception {
+        if (cachedAdminAuthorization == null) {
+            cachedAdminAuthorization = security.seedAndAuthenticate(
+                    "admin-catalogue@univ.test", "AdminSecret123!", Role.ADMIN);
         }
-        return cachedAuthorization;
+        return cachedAdminAuthorization;
+    }
+
+    /** Initialise (une fois par test) un compte STUDENT puis s'authentifie via le vrai login. */
+    private String readerAuthorization() throws Exception {
+        if (cachedReaderAuthorization == null) {
+            cachedReaderAuthorization = security.seedAndAuthenticate(
+                    "lecteur@univ.test", "secret123", Role.STUDENT);
+        }
+        return cachedReaderAuthorization;
     }
 
     private String createEquipment(String name) throws Exception {
-        String body = mvc.perform(post("/api/equipment")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"name\":\"" + name + "\"}"))
-                .andExpect(status().isCreated())
-                .andReturn().getResponse().getContentAsString();
-        return com.jayway.jsonpath.JsonPath.read(body, "$.id");
+        return security.createEquipmentAsAdmin(adminAuthorization(), name);
     }
 
     private void createRoom(String code, String name, String building, int capacity,
             boolean active, String equipmentId) throws Exception {
-        String equipmentJson = equipmentId == null ? "" : ",\"" + equipmentId + "\"";
-        mvc.perform(post("/api/rooms")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"code":"%s","name":"%s","building":"%s","capacity":%d,
-                                 "active":%s,"equipmentIds":[%s]}
-                                """.formatted(code, name, building, capacity, active,
-                                equipmentId == null ? "" : equipmentJson.substring(1))))
-                .andExpect(status().isCreated());
+        if (equipmentId == null) {
+            security.createRoomAsAdmin(adminAuthorization(), code, name, building, capacity, active);
+        } else {
+            security.createRoomAsAdmin(adminAuthorization(), code, name, building, capacity, active, equipmentId);
+        }
     }
 }

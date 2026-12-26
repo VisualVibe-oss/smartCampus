@@ -1,5 +1,6 @@
 package com.example.demo;
 
+import com.example.demo.entity.Role;
 import com.example.demo.repository.AuthSessionRepository;
 import com.example.demo.repository.EquipmentRepository;
 import com.example.demo.repository.ReservationRepository;
@@ -17,6 +18,7 @@ import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
@@ -52,12 +54,15 @@ class DemoApplicationTests {
     @Autowired UserRepository userRepository;
     @Autowired ReservationRepository reservationRepository;
     @Autowired AuthSessionRepository authSessionRepository;
+    @Autowired PasswordEncoder passwordEncoder;
 
-    private String cachedAuthorization;
+    private SecurityTestSupport security;
+    private String cachedAdminAuthorization;
 
     @BeforeEach
     void resetDatabase() {
-        cachedAuthorization = null;
+        security = new SecurityTestSupport(mvc, userRepository, passwordEncoder);
+        cachedAdminAuthorization = null;
         authSessionRepository.deleteAll();
         reservationRepository.deleteAll();
         roomRepository.deleteAll();
@@ -72,27 +77,27 @@ class DemoApplicationTests {
         String roomId = createRoom(equipmentId);
         String reservationId = createReservation(roomId, userId);
 
-        mvc.perform(get("/api/equipment/{id}", equipmentId))
+        mvc.perform(get("/api/equipment/{id}", equipmentId).header(HttpHeaders.AUTHORIZATION, adminAuthorization()))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.name").value("Projecteur"));
-        mvc.perform(get("/api/rooms/{id}", roomId).header(HttpHeaders.AUTHORIZATION, readerAuthorization()))
+        mvc.perform(get("/api/rooms/{id}", roomId).header(HttpHeaders.AUTHORIZATION, adminAuthorization()))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.active").value(true))
                 .andExpect(jsonPath("$.code").value("A101"))
                 .andExpect(jsonPath("$.equipmentIds[0]").value(equipmentId))
                 .andExpect(jsonPath("$.equipment").doesNotExist())
                 .andExpect(jsonPath("$.description").doesNotExist());
-        mvc.perform(get("/api/rooms").header(HttpHeaders.AUTHORIZATION, readerAuthorization()))
+        mvc.perform(get("/api/rooms").header(HttpHeaders.AUTHORIZATION, adminAuthorization()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[0].code").value("A101"))
                 .andExpect(jsonPath("$[0].name").value("A101"))
                 .andExpect(jsonPath("$[0].building").value("Sciences"))
                 .andExpect(jsonPath("$[0].capacity").value(30))
                 .andExpect(jsonPath("$[0].equipment[0].name").value("Projecteur"));
-        mvc.perform(get("/api/users/{id}", userId))
+        mvc.perform(get("/api/users/{id}", userId).header(HttpHeaders.AUTHORIZATION, adminAuthorization()))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.active").value(true))
                 .andExpect(jsonPath("$.createdAt").isString())
                 .andExpect(jsonPath("$.password").doesNotExist())
                 .andExpect(jsonPath("$.passwordHash").doesNotExist());
-        mvc.perform(get("/api/reservations/{id}", reservationId))
+        mvc.perform(get("/api/reservations/{id}", reservationId).header(HttpHeaders.AUTHORIZATION, adminAuthorization()))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.roomId").value(roomId))
                 .andExpect(jsonPath("$.userId").value(userId))
                 .andExpect(jsonPath("$.status").value("CONFIRMED"))
@@ -103,10 +108,10 @@ class DemoApplicationTests {
                 .andExpect(jsonPath("$.user").doesNotExist());
 
         for (String resource : new String[]{"equipment", "rooms", "users", "reservations"}) {
-            mvc.perform(get("/api/" + resource).header(HttpHeaders.AUTHORIZATION, readerAuthorization()))
+            mvc.perform(get("/api/" + resource).header(HttpHeaders.AUTHORIZATION, adminAuthorization()))
                     .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value("users".equals(resource) ? 2 : 1));
         }
-        mvc.perform(get("/api/users"))
+        mvc.perform(get("/api/users").header(HttpHeaders.AUTHORIZATION, adminAuthorization()))
                 .andExpect(jsonPath("$[0].passwordHash").doesNotExist());
 
         putJson("/api/equipment/" + equipmentId, """
@@ -129,9 +134,11 @@ class DemoApplicationTests {
 
         for (String path : new String[]{"reservations/" + reservationId, "rooms/" + roomId,
                 "equipment/" + equipmentId, "users/" + userId}) {
-            mvc.perform(delete("/api/" + path)).andExpect(status().isNoContent())
+            mvc.perform(delete("/api/" + path).header(HttpHeaders.AUTHORIZATION, adminAuthorization()))
+                    .andExpect(status().isNoContent())
                     .andExpect(content().string(""));
-            mvc.perform(get("/api/" + path).header(HttpHeaders.AUTHORIZATION, readerAuthorization())).andExpect(status().isNotFound());
+            mvc.perform(get("/api/" + path).header(HttpHeaders.AUTHORIZATION, adminAuthorization()))
+                    .andExpect(status().isNotFound());
         }
     }
 
@@ -203,10 +210,11 @@ class DemoApplicationTests {
     @Test
     void missingResourcesAndRelationsReturn404() throws Exception {
         mvc.perform(get("/api/rooms/00000000-0000-0000-0000-000000000000")
-                .header(HttpHeaders.AUTHORIZATION, readerAuthorization())).andExpect(status().isNotFound());
+                .header(HttpHeaders.AUTHORIZATION, adminAuthorization())).andExpect(status().isNotFound());
         putJson("/api/equipment/00000000-0000-0000-0000-000000000000", "{\"name\":\"Absent\"}")
                 .andExpect(status().isNotFound());
-        mvc.perform(delete("/api/users/00000000-0000-0000-0000-000000000000")).andExpect(status().isNotFound());
+        mvc.perform(delete("/api/users/00000000-0000-0000-0000-000000000000")
+                .header(HttpHeaders.AUTHORIZATION, adminAuthorization())).andExpect(status().isNotFound());
         postJson("/api/rooms", """
                 {"code":"A101","name":"A101","building":"Sciences","capacity":30,
                  "equipmentIds":["00000000-0000-0000-0000-000000000000"]}
@@ -229,7 +237,7 @@ class DemoApplicationTests {
                 {"email":"incorrect","password":"secret123","fullName":"Amina","role":"STUDENT"}
                 """).andExpect(status().isBadRequest());
         postJson("/api/reservations", "{\"roomId\":\"abc\"}").andExpect(status().isBadRequest());
-        mvc.perform(get("/api/rooms/not-a-uuid").header(HttpHeaders.AUTHORIZATION, readerAuthorization()))
+        mvc.perform(get("/api/rooms/not-a-uuid").header(HttpHeaders.AUTHORIZATION, adminAuthorization()))
                 .andExpect(status().isBadRequest());
     }
 
@@ -243,9 +251,12 @@ class DemoApplicationTests {
         String roomId = createRoom(equipmentId);
         String reservationId = createReservation(roomId, userId);
 
-        mvc.perform(delete("/api/equipment/{id}", equipmentId)).andExpect(status().isConflict());
-        mvc.perform(delete("/api/rooms/{id}", roomId)).andExpect(status().isConflict());
-        mvc.perform(delete("/api/users/{id}", userId)).andExpect(status().isConflict());
+        mvc.perform(delete("/api/equipment/{id}", equipmentId)
+                .header(HttpHeaders.AUTHORIZATION, adminAuthorization())).andExpect(status().isConflict());
+        mvc.perform(delete("/api/rooms/{id}", roomId)
+                .header(HttpHeaders.AUTHORIZATION, adminAuthorization())).andExpect(status().isConflict());
+        mvc.perform(delete("/api/users/{id}", userId)
+                .header(HttpHeaders.AUTHORIZATION, adminAuthorization())).andExpect(status().isConflict());
         assertThat(reservationRepository.existsById(java.util.UUID.fromString(reservationId))).isTrue();
         assertThat(roomRepository.existsById(java.util.UUID.fromString(roomId))).isTrue();
         assertThat(userRepository.existsById(java.util.UUID.fromString(userId))).isTrue();
@@ -287,19 +298,13 @@ class DemoApplicationTests {
                 .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("UP"));
     }
 
-    /** Cree (une fois par test) un compte STAFF via l'API puis s'authentifie via le vrai login. */
-    private String readerAuthorization() throws Exception {
-        if (cachedAuthorization == null) {
-            postJson("/api/users", """
-                    {"email":"lecteur@example.test","password":"secret123","fullName":"Lecteur",
-                     "role":"STAFF","active":true}
-                    """).andExpect(status().isCreated());
-            String body = postJson("/api/auth/login",
-                    "{\"email\":\"lecteur@example.test\",\"password\":\"secret123\"}")
-                    .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
-            cachedAuthorization = "Bearer " + JsonPath.<String>read(body, "$.token");
+    /** Initialise (une fois par test) un compte ADMIN via UserRepository puis s'authentifie via le vrai login. */
+    private String adminAuthorization() throws Exception {
+        if (cachedAdminAuthorization == null) {
+            cachedAdminAuthorization = security.seedAndAuthenticate(
+                    "bootstrap-admin@example.test", "AdminSecret123!", Role.ADMIN);
         }
-        return cachedAuthorization;
+        return cachedAdminAuthorization;
     }
 
     private String createEquipment() throws Exception {
@@ -356,11 +361,17 @@ class DemoApplicationTests {
     }
 
     private ResultActions postJson(String path, String json) throws Exception {
-        return mvc.perform(post(path).contentType(MediaType.APPLICATION_JSON).content(json));
+        return mvc.perform(post(path)
+                .header(HttpHeaders.AUTHORIZATION, adminAuthorization())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json));
     }
 
     private ResultActions putJson(String path, String json) throws Exception {
-        return mvc.perform(put(path).contentType(MediaType.APPLICATION_JSON).content(json));
+        return mvc.perform(put(path)
+                .header(HttpHeaders.AUTHORIZATION, adminAuthorization())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json));
     }
 
     private String userJson(String extraFields) {
