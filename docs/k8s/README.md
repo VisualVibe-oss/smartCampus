@@ -35,7 +35,7 @@ Les deux workloads consomment exactement le même `Secret` (`smartcampus-db-secr
 
 - `kubectl` configuré sur le contexte Kubernetes cible (`kubectl config current-context`).
 - Un cluster Kubernetes disponible (local tel que `kind`, `minikube`, Docker Desktop Kubernetes, ou cluster distant).
-- L'image applicative `smartcampus:1.0` construite et accessible par le cluster (conformément à `k8s/deployment.yaml`).
+- L'image applicative backend versionnée par SHA Git (`smartcampus-backend:sha-<short-sha>`) construite depuis les sources (`backend/Dockerfile`) et accessible par le cluster (voir [`docs/docker/README.md`](../docker/README.md)). Ne pas utiliser `latest` ni réutiliser un tag fixe.
 - Le namespace cible créé et sélectionné (ou précisé explicitement avec `-n <namespace>` dans toutes les commandes).
 
 ---
@@ -106,12 +106,21 @@ Respecter l'ordre suivant afin que les pods disposent du `Secret` et du `ConfigM
    kubectl apply -f k8s/postgres.yaml
    kubectl rollout status deployment/postgres
    ```
-4. **Déployer l'API SmartCampus et son Service** :
-   ```bash
+4. **Déployer l'API SmartCampus et son Service** (en ciblant explicitement le tag Git SHA construit) :
+   ```powershell
+   $gitSha = (git rev-parse --short HEAD)
    kubectl apply -f k8s/deployment.yaml
+   kubectl set image deployment/smartcampus "smartcampus=smartcampus-backend:sha-$gitSha"
    kubectl apply -f k8s/service.yaml
    kubectl rollout status deployment/smartcampus
    ```
+
+### Durcissement sécurité du Deployment backend (`SC-133`)
+
+`k8s/deployment.yaml` est compatible avec le standard Kubernetes **Pod Security `restricted`** :
+- **Pod `securityContext`** : `runAsNonRoot: true`, `runAsUser: 10001`, `runAsGroup: 10001`, `fsGroup: 10001`, `seccompProfile.type: RuntimeDefault`.
+- **Conteneur `securityContext`** : `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true`, `capabilities.drop: [ALL]`.
+- **Espace temporaire** : volume `emptyDir` (`sizeLimit: 128Mi`) monté sur `/tmp` (aligné avec `-Djava.io.tmpdir=/tmp` de l'image).
 
 > Une fois le Secret `smartcampus-db-secret` créé dans le cluster, `kubectl apply -f k8s/` peut également être exécuté : le répertoire `k8s/` ne contient que les manifestes non sensibles (`configmap.yaml`, `postgres.yaml`, `deployment.yaml`, `service.yaml`). Les fichiers d'exemple dans `docs/k8s/` ne sont jamais appliqués par cette commande.
 
@@ -282,4 +291,4 @@ Cohérence des ports : Service `smartcampus` (`port: 80` → `targetPort: 8080`)
 
 - **Pod `smartcampus` en `CrashLoopBackOff` avec erreur Flyway `Found non-empty schema`** : le PVC `postgres-data` contient déjà des tables sans `flyway_schema_history`. Ne jamais supprimer le PVC : consulter [`backend/demo/docs/database-migrations.md`](../../backend/demo/docs/database-migrations.md) pour la sauvegarde et l'adoption.
 - **Pod `smartcampus` `0/1 Ready` (`Running`)** : `liveness` est UP mais `readiness` retourne `503` (PostgreSQL indisponible ou mot de passe incohérent avec `smartcampus-db-secret`). Vérifier `kubectl describe pod` et `kubectl logs deployment/smartcampus` sans afficher de secret.
-- **`ImagePullBackOff` sur `smartcampus:1.0`** : construire l'image localement (`docker build -t smartcampus:1.0 -f backend/Dockerfile .`) et la charger dans le cluster cible (ex. `minikube image load smartcampus:1.0` ou `kind load docker-image smartcampus:1.0` ; directement partagée sous Docker Desktop Kubernetes).
+- **`ImagePullBackOff` sur `smartcampus-backend:sha-...`** : construire l'image versionnée depuis les sources (`docker build -f backend/Dockerfile -t smartcampus-backend:sha-<SHA> .`), la charger dans le cluster cible (`minikube image load smartcampus-backend:sha-<SHA>` ou `kind load docker-image smartcampus-backend:sha-<SHA>` ; directement partagée sous Docker Desktop Kubernetes), puis mettre à jour l'image via `kubectl set image deployment/smartcampus smartcampus=smartcampus-backend:sha-<SHA>`. Voir [`docs/docker/README.md`](../docker/README.md).

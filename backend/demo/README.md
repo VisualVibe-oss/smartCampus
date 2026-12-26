@@ -112,20 +112,34 @@ Les classes `*PostgresIT` (Failsafe, profil `postgres-it`) valident les migratio
 
 ## Docker et Docker Compose
 
-Depuis la racine du dépôt, après avoir produit le JAR (`cd backend/demo && ./mvnw package -DskipTests`) :
+Le build Docker est **multi-stage et 100 % autonome depuis les sources** (`backend/Dockerfile`, JDK 21 pour la compilation et les 232 tests H2, JRE 21 Alpine non-root `10001:10001` en lecture seule pour l'exécution) : aucun JAR précompilé sur le poste n'est requis.
 
-```bash
-cp .env.example .env   # puis renseigner POSTGRES_PASSWORD
+Depuis la racine du dépôt (PowerShell) :
+
+```powershell
+Copy-Item .env.example .env   # puis renseigner POSTGRES_PASSWORD
+$env:DOCKER_BUILDKIT = '1'
+$env:VCS_REF = (git rev-parse --short HEAD)
+$env:BUILD_DATE = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+$env:SMARTCAMPUS_IMAGE_TAG = "sha-$($env:VCS_REF)"
+
 docker compose build
 docker compose up -d
 docker compose logs -f api
 ```
 
-`compose.yaml` démarre **PostgreSQL 17** (volume persistant `postgres_data`, sans montage `schema.sql`) et l'**API** exposée sur `http://localhost:8080` avec **`SPRING_PROFILES_ACTIVE=${SPRING_PROFILES_ACTIVE:-postgres}`** :
+Contrôle automatisé de sécurité et de conformité de l'image :
+
+```powershell
+.\backend\scripts\verify-docker-image.ps1 -Image "smartcampus-backend:sha-$(git rev-parse --short HEAD)"
+```
+
+`compose.yaml` démarre **PostgreSQL 17** (volume persistant `postgres_data`, sans montage `schema.sql`) et l'**API** (`read_only: true`, `tmpfs /tmp`, `cap_drop: [ALL]`, `no-new-privileges:true`) exposée sur `http://localhost:8080` avec **`SPRING_PROFILES_ACTIVE=${SPRING_PROFILES_ACTIVE:-postgres}`** :
 - Sur une base vide, Flyway applique automatiquement les migrations **V1 à V10** (extension `btree_gist`, contrainte anti-chevauchement `no_overlapping_reservations`, 9 tables métier/sécurité) puis Hibernate valide le schéma (`ddl-auto=validate`).
 - Le profil `demo` et le mode JWT restent **désactivés par défaut** (pour charger volontairement les données de démonstration en local : définir `SPRING_PROFILES_ACTIVE=postgres,demo` dans `.env`).
-- Le service `api` attend que PostgreSQL soit `healthy` (`pg_isready -h 127.0.0.1`) et expose son propre healthcheck sur `/actuator/health/readiness`.
+- Le service `api` attend que PostgreSQL soit `healthy` (`pg_isready -h 127.0.0.1`) et expose son propre healthcheck sur `/actuator/health/readiness` (via `wget` natif, sans paquet OS additionnel).
 - Si un volume `postgres_data` historique existait avant l'activation de Flyway, **ne jamais le supprimer** : suivre la procédure de sauvegarde et d'adoption de [`docs/database-migrations.md`](docs/database-migrations.md).
+- Guide complet (architecture multi-stage, contexte Docker, stratégie de tags Git SHA, durcissement et dépannage) : [`docs/docker/README.md`](../../docs/docker/README.md).
 
 ## Données et comptes de démonstration (`SC-26`)
 
