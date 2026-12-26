@@ -1,13 +1,42 @@
+# VCS et IDE
 .git
+**/.git
 .idea
 **/.idea
 **/.vscode
-**/src
-**/.mvn
+**/*.iml
+**/*.ipr
+**/*.iws
+
+# Artéfacts de build, outils locaux, donnees et journaux (ne jamais exclure src ni .mvn)
+**/target
+**/.tools
 **/data
 **/*.log
+**/*.tmp
+**/*.swp
+**/*~
+
+# Variables d'environnement et secrets locaux
 .env
 .env.*
+**/*.env
+!**/.env.example
+
+# Cles privees et certificats sensibles
+**/*.pem
+**/*.key
+**/*.p12
+**/*.jks
+**/*.pfx
+
+# Sauvegardes et dumps PostgreSQL
+**/*.bak
+**/*.dump
+**/*.pgdump
+**/*.sql.gz
+
+# Secrets Kubernetes locaux
 k8s/secret.yaml
 k8s/secret.yml
 k8s/secret-*.yaml
