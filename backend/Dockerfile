@@ -27,11 +27,33 @@ RUN --mount=type=cache,id=smartcampus-m2,target=/root/.m2 \
 COPY backend/demo/src ./src
 
 # Compiler, executer la suite de tests unitaires/H2 (Surefire) et produire le JAR Spring Boot.
+# Selectionne deterministement un unique JAR Spring Boot executable (contenant BOOT-INF/classes/)
+# et echoue explicitement si aucun ou plusieurs JAR executables sont trouves.
 # Les tests d'integration PostgreSQL 17 (-Ppostgres-it / Testcontainers) s'executent sur l'hote
 # ou en CI separement, sans jamais monter le socket Docker dans le build d'image.
 RUN --mount=type=cache,id=smartcampus-m2,target=/root/.m2 \
     ./mvnw -B clean verify \
-    && cp target/demo-0.0.1-SNAPSHOT.jar /workspace/app.jar
+    && sh -eu -c ' \
+        matched=""; \
+        count=0; \
+        for candidate in target/*.jar; do \
+            [ -f "$candidate" ] || continue; \
+            case "$candidate" in \
+                *-sources.jar|*-javadoc.jar|*-tests.jar|*-plain.jar) continue ;; \
+            esac; \
+            if jar tf "$candidate" | grep -E "^BOOT-INF/classes/" >/dev/null; then \
+                matched="$candidate"; \
+                count=$((count + 1)); \
+            fi; \
+        done; \
+        if [ "$count" -ne 1 ]; then \
+            echo "ERROR: Expected exactly 1 executable Spring Boot JAR in target/, found $count" >&2; \
+            ls -la target/ >&2; \
+            exit 1; \
+        fi; \
+        echo "Selected executable Spring Boot JAR: $matched"; \
+        cp "$matched" /workspace/app.jar \
+    '
 
 # ==============================================================================
 # Stage 2 — Image d'execution minimale, non-root et durcie (JRE 21 uniquement)
