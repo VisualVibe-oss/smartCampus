@@ -86,6 +86,15 @@ SPRING_DATASOURCE_PASSWORD=<mot de passe>
 
 Une base PostgreSQL existante (créée par Hibernate ou par `docs/schema.sql`) est **refusée** par Flyway tant qu'elle n'a pas été adoptée explicitement (pré-vérification en lecture seule, puis baseline à la version 1). Il n'y a aucun `baseline-on-migrate` implicite et `flyway clean` est désactivé. Procédure complète, création d'une migration et limites : [`docs/database-migrations.md`](docs/database-migrations.md). `docs/schema.sql` reste le schéma de référence lisible. `compose.yaml` n'est pas modifié et continue d'initialiser la base avec ce fichier.
 
+### Tests : H2 et PostgreSQL 17
+
+```powershell
+.\mvnw.cmd -B clean verify                  # tests H2 uniquement, sans Docker
+.\mvnw.cmd -B clean verify -Ppostgres-it    # + tests PostgreSQL 17 (Testcontainers, Docker requis)
+```
+
+Les classes `*PostgresIT` (Failsafe, profil `postgres-it`) valident les migrations, l'adoption d'une base existante, l'authentification, le catalogue et les réservations (durée, chevauchement, concurrence) sur un vrai PostgreSQL 17 jetable. Sans Docker, ce profil échoue explicitement. Détails : [`docs/postgresql-integration-tests.md`](docs/postgresql-integration-tests.md).
+
 ## Docker et Docker Compose
 
 Depuis la racine du dépôt, après avoir produit le JAR (`cd backend/demo && ../mvnw package -DskipTests`) :
