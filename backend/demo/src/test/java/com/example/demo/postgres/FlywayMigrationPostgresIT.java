@@ -16,7 +16,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Cycle de vie Flyway sur une base VIDE : création, validation Hibernate, objets, redémarrage. */
 class FlywayMigrationPostgresIT {
 
-    static final List<String> EXPECTED_VERSIONS = List.of("1", "2", "3", "4", "5", "6", "7");
+    static final List<String> EXPECTED_VERSIONS = List.of("1", "2", "3", "4", "5", "6", "7", "8", "9");
 
     static Flyway flyway(IsolatedDatabase database) {
         return Flyway.configure()
@@ -46,7 +46,8 @@ class FlywayMigrationPostgresIT {
             assertThat(jdbc.queryForList("SELECT DISTINCT success FROM flyway_schema_history", Boolean.class))
                     .containsExactly(true);
             assertThat(tables(jdbc)).containsExactlyInAnyOrder("users", "rooms", "equipments", "room_equipments",
-                    "reservations", "auth_sessions", "login_attempts", "flyway_schema_history");
+                    "reservations", "auth_sessions", "login_attempts", "refresh_token_families",
+                    "refresh_tokens", "flyway_schema_history");
             assertThat(extensions(jdbc)).contains("btree_gist");
         }
     }
@@ -115,12 +116,32 @@ class FlywayMigrationPostgresIT {
                     "ck_reservations_revoked_state", "no_overlapping_reservations",
                     "auth_sessions_pkey", "auth_sessions_user_id_fkey", "uq_auth_sessions_token_hash",
                     "ck_auth_sessions_token_hash_sha256", "ck_auth_sessions_expiry_after_creation",
+                    "uq_auth_sessions_session_id", "uq_auth_sessions_sid_user",
+                    "ck_auth_sessions_type", "ck_auth_sessions_type_token_hash", "ck_auth_sessions_revoked_at",
                     "login_attempts_pkey", "ck_login_attempts_hash_sha256",
-                    "ck_login_attempts_failures_non_negative", "ck_login_attempts_expiry_after_update");
+                    "ck_login_attempts_failures_non_negative", "ck_login_attempts_expiry_after_update",
+                    "refresh_token_families_pkey", "uq_refresh_token_families_session",
+                    "uq_refresh_token_families_identity", "fk_refresh_token_families_user",
+                    "fk_refresh_token_families_session", "ck_refresh_token_families_expiry",
+                    "ck_refresh_token_families_revoked_at", "ck_refresh_token_families_version",
+                    "refresh_tokens_pkey", "fk_refresh_tokens_user", "fk_refresh_tokens_session",
+                    "fk_refresh_tokens_family", "fk_refresh_tokens_family_identity",
+                    "fk_refresh_tokens_replaced_by", "uq_refresh_tokens_token_hash",
+                    "uq_refresh_tokens_family_generation", "ck_refresh_tokens_hash_sha256",
+                    "ck_refresh_tokens_generation_positive", "ck_refresh_tokens_expiry_after_creation",
+                    "ck_refresh_tokens_family_expiry", "ck_refresh_tokens_consumed_at",
+                    "ck_refresh_tokens_revoked_at", "ck_refresh_tokens_replaced_by",
+                    "ck_refresh_tokens_version");
             assertThat(indexes(jdbc)).contains("uq_users_email_ci", "idx_reservations_user",
                     "idx_reservations_room_start", "idx_reservations_revoked_by", "idx_room_equipments_equipment",
                     "idx_auth_sessions_user", "idx_auth_sessions_expires_at",
-                    "idx_login_attempts_expires_at", "idx_login_attempts_updated_at");
+                    "idx_auth_sessions_active_sid", "idx_auth_sessions_user_active",
+                    "idx_login_attempts_expires_at", "idx_login_attempts_updated_at",
+                    "idx_refresh_token_families_user", "idx_refresh_token_families_active",
+                    "idx_refresh_token_families_expires_at",
+                    "idx_refresh_tokens_user", "idx_refresh_tokens_session",
+                    "idx_refresh_tokens_active_family", "idx_refresh_tokens_expires_at",
+                    "uq_refresh_tokens_replaced_by");
 
             // La contrainte d'exclusion est bien un index GiST partiel sur les réservations CONFIRMED.
             String exclusion = jdbc.queryForObject(
@@ -141,6 +162,12 @@ class FlywayMigrationPostgresIT {
                     .containsEntry("reservations.end_at", "timestamp with time zone")
                     .containsEntry("reservations.revocation_reason", "text")
                     .containsEntry("auth_sessions.id", "bigint")
+                    .containsEntry("auth_sessions.session_id", "uuid")
+                    .containsEntry("auth_sessions.session_type", "character varying")
+                    .containsEntry("auth_sessions.revoked_at", "timestamp with time zone")
+                    .containsEntry("refresh_token_families.id", "uuid")
+                    .containsEntry("refresh_tokens.id", "uuid")
+                    .containsEntry("refresh_tokens.replaced_by", "uuid")
                     .containsEntry("rooms.capacity", "integer");
         }
     }

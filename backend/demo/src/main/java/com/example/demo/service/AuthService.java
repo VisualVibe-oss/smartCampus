@@ -4,6 +4,7 @@ import com.example.demo.dto.LoginRequest;
 import com.example.demo.dto.LoginResponse;
 import com.example.demo.dto.UserResponse;
 import com.example.demo.entity.AuthSession;
+import com.example.demo.entity.AuthSessionType;
 import com.example.demo.entity.User;
 import com.example.demo.exception.ForbiddenException;
 import com.example.demo.exception.UnauthorizedException;
@@ -79,10 +80,11 @@ public class AuthService {
         }
 
         Instant now = Instant.now(clock);
-        sessionRepository.deleteByExpiresAtBefore(now);
+        sessionRepository.deleteBySessionTypeAndExpiresAtBefore(AuthSessionType.OPAQUE, now);
 
         String token = generateToken();
         AuthSession session = new AuthSession();
+        session.setSessionType(AuthSessionType.OPAQUE);
         session.setTokenHash(hashToken(token));
         session.setUser(user);
         session.setCreatedAt(now);
@@ -115,7 +117,8 @@ public class AuthService {
             throw new UnauthorizedException(SESSION_REQUIRED);
         }
         AuthSession session = sessionRepository
-                .findByTokenHashAndExpiresAtAfter(hashToken(bearerToken.trim()), Instant.now(clock))
+                .findByTokenHashAndSessionTypeAndRevokedAtIsNullAndExpiresAtAfter(
+                        hashToken(bearerToken.trim()), AuthSessionType.OPAQUE, Instant.now(clock))
                 .orElseThrow(() -> new UnauthorizedException(INVALID_SESSION));
         if (!session.getUser().isActive()) {
             throw new ForbiddenException(DISABLED_ACCOUNT);

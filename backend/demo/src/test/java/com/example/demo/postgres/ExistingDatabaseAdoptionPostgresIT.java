@@ -209,9 +209,72 @@ class ExistingDatabaseAdoptionPostgresIT {
                 () -> new DatabaseFixtures(jdbc, null).user("ETUDIANT@UNIV.TEST", "STUDENT"),
                 SqlViolation.UNIQUE_VIOLATION, "uq_users_email_ci");
         assertThat(FlywayMigrationPostgresIT.extensions(jdbc)).contains("btree_gist");
+        // V8 enrichit auth_sessions (id, token_hash, user_id, created_at, expires_at, session_id, session_type, revoked_at).
         assertThat(jdbc.queryForObject(
                 "SELECT count(*) FROM information_schema.columns WHERE table_name = 'auth_sessions'", Integer.class))
-                .isEqualTo(5);
+                .isEqualTo(8);
+        assertThat(jdbc.queryForList(
+                "SELECT column_name FROM information_schema.columns WHERE table_name = 'auth_sessions'", String.class))
+                .containsExactlyInAnyOrder("id", "token_hash", "user_id", "created_at", "expires_at",
+                        "session_id", "session_type", "revoked_at");
+        assertThat(FlywayMigrationPostgresIT.tables(jdbc))
+                .contains("login_attempts", "refresh_token_families", "refresh_tokens");
+    }
+
+    // ---- Scénario D : migration incrémentale depuis un schéma V6 avec utilisateurs et sessions opaques --
+
+    @Test
+    void v6DatabaseWithUsersAndOpaqueSessionsMigratesCleanlyToLatestSchema() {
+        try (IsolatedDatabase database = IsolatedDatabase.create("migrate_from_v6")) {
+            // 1. Applique uniquement V1..V6 (état antérieur exact).
+            Flyway v6Flyway = Flyway.configure()
+                    .dataSource(database.url(), database.username(), database.password())
+                    .locations("classpath:db/migration")
+                    .target("6")
+                    .cleanDisabled(true)
+                    .load();
+            MigrateResult v6Result = v6Flyway.migrate();
+            assertThat(v6Result.success).isTrue();
+            assertThat(FlywayMigrationPostgresIT.appliedVersions(database.jdbc()))
+                    .containsExactly("1", "2", "3", "4", "5", "6");
+
+            JdbcTemplate jdbc = database.jdbc();
+            DatabaseFixtures fixtures = new DatabaseFixtures(jdbc, null);
+            UUID student = fixtures.user("v6.student@univ.test", "STUDENT");
+            UUID admin = fixtures.user("v6.admin@univ.test", "ADMIN");
+            String hash1 = "1".repeat(64);
+            String hash2 = "2".repeat(64);
+            fixtures.session(student, hash1, Instant.now().plus(8, ChronoUnit.HOURS));
+            fixtures.session(admin, hash2, Instant.now().plus(8, ChronoUnit.HOURS));
+
+            // 2. Exécute les migrations suivantes (V7, V8, V9).
+            MigrateResult upgradeResult = FlywayMigrationPostgresIT.flyway(database).migrate();
+            assertThat(upgradeResult.success).isTrue();
+            assertThat(upgradeResult.migrationsExecuted).isEqualTo(3);
+            assertThat(FlywayMigrationPostgresIT.appliedVersions(jdbc))
+                    .isEqualTo(FlywayMigrationPostgresIT.EXPECTED_VERSIONS);
+
+            // 3. Vérifie que les utilisateurs et sessions opaques existants sont intacts et enrichis.
+            assertThat(countRows(jdbc, "users")).isEqualTo(2);
+            List<Map<String, Object>> sessions = jdbc.queryForList(
+                    "SELECT token_hash, session_id, session_type, revoked_at FROM auth_sessions ORDER BY token_hash");
+            assertThat(sessions).hasSize(2);
+            assertThat(sessions.get(0)).containsEntry("token_hash", hash1)
+                    .containsEntry("session_type", "OPAQUE")
+                    .containsEntry("revoked_at", null);
+            assertThat(sessions.get(1)).containsEntry("token_hash", hash2)
+                    .containsEntry("session_type", "OPAQUE")
+                    .containsEntry("revoked_at", null);
+            UUID sid1 = (UUID) sessions.get(0).get("session_id");
+            UUID sid2 = (UUID) sessions.get(1).get("session_id");
+            assertThat(sid1).isNotNull();
+            assertThat(sid2).isNotNull().isNotEqualTo(sid1);
+
+            // 4. Démarrage complet avec Hibernate ddl-auto=validate sur la base migrée depuis V6.
+            try (ConfigurableApplicationContext context = ApplicationOnDatabase.start(database)) {
+                assertThat(context.isRunning()).isTrue();
+            }
+        }
     }
 
     // ---- Données ----------------------------------------------------------------------------------
@@ -298,9 +361,16 @@ class ExistingDatabaseAdoptionPostgresIT {
                     .addAnnotatedClass(AuthSession.class)
                     .buildMetadata();
             try (org.hibernate.SessionFactory sessionFactory = metadata.buildSessionFactory()) {
-                // Équivalent de ddl-auto=create sur une base vide : le DDL exact que produisait Hibernate.
+                // Équivalent de ddl-auto=create sur une base vide : le DDL exact que produisait Hibernate avant V8.
                 sessionFactory.getSchemaManager().exportMappedObjects(false);
             }
+            // Reproduit fidèlement le schéma historique à 5 colonnes d'auth_sessions avant V8.
+            database.jdbc().execute("""
+                    ALTER TABLE auth_sessions DROP COLUMN IF EXISTS session_id;
+                    ALTER TABLE auth_sessions DROP COLUMN IF EXISTS session_type;
+                    ALTER TABLE auth_sessions DROP COLUMN IF EXISTS revoked_at;
+                    ALTER TABLE auth_sessions ALTER COLUMN token_hash SET NOT NULL;
+                    """);
         } finally {
             StandardServiceRegistryBuilder.destroy(registry);
         }

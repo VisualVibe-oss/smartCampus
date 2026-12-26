@@ -8,6 +8,8 @@ import com.example.demo.exception.ConflictException;
 import com.example.demo.exception.InvalidRequestException;
 import com.example.demo.exception.ResourceNotFoundException;
 import com.example.demo.repository.AuthSessionRepository;
+import com.example.demo.repository.RefreshTokenFamilyRepository;
+import com.example.demo.repository.RefreshTokenRepository;
 import com.example.demo.repository.ReservationRepository;
 import com.example.demo.repository.UserRepository;
 import java.nio.charset.StandardCharsets;
@@ -23,13 +25,18 @@ public class UserService {
     private final UserRepository userRepository;
     private final ReservationRepository reservationRepository;
     private final AuthSessionRepository sessionRepository;
+    private final RefreshTokenFamilyRepository refreshTokenFamilyRepository;
+    private final RefreshTokenRepository refreshTokenRepository;
     private final PasswordEncoder passwordEncoder;
 
     public UserService(UserRepository userRepository, ReservationRepository reservationRepository,
-            AuthSessionRepository sessionRepository, PasswordEncoder passwordEncoder) {
+            AuthSessionRepository sessionRepository, RefreshTokenFamilyRepository refreshTokenFamilyRepository,
+            RefreshTokenRepository refreshTokenRepository, PasswordEncoder passwordEncoder) {
         this.userRepository = userRepository;
         this.reservationRepository = reservationRepository;
         this.sessionRepository = sessionRepository;
+        this.refreshTokenFamilyRepository = refreshTokenFamilyRepository;
+        this.refreshTokenRepository = refreshTokenRepository;
         this.passwordEncoder = passwordEncoder;
     }
 
@@ -83,6 +90,9 @@ public class UserService {
         if (reservationRepository.existsByUser_Id(id)) {
             throw new ConflictException("Cet utilisateur est encore référencé par une réservation.");
         }
+        refreshTokenRepository.clearReplacedByForUser(id);
+        refreshTokenRepository.deleteByUser_Id(id);
+        refreshTokenFamilyRepository.deleteByUser_Id(id);
         sessionRepository.deleteByUser_Id(id);
         userRepository.delete(user);
         userRepository.flush();

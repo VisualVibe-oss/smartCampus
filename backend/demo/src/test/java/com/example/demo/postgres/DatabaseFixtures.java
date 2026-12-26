@@ -31,7 +31,7 @@ public final class DatabaseFixtures {
 
     /** Vide toutes les tables métier (jamais flyway_schema_history). */
     public void truncateAll() {
-        jdbc.execute("TRUNCATE login_attempts, auth_sessions, reservations, room_equipments, rooms, equipments, users CASCADE");
+        jdbc.execute("TRUNCATE refresh_tokens, refresh_token_families, login_attempts, auth_sessions, reservations, room_equipments, rooms, equipments, users CASCADE");
     }
 
     public UUID user(String email, String role) {
