@@ -21,7 +21,14 @@ import org.springframework.web.filter.OncePerRequestFilter;
 @Component
 public class BearerTokenAuthenticationFilter extends OncePerRequestFilter {
 
+    public static final String AUTH_ERROR_STATUS_ATTRIBUTE =
+            BearerTokenAuthenticationFilter.class.getName() + ".AUTH_ERROR_STATUS";
+    public static final String AUTH_ERROR_MESSAGE_ATTRIBUTE =
+            BearerTokenAuthenticationFilter.class.getName() + ".AUTH_ERROR_MESSAGE";
+
     private static final String BEARER_PREFIX = "Bearer ";
+    private static final String INVALID_AUTH_FORMAT_MESSAGE =
+            "Format d'authentification invalide : utilisez « Authorization: Bearer <jeton> ».";
 
     private final AuthService authService;
 
@@ -32,18 +39,31 @@ public class BearerTokenAuthenticationFilter extends OncePerRequestFilter {
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
             FilterChain filterChain) throws ServletException, IOException {
-        String authorization = request.getHeader(HttpHeaders.AUTHORIZATION);
-        if (authorization != null
-                && authorization.regionMatches(true, 0, BEARER_PREFIX, 0, BEARER_PREFIX.length())) {
-            String token = authorization.substring(BEARER_PREFIX.length()).trim();
-            if (!token.isBlank() && SecurityContextHolder.getContext().getAuthentication() == null) {
-                try {
-                    User user = authService.authenticateBearerToken(token);
-                    var authorities = List.of(new SimpleGrantedAuthority("ROLE_" + user.getRole().name()));
-                    var authentication = new UsernamePasswordAuthenticationToken(user, token, authorities);
-                    SecurityContextHolder.getContext().setAuthentication(authentication);
-                } catch (UnauthorizedException | ForbiddenException ignored) {
-                    SecurityContextHolder.clearContext();
+        if (SecurityContextHolder.getContext().getAuthentication() == null) {
+            String authorization = request.getHeader(HttpHeaders.AUTHORIZATION);
+            if (authorization != null && !authorization.isBlank()) {
+                if (!authorization.regionMatches(true, 0, BEARER_PREFIX, 0, BEARER_PREFIX.length())) {
+                    request.setAttribute(AUTH_ERROR_STATUS_ATTRIBUTE, HttpServletResponse.SC_UNAUTHORIZED);
+                    request.setAttribute(AUTH_ERROR_MESSAGE_ATTRIBUTE, INVALID_AUTH_FORMAT_MESSAGE);
+                } else {
+                    String token = authorization.substring(BEARER_PREFIX.length()).trim();
+                    if (!token.isBlank()) {
+                        try {
+                            User user = authService.authenticateBearerToken(token);
+                            var authorities = List.of(
+                                    new SimpleGrantedAuthority("ROLE_" + user.getRole().name()));
+                            var authentication = new UsernamePasswordAuthenticationToken(user, token, authorities);
+                            SecurityContextHolder.getContext().setAuthentication(authentication);
+                        } catch (UnauthorizedException exception) {
+                            SecurityContextHolder.clearContext();
+                            request.setAttribute(AUTH_ERROR_STATUS_ATTRIBUTE, HttpServletResponse.SC_UNAUTHORIZED);
+                            request.setAttribute(AUTH_ERROR_MESSAGE_ATTRIBUTE, exception.getMessage());
+                        } catch (ForbiddenException exception) {
+                            SecurityContextHolder.clearContext();
+                            request.setAttribute(AUTH_ERROR_STATUS_ATTRIBUTE, HttpServletResponse.SC_FORBIDDEN);
+                            request.setAttribute(AUTH_ERROR_MESSAGE_ATTRIBUTE, exception.getMessage());
+                        }
+                    }
                 }
             }
         }
