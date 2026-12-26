@@ -1,5 +1,7 @@
 package com.example.demo.service;
 
+import com.example.demo.dto.AdminReservationResponse;
+import com.example.demo.dto.AdminReservationSearchCriteria;
 import com.example.demo.dto.ReservationCreateRequest;
 import com.example.demo.dto.ReservationDisplayStatus;
 import com.example.demo.dto.ReservationResponse;
@@ -15,6 +17,7 @@ import com.example.demo.exception.InvalidRequestException;
 import com.example.demo.exception.ResourceNotFoundException;
 import com.example.demo.exception.UnauthorizedException;
 import com.example.demo.repository.ReservationRepository;
+import com.example.demo.repository.ReservationSpecifications;
 import com.example.demo.repository.RoomRepository;
 import com.example.demo.repository.UserRepository;
 import java.time.Clock;
@@ -22,6 +25,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
+import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -31,6 +35,10 @@ public class ReservationService {
 
     /** RG-01 : une réservation dure exactement 168 heures (7 jours). */
     public static final Duration RESERVATION_DURATION = Duration.ofHours(168);
+    private static final Sort ADMIN_RESERVATION_SORT = Sort.by(
+            Sort.Order.desc("startAt"),
+            Sort.Order.desc("createdAt"),
+            Sort.Order.asc("id"));
 
     private final ReservationRepository reservationRepository;
     private final RoomRepository roomRepository;
@@ -43,6 +51,24 @@ public class ReservationService {
         this.roomRepository = roomRepository;
         this.userRepository = userRepository;
         this.clock = clock;
+    }
+
+    public List<AdminReservationResponse> findAllForAdmin(
+            AdminReservationSearchCriteria criteria, User currentUser) {
+        User principal = requirePrincipal(currentUser);
+        if (principal.getRole() != Role.ADMIN) {
+            throw new ForbiddenException(
+                    "Accès refusé : seul un administrateur peut consulter toutes les réservations.");
+        }
+        Instant now = Instant.now(clock);
+        AdminReservationSearchCriteria effective = criteria == null
+                ? AdminReservationSearchCriteria.empty()
+                : criteria;
+        return reservationRepository
+                .findAll(ReservationSpecifications.adminMatching(effective, now), ADMIN_RESERVATION_SORT)
+                .stream()
+                .map(reservation -> toAdminResponse(reservation, now))
+                .toList();
     }
 
     public List<ReservationResponse> findAll(User currentUser) {
@@ -179,6 +205,32 @@ public class ReservationService {
             throw new UnauthorizedException("Authentification requise : fournissez un jeton Bearer valide.");
         }
         return currentUser;
+    }
+
+    private AdminReservationResponse toAdminResponse(Reservation reservation, Instant now) {
+        UUID revokedById = reservation.getRevokedBy() == null ? null : reservation.getRevokedBy().getId();
+        Room room = reservation.getRoom();
+        User holder = reservation.getUser();
+        ReservationDisplayStatus displayStatus =
+                ReservationDisplayStatus.from(reservation.getStatus(), reservation.getEndAt(), now);
+        return new AdminReservationResponse(
+                reservation.getId(),
+                room.getId(),
+                room.getCode(),
+                room.getName(),
+                room.getBuilding(),
+                holder.getId(),
+                holder.getFullName(),
+                holder.getEmail(),
+                reservation.getStartAt(),
+                reservation.getEndAt(),
+                reservation.getStatus(),
+                displayStatus,
+                reservation.getCreatedAt(),
+                reservation.getCancelledAt(),
+                reservation.getRevokedAt(),
+                revokedById,
+                reservation.getRevocationReason());
     }
 
     private ReservationResponse toResponse(Reservation reservation, Instant now) {
