@@ -119,8 +119,8 @@ Des comptes de test (`STUDENT`, `STAFF`, `ADMIN`) et un jeu de données de réf�
 
 - Activation H2 locale : profil `demo` (`.\mvnw.cmd spring-boot:run "-Dspring-boot.run.profiles=demo"`).
 - Activation PostgreSQL 17 + Flyway : profils conjoints `postgres,demo` (`SPRING_PROFILES_ACTIVE=postgres,demo`). Le schéma reste piloté exclusivement par Flyway (`V1` à `V10`) et `ddl-auto=validate` ; les données de démonstration ne modifient jamais les migrations structurelles et ne sont jamais chargées en production.
-- Activation par variable : `SMARTCAMPUS_DEMO_SEED=true` (et `SMARTCAMPUS_DEMO_REFERENCE_DATA_SEED=false` pour désactiver séparément les salles/équipements).
-- Comportement au redémarrage : aucun doublon créé, aucune donnée supprimée, aucune modification manuelle écrasée.
+- Activation par variable : `SMARTCAMPUS_DEMO_SEED=true` est l'**interrupteur global** (`false` désactive toujours comptes **et** données de référence, même sous le profil `demo`) ; `SMARTCAMPUS_DEMO_REFERENCE_DATA_SEED=false` est une option secondaire permettant de désactiver uniquement les salles/équipements.
+- Comportement au redémarrage : idempotent par clés naturelles (`equipments.name`, `(rooms.building, rooms.code)`), aucune donnée supprimée, aucune modification manuelle écrasée (les limites en cas de renommage de clé naturelle sont documentées dans [`docs/demo-comptes.md`](docs/demo-comptes.md)).
 - Détail complet (bâtiments, salles, équipements, variables et garanties d'idempotence) : [`docs/demo-comptes.md`](docs/demo-comptes.md).
 
 ## Endpoints et matrice des autorisations (RBAC)

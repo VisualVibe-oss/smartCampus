@@ -13,7 +13,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
+import org.springframework.boot.autoconfigure.condition.AllNestedConditions;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.context.annotation.Conditional;
 import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
@@ -22,17 +24,44 @@ import org.springframework.transaction.annotation.Transactional;
  * Initialise de manière transactionnelle et idempotente les données de référence
  * de démonstration SmartCampus (équipements, salles actives/désactivées et associations).
  *
- * <p>Activé uniquement de manière explicite (profil {@code demo} ou
- * {@code smartcampus.demo.reference-data.seed=true} / {@code smartcampus.demo.seed=true}).
- * Ne s'exécute jamais automatiquement en production, ne supprime aucune donnée existante,
- * ne modifie jamais silencieusement une salle ou un équipement déjà présent et ne crée
+ * <p>Règles d'activation :
+ * <ul>
+ *   <li>{@code smartcampus.demo.seed=true} est l'interrupteur global obligatoire :
+ *       s'il est absent ou vaut {@code false}, ni les comptes ni les données de référence
+ *       ne sont chargés (même si le profil {@code demo} est actif ou si
+ *       {@code smartcampus.demo.reference-data.seed=true}).</li>
+ *   <li>{@code smartcampus.demo.reference-data.seed} (vaut {@code true} par défaut quand
+ *       l'interrupteur global est actif) est une option secondaire permettant de désactiver
+ *       uniquement les salles et équipements tout en conservant les comptes de démonstration.</li>
+ * </ul>
+ *
+ * <p>Ne s'exécute jamais automatiquement en production, ne supprime aucune donnée existante,
+ * ne modifie jamais silencieusement une salle ou un équipement déjà présent (correspondance par
+ * clés naturelles {@code equipments.name} et {@code (rooms.building, rooms.code)}) et ne crée
  * aucune réservation artificielle.
  */
 @Component
 @Order(200)
-@ConditionalOnExpression(
-        "T(java.lang.Boolean).parseBoolean('${smartcampus.demo.reference-data.seed:${smartcampus.demo.seed:false}}'.trim())")
+@Conditional(DemoReferenceDataInitializer.ReferenceDataSeedCondition.class)
 public class DemoReferenceDataInitializer implements ApplicationRunner {
+
+    static final class ReferenceDataSeedCondition extends AllNestedConditions {
+
+        ReferenceDataSeedCondition() {
+            super(ConfigurationPhase.REGISTER_BEAN);
+        }
+
+        @ConditionalOnProperty(name = "smartcampus.demo.seed", havingValue = "true")
+        static class GlobalDemoSeedEnabled {
+        }
+
+        @ConditionalOnProperty(
+                name = "smartcampus.demo.reference-data.seed",
+                havingValue = "true",
+                matchIfMissing = true)
+        static class ReferenceDataNotDisabled {
+        }
+    }
 
     private static final Logger log = LoggerFactory.getLogger(DemoReferenceDataInitializer.class);
 

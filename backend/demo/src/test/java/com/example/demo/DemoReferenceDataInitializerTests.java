@@ -182,6 +182,69 @@ class DemoReferenceDataInitializerTests {
     }
 
     @Test
+    void naturalKeyIdempotencePreservesAllManualEditsAndDocumentsBehaviorWhenNaturalKeysChange() {
+        // 1) Désactivation manuelle et modification de capacité (mêmes clés naturelles) : zéro doublon.
+        Room let101 = roomRepository.findAll().stream()
+                .filter(r -> r.getBuilding().equals("Lettres") && r.getCode().equals("LET-101"))
+                .findFirst().orElseThrow();
+        let101.setActive(false);
+        roomRepository.saveAndFlush(let101);
+
+        Room let102 = roomRepository.findAll().stream()
+                .filter(r -> r.getBuilding().equals("Lettres") && r.getCode().equals("LET-102"))
+                .findFirst().orElseThrow();
+        let102.setCapacity(64);
+        roomRepository.saveAndFlush(let102);
+
+        // 2) Renommage d'un équipement de démonstration (clé naturelle modifiée).
+        Equipment projector = equipmentRepository.findByName("Projecteur").orElseThrow();
+        UUID renamedEquipmentId = projector.getId();
+        projector.setName("Projecteur 4K");
+        equipmentRepository.saveAndFlush(projector);
+
+        // 3) Modification du code d'une salle et changement de bâtiment d'une autre salle.
+        Room sci101 = roomRepository.findAll().stream()
+                .filter(r -> r.getBuilding().equals("Sciences") && r.getCode().equals("SCI-101"))
+                .findFirst().orElseThrow();
+        UUID recodedRoomId = sci101.getId();
+        sci101.setCode("SCI-101B");
+        roomRepository.saveAndFlush(sci101);
+
+        Room sci102 = roomRepository.findAll().stream()
+                .filter(r -> r.getBuilding().equals("Sciences") && r.getCode().equals("SCI-102"))
+                .findFirst().orElseThrow();
+        UUID movedRoomId = sci102.getId();
+        sci102.setBuilding("Physique");
+        roomRepository.saveAndFlush(sci102);
+
+        // Second démarrage : aucune modification existante n'est écrasée ; les 3 clés naturelles
+        // d'origine devenues absentes sont recréées en parallèle sans toucher aux entrées renommées/déplacées.
+        initializer.run(new DefaultApplicationArguments());
+
+        // Les salles à clé naturelle inchangée conservent exactement leurs modifications, sans doublon.
+        assertThat(roomRepository.findById(let101.getId()).orElseThrow().isActive()).isFalse();
+        assertThat(roomRepository.findById(let102.getId()).orElseThrow().getCapacity()).isEqualTo(64);
+
+        // L'équipement renommé reste intact avec son UUID ; la clé d'origine "Projecteur" est recréée.
+        assertThat(equipmentRepository.findById(renamedEquipmentId).orElseThrow().getName()).isEqualTo("Projecteur 4K");
+        assertThat(equipmentRepository.findByName("Projecteur")).isPresent();
+        assertThat(equipmentRepository.count()).isEqualTo(DemoReferenceDataInitializer.DEFAULT_EQUIPMENTS.size() + 1L);
+
+        // Les salles recodée / déplacée restent intactes ; les clés d'origine sont recréées.
+        Room reloadedRecoded = roomRepository.findById(recodedRoomId).orElseThrow();
+        assertThat(reloadedRecoded.getBuilding()).isEqualTo("Sciences");
+        assertThat(reloadedRecoded.getCode()).isEqualTo("SCI-101B");
+
+        Room reloadedMoved = roomRepository.findById(movedRoomId).orElseThrow();
+        assertThat(reloadedMoved.getBuilding()).isEqualTo("Physique");
+        assertThat(reloadedMoved.getCode()).isEqualTo("SCI-102");
+
+        assertThat(roomRepository.existsByBuildingAndCode("Sciences", "SCI-101")).isTrue();
+        assertThat(roomRepository.existsByBuildingAndCode("Sciences", "SCI-102")).isTrue();
+        assertThat(roomRepository.count()).isEqualTo(DemoReferenceDataInitializer.DEFAULT_ROOMS.size() + 2L);
+    }
+
+    @Test
     void seededRoomsAndEquipmentsAreFullyCompatibleWithCatalogueSearchAvailabilityAndAdminEndpoints() throws Exception {
         String studentAuth = loginBearer("student.demo@smartcampus.test", "DemoStudent123!");
         String adminAuth = loginBearer("admin.demo@smartcampus.test", "DemoAdmin123!");

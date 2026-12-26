@@ -36,17 +36,34 @@ $env:SPRING_DATASOURCE_PASSWORD="<mot-de-passe>"
 .\mvnw.cmd spring-boot:run
 ```
 
-### Option C — propriétés / variables d'environnement explicites
+### Option C — propriétés / variables d'environnement explicites et priorité
+
+`smartcampus.demo.seed` est l'**interrupteur global** : lorsqu'il est absent ou vaut `false`, il l'emporte toujours et désactive à la fois les comptes (`DemoAccountInitializer`) et les données de référence (`DemoReferenceDataInitializer`), même si le profil `demo` est actif ou si `smartcampus.demo.reference-data.seed=true`.
+
+`smartcampus.demo.reference-data.seed` est une **option secondaire** (`true` par défaut dès que `smartcampus.demo.seed=true`) qui permet uniquement de désactiver les salles et équipements tout en conservant les comptes de démonstration.
+
+| Profils | `smartcampus.demo.seed` | `smartcampus.demo.reference-data.seed` | Comptes | Données de référence |
+| --- | --- | --- | :---: | :---: |
+| *(aucun profil `demo`)* | *(absent)* | *(absent)* | NON | NON |
+| `postgres` | *(absent)* | *(absent)* | NON | NON |
+| `demo` | `true` *(défaut profil)* | `true` *(défaut profil)* | **OUI** | **OUI** |
+| `postgres,demo` | `true` *(défaut profil)* | `true` *(défaut profil)* | **OUI** | **OUI** |
+| `demo` ou `postgres,demo` | `false` *(surcharge)* | `true` *(défaut profil)* | NON | NON |
+| *(quelconque)* | `true` | `false` | **OUI** | NON |
+| *(quelconque)* | `false` | `true` | NON | NON |
+
+Exemples d'activation et de désactivation :
 
 ```bash
-# Propriété (active comptes + données de référence)
+# Activation globale (comptes + données de référence)
 ./mvnw spring-boot:run -Dspring-boot.run.arguments="--smartcampus.demo.seed=true"
-
-# Variable d'environnement
 SMARTCAMPUS_DEMO_SEED=true ./mvnw spring-boot:run
 
 # Comptes seuls sans données de référence
 SMARTCAMPUS_DEMO_SEED=true SMARTCAMPUS_DEMO_REFERENCE_DATA_SEED=false ./mvnw spring-boot:run
+
+# Désactivation complète même si le profil demo est présent
+./mvnw spring-boot:run -Dspring-boot.run.profiles=demo -Dspring-boot.run.arguments="--smartcampus.demo.seed=false"
 ```
 
 Avec Docker Compose, ajouter les variables dans `.env` ou l'environnement du service `api` (voir `.env.example`).
@@ -88,20 +105,21 @@ Aucune réservation artificielle n'est créée au démarrage afin de ne bloquer 
 
 Les 2 salles désactivées (`ADM-201`, `INFO-201`) sont absentes du catalogue utilisateur `GET /api/rooms`, retournent `UNAVAILABLE` sur `GET /api/rooms/{id}/availability` et restent visibles dans `GET /api/admin/rooms?active=false` pour les démonstrations d'administration.
 
-### Garanties d'idempotence et de non-destruction
+### Garanties et limites d'idempotence (clés naturelles)
 
 - **Transactionnel** : l'initialisation complète s'exécute dans une transaction unique (`@Transactional`).
-- **Idempotent** : chaque équipement est recherché par son nom exact (`uq_equipments_name`) et chaque salle par sa clé naturelle `(building, code)` (`uq_rooms_building_code`) ; des redémarrages répétés ne créent aucun doublon.
+- **Idempotent par clés naturelles** : chaque équipement est identifié par son nom exact (`equipments.name`, contrainte `uq_equipments_name`) et chaque salle par son couple `(building, code)` (`uq_rooms_building_code`). Des redémarrages répétés sans changement de clé naturelle ne créent aucun doublon.
 - **Non destructif** : aucune salle, aucun équipement et aucune réservation existante n'est supprimé.
-- **Respect des modifications manuelles** : toute salle ou équipement déjà présent (préexistant ou modifié par un administrateur : nom, capacité, statut `active`, équipements) est conservé tel quel sans écrasement silencieux.
+- **Respect des modifications manuelles** : toute modification sur un attribut non identifiant (nom d'une salle, capacité, statut `active`, liste d'équipements) est conservée telle quelle sans écrasement silencieux ni création de doublon.
+- **Limites assumées des clés naturelles** : l'initialiseur ne stocke pas de table d'identifiants techniques de seed séparée. Par conséquent, si un administrateur **renomme un équipement de démonstration** (ex. `Projecteur` → `Projecteur 4K`), **modifie le code d'une salle** (`SCI-101` → `SCI-101B`) ou **déplace une salle vers un autre bâtiment** (`Sciences` → `Physique`), l'entrée modifiée est **strictement préservée**, mais au redémarrage suivant avec le seed actif la clé naturelle d'origine n'existant plus, l'initialiseur crée une nouvelle entrée correspondant à la clé d'origine. Pour éviter toute recréation après personnalisation d'un environnement de démonstration, désactiver le seed via `smartcampus.demo.seed=false` (ou `smartcampus.demo.reference-data.seed=false`).
 - **Séparation schéma / données** : les migrations Flyway `V1` à `V10` restent la seule référence structurelle du schéma PostgreSQL et ne contiennent aucun jeu de données de démonstration.
 
 ## Surcharger les identifiants (recommandé hors local)
 
 | Propriété | Variable d'environnement | Description |
 |---|---|---|
-| `smartcampus.demo.seed` | `SMARTCAMPUS_DEMO_SEED` | Active l'initialisation globale de démonstration (`true`) |
-| `smartcampus.demo.reference-data.seed` | `SMARTCAMPUS_DEMO_REFERENCE_DATA_SEED` | Active ou désactive explicitement les données de référence (`true`/`false`, suit `smartcampus.demo.seed` par défaut) |
+| `smartcampus.demo.seed` | `SMARTCAMPUS_DEMO_SEED` | **Interrupteur global** : `true` active le seed démo ; `false` (défaut hors profil `demo`) désactive toujours comptes et données de référence |
+| `smartcampus.demo.reference-data.seed` | `SMARTCAMPUS_DEMO_REFERENCE_DATA_SEED` | **Option secondaire** (`true` par défaut quand l'interrupteur global est actif) : `false` désactive les salles/équipements tout en conservant les comptes ; ne peut pas activer le seed si `smartcampus.demo.seed=false` |
 | `smartcampus.demo.student-email` | `SMARTCAMPUS_DEMO_STUDENT_EMAIL` | Email étudiant démo |
 | `smartcampus.demo.student-password` | `SMARTCAMPUS_DEMO_STUDENT_PASSWORD` | Mot de passe étudiant démo |
 | `smartcampus.demo.staff-email` | `SMARTCAMPUS_DEMO_STAFF_EMAIL` | Email personnel démo |

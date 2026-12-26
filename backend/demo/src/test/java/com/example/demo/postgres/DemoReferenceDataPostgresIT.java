@@ -167,6 +167,44 @@ class DemoReferenceDataPostgresIT {
         }
     }
 
+    @Test
+    void globalSeedFalseOverridesDemoProfileOnPostgres() {
+        try (IsolatedDatabase db = IsolatedDatabase.create("sc26_demo_off");
+             ConfigurableApplicationContext ctx = ApplicationOnDatabase.start(
+                     db,
+                     List.of("postgres", "demo"),
+                     "--smartcampus.demo.seed=false")) {
+
+            assertThat(ctx.getBeanProvider(DemoAccountInitializer.class).getIfAvailable()).isNull();
+            assertThat(ctx.getBeanProvider(DemoReferenceDataInitializer.class).getIfAvailable()).isNull();
+
+            JdbcTemplate jdbc = db.jdbc();
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM users", Integer.class)).isZero();
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM equipments", Integer.class)).isZero();
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM rooms", Integer.class)).isZero();
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM room_equipments", Integer.class)).isZero();
+        }
+    }
+
+    @Test
+    void globalSeedFalseWinsOverReferenceDataSeedTrueOnPostgres() {
+        try (IsolatedDatabase db = IsolatedDatabase.create("sc26_global_wins");
+             ConfigurableApplicationContext ctx = ApplicationOnDatabase.start(
+                     db,
+                     List.of("postgres"),
+                     "--smartcampus.demo.seed=false",
+                     "--smartcampus.demo.reference-data.seed=true")) {
+
+            assertThat(ctx.getBeanProvider(DemoAccountInitializer.class).getIfAvailable()).isNull();
+            assertThat(ctx.getBeanProvider(DemoReferenceDataInitializer.class).getIfAvailable()).isNull();
+
+            JdbcTemplate jdbc = db.jdbc();
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM users", Integer.class)).isZero();
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM equipments", Integer.class)).isZero();
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM rooms", Integer.class)).isZero();
+        }
+    }
+
     private static String baseUrl(ConfigurableApplicationContext context) {
         int port = ((WebServerApplicationContext) context).getWebServer().getPort();
         return "http://127.0.0.1:" + port;
