@@ -14,7 +14,6 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
-import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
@@ -43,20 +42,18 @@ public class AuthService {
     private final AuthSessionRepository sessionRepository;
     private final PasswordEncoder passwordEncoder;
     private final LoginAttemptService loginAttemptService;
-    private final Clock clock;
     private final Duration sessionTtl;
     private final Set<String> institutionalDomains;
     private final SecureRandom secureRandom = new SecureRandom();
 
     public AuthService(UserRepository userRepository, AuthSessionRepository sessionRepository,
-            PasswordEncoder passwordEncoder, LoginAttemptService loginAttemptService, Clock clock,
+            PasswordEncoder passwordEncoder, LoginAttemptService loginAttemptService,
             @Value("${smartcampus.auth.session-ttl:PT8H}") Duration sessionTtl,
             @Value("${smartcampus.auth.institutional-domains:}") String institutionalDomains) {
         this.userRepository = userRepository;
         this.sessionRepository = sessionRepository;
         this.passwordEncoder = passwordEncoder;
         this.loginAttemptService = loginAttemptService;
-        this.clock = clock;
         this.sessionTtl = sessionTtl;
         this.institutionalDomains = parseDomains(institutionalDomains);
     }
@@ -79,7 +76,7 @@ public class AuthService {
             throw new ForbiddenException(DISABLED_ACCOUNT);
         }
 
-        Instant now = Instant.now(clock);
+        Instant now = Instant.now();
         sessionRepository.deleteBySessionTypeAndExpiresAtBefore(AuthSessionType.OPAQUE, now);
 
         String token = generateToken();
@@ -118,7 +115,7 @@ public class AuthService {
         }
         AuthSession session = sessionRepository
                 .findByTokenHashAndSessionTypeAndRevokedAtIsNullAndExpiresAtAfter(
-                        hashToken(bearerToken.trim()), AuthSessionType.OPAQUE, Instant.now(clock))
+                        hashToken(bearerToken.trim()), AuthSessionType.OPAQUE, Instant.now())
                 .orElseThrow(() -> new UnauthorizedException(INVALID_SESSION));
         if (!session.getUser().isActive()) {
             throw new ForbiddenException(DISABLED_ACCOUNT);
