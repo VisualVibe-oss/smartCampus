@@ -1,8 +1,10 @@
 package com.example.demo.repository;
 
+import com.example.demo.dto.AdminRoomSearchCriteria;
 import com.example.demo.dto.RoomSearchCriteria;
 import com.example.demo.entity.Equipment;
 import com.example.demo.entity.Room;
+import jakarta.persistence.criteria.CriteriaBuilder;
 import jakarta.persistence.criteria.Join;
 import jakarta.persistence.criteria.JoinType;
 import jakarta.persistence.criteria.Predicate;
@@ -14,12 +16,13 @@ import java.util.Locale;
 import org.springframework.data.jpa.domain.Specification;
 
 /**
- * Spécifications JPA Criteria pour le catalogue filtré des salles (SC-24 / SC-84).
+ * Spécifications JPA Criteria pour le catalogue filtré des salles (SC-24 / SC-84) et la
+ * consultation administrative de toutes les salles actives/inactives (SC-197).
  *
- * <p>Tous les filtres sont évalués directement en base en logique AND sur les salles actives.
- * Le filtre {@code equipmentId} utilise une sous-requête {@code EXISTS} corrélée afin que le
- * chargement {@code @EntityGraph(attributePaths = "equipment")} préserve l'intégralité des
- * équipements de chaque salle retenue sans requête N+1 ni doublon.
+ * <p>Tous les filtres sont évalués directement en base en logique AND. Le filtre {@code equipmentId}
+ * utilise une sous-requête {@code EXISTS} corrélée afin que le chargement
+ * {@code @EntityGraph(attributePaths = "equipment")} préserve l'intégralité des équipements de
+ * chaque salle retenue sans requête N+1 ni doublon.
  */
 public final class RoomSpecifications {
 
@@ -34,17 +37,9 @@ public final class RoomSpecifications {
             List<Predicate> predicates = new ArrayList<>();
             predicates.add(cb.isTrue(root.get("active")));
 
-            if (effective.name() != null) {
-                predicates.add(cb.like(
-                        cb.lower(root.get("name")),
-                        containsPattern(effective.name()),
-                        LIKE_ESCAPE_CHAR));
-            }
-            if (effective.building() != null) {
-                predicates.add(cb.equal(
-                        cb.lower(root.get("building")),
-                        effective.building().toLowerCase(Locale.ROOT)));
-            }
+            addNamePredicate(predicates, root, cb, effective.name());
+            addBuildingPredicate(predicates, root, cb, effective.building());
+
             if (effective.minCapacity() != null) {
                 predicates.add(cb.greaterThanOrEqualTo(
                         root.get("capacity"),
@@ -62,6 +57,40 @@ public final class RoomSpecifications {
 
             return cb.and(predicates.toArray(Predicate[]::new));
         };
+    }
+
+    public static Specification<Room> adminRoomsMatching(AdminRoomSearchCriteria criteria) {
+        AdminRoomSearchCriteria effective = criteria == null ? AdminRoomSearchCriteria.empty() : criteria;
+        return (root, query, cb) -> {
+            List<Predicate> predicates = new ArrayList<>();
+
+            if (effective.active() != null) {
+                predicates.add(cb.equal(root.get("active"), effective.active()));
+            }
+            addNamePredicate(predicates, root, cb, effective.name());
+            addBuildingPredicate(predicates, root, cb, effective.building());
+
+            return cb.and(predicates.toArray(Predicate[]::new));
+        };
+    }
+
+    private static void addNamePredicate(
+            List<Predicate> predicates, Root<Room> root, CriteriaBuilder cb, String name) {
+        if (name != null) {
+            predicates.add(cb.like(
+                    cb.lower(root.get("name")),
+                    containsPattern(name),
+                    LIKE_ESCAPE_CHAR));
+        }
+    }
+
+    private static void addBuildingPredicate(
+            List<Predicate> predicates, Root<Room> root, CriteriaBuilder cb, String building) {
+        if (building != null) {
+            predicates.add(cb.equal(
+                    cb.lower(root.get("building")),
+                    building.toLowerCase(Locale.ROOT)));
+        }
     }
 
     private static String containsPattern(String value) {

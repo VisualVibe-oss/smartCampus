@@ -241,6 +241,22 @@ class JwtBusinessNonRegressionTests {
         mvc.perform(get("/api/rooms").header(HttpHeaders.AUTHORIZATION, student1Bearer))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$", hasSize(0)));
+        // Liste administrative des salles sous JWT RS256 (SC-197) : retrouve la salle désactivée
+        mvc.perform(get("/api/admin/rooms"))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(get("/api/admin/rooms").header(HttpHeaders.AUTHORIZATION, student1Bearer))
+                .andExpect(status().isForbidden());
+        mvc.perform(get("/api/admin/rooms").header(HttpHeaders.AUTHORIZATION, staffBearer))
+                .andExpect(status().isForbidden());
+        mvc.perform(get("/api/admin/rooms")
+                        .param("active", "false")
+                        .param("building", "sciences")
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(1)))
+                .andExpect(jsonPath("$[0].id").value(roomId))
+                .andExpect(jsonPath("$[0].active").value(false))
+                .andExpect(jsonPath("$[0].equipments[0].name").value("Projecteur 4K"));
         mvc.perform(get("/api/rooms/{id}/availability", roomId)
                         .param("startAt", availStart.toString())
                         .header(HttpHeaders.AUTHORIZATION, student1Bearer))
@@ -344,6 +360,36 @@ class JwtBusinessNonRegressionTests {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("REVOKED"))
                 .andExpect(jsonPath("$.revokedBy").value(admin.getId().toString()));
+
+        // Consultation administrative des réservations sous JWT RS256 (SC-42 / SC-126 / SC-128)
+        mvc.perform(get("/api/admin/reservations"))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(get("/api/admin/reservations").header(HttpHeaders.AUTHORIZATION, student1Bearer))
+                .andExpect(status().isForbidden());
+        mvc.perform(get("/api/admin/reservations").header(HttpHeaders.AUTHORIZATION, staffBearer))
+                .andExpect(status().isForbidden());
+
+        mvc.perform(get("/api/admin/reservations")
+                        .param("roomId", roomId)
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(2)))
+                .andExpect(jsonPath("$[0].id").value(res2Id))
+                .andExpect(jsonPath("$[0].userFullName").value("Staff JWT"))
+                .andExpect(jsonPath("$[0].userEmail").value("staff.jwt@univ.test"))
+                .andExpect(jsonPath("$[0].displayStatus").value("REVOKED"))
+                .andExpect(jsonPath("$[0].revocationReason").value("Maintenance JWT"))
+                .andExpect(jsonPath("$[1].id").value(res1Id))
+                .andExpect(jsonPath("$[1].userFullName").value("Student 1 JWT"))
+                .andExpect(jsonPath("$[1].displayStatus").value("CANCELLED"));
+
+        mvc.perform(get("/api/admin/reservations")
+                        .param("displayStatus", "REVOKED")
+                        .param("userId", staff.getId().toString())
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(1)))
+                .andExpect(jsonPath("$[0].id").value(res2Id));
     }
 
     private String jwtLoginBearer(String email) throws Exception {

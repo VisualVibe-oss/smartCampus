@@ -96,22 +96,32 @@ public final class DatabaseFixtures {
     }
 
     public UUID revoked(UUID roomId, UUID userId, Instant startAt, UUID adminId) {
-        return reservation(roomId, userId, startAt, startAt.plus(RESERVATION_DURATION), "REVOKED", adminId);
+        return revoked(roomId, userId, startAt, adminId, null);
+    }
+
+    public UUID revoked(UUID roomId, UUID userId, Instant startAt, UUID adminId, String reason) {
+        return reservation(roomId, userId, startAt, startAt.plus(RESERVATION_DURATION), "REVOKED", adminId, reason);
     }
 
     /** Insertion cohérente avec le statut (champs d'annulation/révocation renseignés si nécessaire). */
     public UUID reservation(UUID roomId, UUID userId, Instant startAt, Instant endAt, String status,
                             UUID revokedBy) {
+        return reservation(roomId, userId, startAt, endAt, status, revokedBy, null);
+    }
+
+    public UUID reservation(UUID roomId, UUID userId, Instant startAt, Instant endAt, String status,
+                            UUID revokedBy, String revocationReason) {
         UUID id = UUID.randomUUID();
         Instant now = Instant.now();
         jdbc.update("""
                 INSERT INTO reservations (id, user_id, room_id, start_at, end_at, status,
-                                          created_at, cancelled_at, revoked_by, revoked_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                          created_at, cancelled_at, revoked_by, revoked_at, revocation_reason)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, id, userId, roomId, ts(startAt), ts(endAt), status, ts(now),
                 "CANCELLED".equals(status) ? ts(now) : null,
                 "REVOKED".equals(status) ? revokedBy : null,
-                "REVOKED".equals(status) ? ts(now) : null);
+                "REVOKED".equals(status) ? ts(now) : null,
+                "REVOKED".equals(status) ? revocationReason : null);
         return id;
     }
 
