@@ -68,6 +68,17 @@
             <scope>runtime</scope>
         </dependency>
 
+        <!-- Migrations versionnées (SC-196). Désactivées par défaut, activées par le profil Spring "postgres". -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-flyway</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.flywaydb</groupId>
+            <artifactId>flyway-database-postgresql</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+
         <!-- Tests généraux -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
