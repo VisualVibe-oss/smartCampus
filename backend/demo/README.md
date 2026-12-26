@@ -2,7 +2,9 @@
 
 API Spring Boot du projet SmartCampus : gestion des équipements, des salles et des réservations. Les contrôleurs échangent des DTO, les services portent les règles métier et les transactions, les repositories assurent la persistance.
 
-L'API implémente l'authentification par jeton Bearer (session opaque côté serveur) et un contrôle d'accès par rôles (RBAC) appliqué par Spring Security sur l'ensemble des endpoints REST avec une politique par défaut `denyAll()` ; l'interface ne constitue jamais une protection suffisante. Les mots de passe sont hachés avec BCrypt et ne sont jamais retournés, même sous forme de hash.
+L'API implémente l'authentification par jeton Bearer (sessions opaques historiques par défaut, ou mode **JWT RS256 + Refresh Token en cookie `HttpOnly` avec rotation atomique et révocation immédiate** activable via `smartcampus.security.jwt.enabled=true`) et un contrôle d'accès par rôles (RBAC) appliqué par Spring Security sur l'ensemble des endpoints REST avec une politique par défaut `denyAll()` ; l'interface ne constitue jamais une protection suffisante. Les mots de passe sont hachés avec BCrypt et ne sont jamais retournés, même sous forme de hash.
+
+Le suivi persistant des échecs consécutifs de connexion (alerte sécurité au 3e échec sans fuite de secrets), l'architecture JWT RS256, la protection CORS/CSRF/cookies et le nettoyage planifié sont documentés dans [`docs/authentication-security.md`](docs/authentication-security.md).
 
 Le modèle de données est conforme au **Rapport technique SmartCampus v1.0** : identifiants **UUID**, réservations d'une **durée fixe de 7 jours**, statuts `CONFIRMED`/`CANCELLED`/`REVOKED` et révocation administrative.
 
@@ -76,9 +78,9 @@ Spring Boot accepte les variables standard pour pointer vers PostgreSQL :
 
 Le schéma PostgreSQL complet, avec la contrainte d'exclusion `no_overlapping_reservations` (anti double-réservation), se trouve dans `docs/schema.sql`.
 
-### PostgreSQL : migrations Flyway (SC-196)
+### PostgreSQL : migrations Flyway (SC-196, SC-4, SC-187)
 
-Avec le profil Spring `postgres`, le schéma est piloté **uniquement par Flyway** (`src/main/resources/db/migration/`, V1 à V6) et Hibernate passe en `ddl-auto=validate`. Flyway est désactivé par défaut, donc H2 et les tests rapides ne changent pas. La table `auth_sessions` est maintenant couverte, avec les contraintes d'unicité, de rôles, de capacité, de durée exacte de 168 h et la contrainte d'exclusion `no_overlapping_reservations` (`btree_gist`, intervalles semi-ouverts `[début, fin[`, uniquement pour les réservations `CONFIRMED`).
+Avec le profil Spring `postgres`, le schéma est piloté **uniquement par Flyway** (`src/main/resources/db/migration/`, **V1 à V9**) et Hibernate passe en `ddl-auto=validate`. Flyway est désactivé par défaut, donc H2 et les tests rapides ne changent pas. Les migrations couvrent les tables métier, `auth_sessions` (évoluée en V8 avec `session_id`, `session_type`, `revoked_at`), `login_attempts` (V7), `refresh_token_families` et `refresh_tokens` (V9), ainsi que les contraintes d'unicité, de rôles, de capacité, de durée exacte de 168 h et la contrainte d'exclusion `no_overlapping_reservations` (`btree_gist`, intervalles semi-ouverts `[début, fin[`, uniquement pour les réservations `CONFIRMED`).
 
 ```bash
 SPRING_PROFILES_ACTIVE=postgres
@@ -126,10 +128,12 @@ Toutes les règles ci-dessous sont appliquées côté serveur dans `SecurityConf
 
 | Ressource / Route | Méthodes HTTP | Accès autorisé | Anonyme | `STUDENT` / `STAFF` | `ADMIN` |
 | --- | --- | --- | --- | --- | --- |
-| `/api/auth/login` | `POST` | Public | `200` / `400` / `401` / `403` | `200` | `200` |
+| `/api/auth/login` | `POST` | Public *(CSRF en mode JWT)* | `200` / `400` / `401` / `403` | `200` | `200` |
+| `/api/auth/csrf` *(mode JWT)* | `GET` | Public *(refusé en mode opaque)* | `200` | `200` | `200` |
+| `/api/auth/refresh` *(mode JWT)* | `POST` | Cookie `HttpOnly` + CSRF *(refusé en mode opaque)* | `200` / `401` / `403` | `200` / `401` | `200` / `401` |
 | `/actuator/health` | `GET`, `HEAD` | Public | `200` | `200` | `200` |
 | `/api/auth/me` | `GET` | Authentifié | `401` | `200` | `200` |
-| `/api/auth/logout` | `POST` | Authentifié | `401` | `204` | `204` |
+| `/api/auth/logout` | `POST` | Authentifié *(ou cookie refresh + CSRF en mode JWT)* | `401` / `204` | `204` | `204` |
 | `/api/admin/**` (dont `/api/admin/users`) | Toutes | `ROLE_ADMIN` | `401` | `403` | `200` |
 | `/api/users`, `/api/users/{id}` | `GET`, `HEAD` | `ROLE_ADMIN` | `401` | `403` | `200` / `404` |
 | `/api/users` | `POST` | `ROLE_ADMIN` | `401` | `403` | `201` / `400` / `409` |

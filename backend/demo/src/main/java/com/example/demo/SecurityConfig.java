@@ -1,5 +1,9 @@
 package com.example.demo;
 
+import com.example.demo.config.AuthCookieProperties;
+import com.example.demo.config.CorsProperties;
+import com.example.demo.config.JwtProperties;
+import com.example.demo.security.AllowedOriginValidationFilter;
 import com.example.demo.security.BearerTokenAuthenticationFilter;
 import jakarta.servlet.DispatcherType;
 import jakarta.servlet.http.HttpServletRequest;
@@ -7,10 +11,13 @@ import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
+import org.springframework.security.config.Customizer;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
 import org.springframework.security.config.http.SessionCreationPolicy;
@@ -18,19 +25,41 @@ import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
+import org.springframework.security.web.authentication.session.NullAuthenticatedSessionStrategy;
+import org.springframework.security.web.csrf.CookieCsrfTokenRepository;
+import org.springframework.security.web.csrf.CsrfFilter;
+import org.springframework.security.web.csrf.CsrfTokenRequestAttributeHandler;
+import org.springframework.web.cors.CorsConfiguration;
+import org.springframework.web.cors.CorsConfigurationSource;
+import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 
 @Configuration
+@EnableConfigurationProperties({JwtProperties.class, CorsProperties.class, AuthCookieProperties.class})
 public class SecurityConfig {
 
     private static final String DEFAULT_UNAUTHORIZED_MESSAGE =
             "Authentification requise : fournissez un jeton Bearer valide.";
     private static final String DEFAULT_FORBIDDEN_MESSAGE =
             "Accès refusé : vous n'avez pas les droits nécessaires pour cette opération.";
+    private static final String BEARER_PREFIX = "Bearer ";
 
     private final BearerTokenAuthenticationFilter bearerTokenAuthenticationFilter;
+    private final AllowedOriginValidationFilter allowedOriginValidationFilter;
+    private final JwtProperties jwtProperties;
+    private final CorsProperties corsProperties;
+    private final AuthCookieProperties cookieProperties;
 
-    public SecurityConfig(BearerTokenAuthenticationFilter bearerTokenAuthenticationFilter) {
+    public SecurityConfig(
+            BearerTokenAuthenticationFilter bearerTokenAuthenticationFilter,
+            AllowedOriginValidationFilter allowedOriginValidationFilter,
+            JwtProperties jwtProperties,
+            CorsProperties corsProperties,
+            AuthCookieProperties cookieProperties) {
         this.bearerTokenAuthenticationFilter = bearerTokenAuthenticationFilter;
+        this.allowedOriginValidationFilter = allowedOriginValidationFilter;
+        this.jwtProperties = jwtProperties;
+        this.corsProperties = corsProperties;
+        this.cookieProperties = cookieProperties;
     }
 
     @Bean
@@ -39,11 +68,26 @@ public class SecurityConfig {
     }
 
     @Bean
-    public SecurityFilterChain securityFilterChain(HttpSecurity http)
-            throws Exception {
+    public CorsConfigurationSource corsConfigurationSource() {
+        CorsConfiguration configuration = new CorsConfiguration();
+        configuration.setAllowedOrigins(corsProperties.allowedOrigins());
+        configuration.setAllowedMethods(corsProperties.allowedMethods());
+        configuration.setAllowedHeaders(corsProperties.allowedHeaders());
+        configuration.setExposedHeaders(corsProperties.exposedHeaders());
+        configuration.setAllowCredentials(true);
+        configuration.setMaxAge(corsProperties.maxAge().toSeconds());
+
+        UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
+        source.registerCorsConfiguration("/api/**", configuration);
+        return source;
+    }
+
+    @Bean
+    public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
+        boolean jwtMode = jwtProperties.enabled();
 
         http
-            .csrf(csrf -> csrf.disable())
+            .cors(Customizer.withDefaults())
             .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
             .httpBasic(AbstractHttpConfigurer::disable)
             .formLogin(AbstractHttpConfigurer::disable)
@@ -61,59 +105,109 @@ public class SecurityConfig {
                 })
                 .accessDeniedHandler((request, response, accessDeniedException) ->
                     writeSecurityError(response, request, HttpServletResponse.SC_FORBIDDEN,
-                            "Forbidden", DEFAULT_FORBIDDEN_MESSAGE)))
-            .authorizeHttpRequests(auth -> auth
+                            "Forbidden", DEFAULT_FORBIDDEN_MESSAGE)));
+
+        if (jwtMode) {
+            // Mode JWT avec cookie HttpOnly de Refresh Token : CSRF activé (Double Submit Cookie SPA)
+            // sur tous les endpoints /api/auth/** (login, refresh, logout) ainsi que toute mutation non Bearer.
+            CookieCsrfTokenRepository csrfTokenRepository = CookieCsrfTokenRepository.withHttpOnlyFalse();
+            csrfTokenRepository.setCookiePath("/");
+            csrfTokenRepository.setCookieCustomizer(cookie -> {
+                cookie.secure(cookieProperties.secure());
+                cookie.sameSite(cookieProperties.sameSite());
+                if (cookieProperties.hasDomain()) {
+                    cookie.domain(cookieProperties.domain());
+                }
+            });
+            CsrfTokenRequestAttributeHandler requestHandler = new CsrfTokenRequestAttributeHandler();
+            requestHandler.setCsrfRequestAttributeName(null);
+
+            http.csrf(csrf -> csrf
+                .csrfTokenRepository(csrfTokenRepository)
+                .csrfTokenRequestHandler(requestHandler)
+                // API stateless (SessionCreationPolicy.STATELESS) : empêche CsrfAuthenticationStrategy
+                // de supprimer/régénérer le cookie XSRF-TOKEN sur chaque requête Bearer authentifiée.
+                .sessionAuthenticationStrategy(new NullAuthenticatedSessionStrategy())
+                .ignoringRequestMatchers(this::isStatelessNonAuthBearerRequest));
+        } else {
+            // Mode historique opaque (aucun cookie d'authentification utilisé).
+            http.csrf(AbstractHttpConfigurer::disable);
+        }
+
+        http
+            .authorizeHttpRequests(auth -> {
                 // Préserve le dispatch interne Spring vers /error (les requêtes directes sur /error restent refusées)
-                .dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
+                auth.dispatcherTypeMatchers(DispatcherType.ERROR).permitAll();
 
-                // Routes publiques
-                .requestMatchers(HttpMethod.POST, "/api/auth/login").permitAll()
-                .requestMatchers(HttpMethod.GET, "/actuator/health").permitAll()
-                .requestMatchers(HttpMethod.HEAD, "/actuator/health").permitAll()
+                // Preflight CORS
+                auth.requestMatchers(HttpMethod.OPTIONS, "/api/**").permitAll();
 
-                // Session courante (tout utilisateur authentifié)
-                .requestMatchers(HttpMethod.GET, "/api/auth/me").authenticated()
-                .requestMatchers(HttpMethod.POST, "/api/auth/logout").authenticated()
+                // Routes publiques communes
+                auth.requestMatchers(HttpMethod.POST, "/api/auth/login").permitAll();
+                auth.requestMatchers(HttpMethod.GET, "/actuator/health").permitAll();
+                auth.requestMatchers(HttpMethod.HEAD, "/actuator/health").permitAll();
+
+                // Endpoints d'authentification
+                auth.requestMatchers(HttpMethod.GET, "/api/auth/me").authenticated();
+                if (jwtMode) {
+                    // Exposés exclusivement en mode JWT : CSRF protégé + cookie HttpOnly sur refresh/logout.
+                    auth.requestMatchers(HttpMethod.GET, "/api/auth/csrf").permitAll();
+                    auth.requestMatchers(HttpMethod.POST, "/api/auth/refresh").permitAll();
+                    auth.requestMatchers(HttpMethod.POST, "/api/auth/logout").permitAll();
+                } else {
+                    auth.requestMatchers(HttpMethod.POST, "/api/auth/logout").authenticated();
+                }
 
                 // Administration dédiée
-                .requestMatchers("/api/admin/**").hasRole("ADMIN")
+                auth.requestMatchers("/api/admin/**").hasRole("ADMIN");
 
                 // Utilisateurs : administration réservée au rôle ADMIN
-                .requestMatchers(HttpMethod.GET, "/api/users", "/api/users/{id}").hasRole("ADMIN")
-                .requestMatchers(HttpMethod.HEAD, "/api/users", "/api/users/{id}").hasRole("ADMIN")
-                .requestMatchers(HttpMethod.POST, "/api/users").hasRole("ADMIN")
-                .requestMatchers(HttpMethod.PUT, "/api/users/{id}").hasRole("ADMIN")
-                .requestMatchers(HttpMethod.DELETE, "/api/users/{id}").hasRole("ADMIN")
+                auth.requestMatchers(HttpMethod.GET, "/api/users", "/api/users/{id}").hasRole("ADMIN");
+                auth.requestMatchers(HttpMethod.HEAD, "/api/users", "/api/users/{id}").hasRole("ADMIN");
+                auth.requestMatchers(HttpMethod.POST, "/api/users").hasRole("ADMIN");
+                auth.requestMatchers(HttpMethod.PUT, "/api/users/{id}").hasRole("ADMIN");
+                auth.requestMatchers(HttpMethod.DELETE, "/api/users/{id}").hasRole("ADMIN");
 
                 // Salles : lecture authentifiée, mutations réservées à ADMIN
-                .requestMatchers(HttpMethod.GET, "/api/rooms", "/api/rooms/{id}").authenticated()
-                .requestMatchers(HttpMethod.HEAD, "/api/rooms", "/api/rooms/{id}").authenticated()
-                .requestMatchers(HttpMethod.POST, "/api/rooms").hasRole("ADMIN")
-                .requestMatchers(HttpMethod.PUT, "/api/rooms/{id}").hasRole("ADMIN")
-                .requestMatchers(HttpMethod.DELETE, "/api/rooms/{id}").hasRole("ADMIN")
+                auth.requestMatchers(HttpMethod.GET, "/api/rooms", "/api/rooms/{id}").authenticated();
+                auth.requestMatchers(HttpMethod.HEAD, "/api/rooms", "/api/rooms/{id}").authenticated();
+                auth.requestMatchers(HttpMethod.POST, "/api/rooms").hasRole("ADMIN");
+                auth.requestMatchers(HttpMethod.PUT, "/api/rooms/{id}").hasRole("ADMIN");
+                auth.requestMatchers(HttpMethod.DELETE, "/api/rooms/{id}").hasRole("ADMIN");
 
                 // Équipements : lecture authentifiée, mutations réservées à ADMIN
-                .requestMatchers(HttpMethod.GET, "/api/equipment", "/api/equipment/{id}").authenticated()
-                .requestMatchers(HttpMethod.HEAD, "/api/equipment", "/api/equipment/{id}").authenticated()
-                .requestMatchers(HttpMethod.POST, "/api/equipment").hasRole("ADMIN")
-                .requestMatchers(HttpMethod.PUT, "/api/equipment/{id}").hasRole("ADMIN")
-                .requestMatchers(HttpMethod.DELETE, "/api/equipment/{id}").hasRole("ADMIN")
+                auth.requestMatchers(HttpMethod.GET, "/api/equipment", "/api/equipment/{id}").authenticated();
+                auth.requestMatchers(HttpMethod.HEAD, "/api/equipment", "/api/equipment/{id}").authenticated();
+                auth.requestMatchers(HttpMethod.POST, "/api/equipment").hasRole("ADMIN");
+                auth.requestMatchers(HttpMethod.PUT, "/api/equipment/{id}").hasRole("ADMIN");
+                auth.requestMatchers(HttpMethod.DELETE, "/api/equipment/{id}").hasRole("ADMIN");
 
-                // Réservations : authentification requise, propriété et transitions contrôlées côté service ;
-                // les anciennes routes génériques PUT et DELETE sont supprimées (refusées par denyAll)
-                .requestMatchers(HttpMethod.GET, "/api/reservations", "/api/reservations/me", "/api/reservations/{id}")
-                        .authenticated()
-                .requestMatchers(HttpMethod.HEAD, "/api/reservations", "/api/reservations/me", "/api/reservations/{id}")
-                        .authenticated()
-                .requestMatchers(HttpMethod.POST, "/api/reservations").authenticated()
-                .requestMatchers(HttpMethod.PATCH, "/api/reservations/{id}/cancel").authenticated()
+                // Réservations : authentification requise, propriété et transitions contrôlées côté service
+                auth.requestMatchers(HttpMethod.GET, "/api/reservations", "/api/reservations/me", "/api/reservations/{id}")
+                        .authenticated();
+                auth.requestMatchers(HttpMethod.HEAD, "/api/reservations", "/api/reservations/me", "/api/reservations/{id}")
+                        .authenticated();
+                auth.requestMatchers(HttpMethod.POST, "/api/reservations").authenticated();
+                auth.requestMatchers(HttpMethod.PATCH, "/api/reservations/{id}/cancel").authenticated();
 
                 // Politique denyAll par défaut
-                .anyRequest().denyAll()
-            )
+                auth.anyRequest().denyAll();
+            })
+            .addFilterBefore(allowedOriginValidationFilter, CsrfFilter.class)
             .addFilterBefore(bearerTokenAuthenticationFilter, UsernamePasswordAuthenticationFilter.class);
 
         return http.build();
+    }
+
+    private boolean isStatelessNonAuthBearerRequest(HttpServletRequest request) {
+        String uri = request.getRequestURI();
+        if (uri != null && uri.startsWith("/api/auth/")) {
+            return false;
+        }
+        String authHeader = request.getHeader(HttpHeaders.AUTHORIZATION);
+        return authHeader != null
+                && authHeader.regionMatches(true, 0, BEARER_PREFIX, 0, BEARER_PREFIX.length())
+                && authHeader.length() > BEARER_PREFIX.length();
     }
 
     private void writeSecurityError(HttpServletResponse response, HttpServletRequest request,
