@@ -3,6 +3,7 @@ package com.example.demo;
 import com.example.demo.config.AuthCookieProperties;
 import com.example.demo.config.CorsProperties;
 import com.example.demo.config.JwtProperties;
+import com.example.demo.security.AllowedOriginValidationFilter;
 import com.example.demo.security.BearerTokenAuthenticationFilter;
 import jakarta.servlet.DispatcherType;
 import jakarta.servlet.http.HttpServletRequest;
@@ -25,6 +26,7 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 import org.springframework.security.web.csrf.CookieCsrfTokenRepository;
+import org.springframework.security.web.csrf.CsrfFilter;
 import org.springframework.security.web.csrf.CsrfTokenRequestAttributeHandler;
 import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
@@ -41,16 +43,19 @@ public class SecurityConfig {
     private static final String BEARER_PREFIX = "Bearer ";
 
     private final BearerTokenAuthenticationFilter bearerTokenAuthenticationFilter;
+    private final AllowedOriginValidationFilter allowedOriginValidationFilter;
     private final JwtProperties jwtProperties;
     private final CorsProperties corsProperties;
     private final AuthCookieProperties cookieProperties;
 
     public SecurityConfig(
             BearerTokenAuthenticationFilter bearerTokenAuthenticationFilter,
+            AllowedOriginValidationFilter allowedOriginValidationFilter,
             JwtProperties jwtProperties,
             CorsProperties corsProperties,
             AuthCookieProperties cookieProperties) {
         this.bearerTokenAuthenticationFilter = bearerTokenAuthenticationFilter;
+        this.allowedOriginValidationFilter = allowedOriginValidationFilter;
         this.jwtProperties = jwtProperties;
         this.corsProperties = corsProperties;
         this.cookieProperties = cookieProperties;
@@ -184,6 +189,7 @@ public class SecurityConfig {
                 // Politique denyAll par défaut
                 auth.anyRequest().denyAll();
             })
+            .addFilterBefore(allowedOriginValidationFilter, CsrfFilter.class)
             .addFilterBefore(bearerTokenAuthenticationFilter, UsernamePasswordAuthenticationFilter.class);
 
         return http.build();
