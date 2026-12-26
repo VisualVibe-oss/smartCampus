@@ -74,8 +74,9 @@ class DemoApplicationTests {
     void completeCrudScenarioWithFlatResponsesAndDefaults() throws Exception {
         String equipmentId = createEquipment();
         String userId = createUser();
+        String userAuth = security.bearerHeader("amina@example.test", "secret123");
         String roomId = createRoom(equipmentId);
-        String reservationId = createReservation(roomId, userId);
+        String reservationId = createReservation(roomId, userAuth);
 
         mvc.perform(get("/api/equipment/{id}", equipmentId).header(HttpHeaders.AUTHORIZATION, adminAuthorization()))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.name").value("Projecteur"));
@@ -97,15 +98,21 @@ class DemoApplicationTests {
                 .andExpect(jsonPath("$.createdAt").isString())
                 .andExpect(jsonPath("$.password").doesNotExist())
                 .andExpect(jsonPath("$.passwordHash").doesNotExist());
-        mvc.perform(get("/api/reservations/{id}", reservationId).header(HttpHeaders.AUTHORIZATION, adminAuthorization()))
+        mvc.perform(get("/api/reservations/{id}", reservationId).header(HttpHeaders.AUTHORIZATION, userAuth))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.roomId").value(roomId))
+                .andExpect(jsonPath("$.roomCode").value("A101"))
                 .andExpect(jsonPath("$.userId").value(userId))
                 .andExpect(jsonPath("$.status").value("CONFIRMED"))
+                .andExpect(jsonPath("$.displayStatus").value("CONFIRMED"))
                 .andExpect(jsonPath("$.startAt").value(FUTURE_START))
                 .andExpect(jsonPath("$.endAt").value(FUTURE_END))
                 .andExpect(jsonPath("$.createdAt").isString())
                 .andExpect(jsonPath("$.room").doesNotExist())
                 .andExpect(jsonPath("$.user").doesNotExist());
+        mvc.perform(get("/api/reservations/me").header(HttpHeaders.AUTHORIZATION, userAuth))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].id").value(reservationId));
 
         for (String resource : new String[]{"equipment", "rooms", "users", "reservations"}) {
             mvc.perform(get("/api/" + resource).header(HttpHeaders.AUTHORIZATION, adminAuthorization()))
@@ -145,16 +152,18 @@ class DemoApplicationTests {
     @Test
     void reservationLastsExactlySevenDaysAndConflictsAreRejected() throws Exception {
         String equipmentId = createEquipment();
-        String userId = createUser();
-        String otherUserId = createUserOther();
+        createUser();
+        createUserOther();
+        String userAuth = security.bearerHeader("amina@example.test", "secret123");
+        String otherAuth = security.bearerHeader("youssef@example.test", "secret123");
         String roomId = createRoom(equipmentId);
-        createReservation(roomId, userId);
+        createReservation(roomId, userAuth);
 
-        postJson("/api/reservations", reservationJson(roomId, otherUserId,
-                FUTURE_START_INSTANT.plus(Duration.ofDays(4)).toString(), ""))
+        postJsonAs("/api/reservations", otherAuth, reservationCreateJson(roomId,
+                FUTURE_START_INSTANT.plus(Duration.ofDays(4)).toString()))
                 .andExpect(status().isConflict());
 
-        postJson("/api/reservations", reservationJson(roomId, otherUserId, FUTURE_END, ""))
+        postJsonAs("/api/reservations", otherAuth, reservationCreateJson(roomId, FUTURE_END))
                 .andExpect(status().isCreated());
     }
 
@@ -163,27 +172,31 @@ class DemoApplicationTests {
         String equipmentId = createEquipment();
         String roomId = createRoom(equipmentId);
         String userId = createUser();
+        String userAuth = security.bearerHeader("amina@example.test", "secret123");
 
         String pastStart = Instant.now().minus(Duration.ofDays(1)).toString();
-        postJson("/api/reservations", reservationJson(roomId, userId, pastStart, ""))
+        postJsonAs("/api/reservations", userAuth, reservationCreateJson(roomId, pastStart))
                 .andExpect(status().isBadRequest());
 
         String inactiveRoomId = createRoomInactive(equipmentId);
-        postJson("/api/reservations", reservationJson(inactiveRoomId, userId, FUTURE_START, ""))
+        postJsonAs("/api/reservations", userAuth, reservationCreateJson(inactiveRoomId, FUTURE_START))
                 .andExpect(status().isBadRequest());
 
-        String inactiveUserId = createUserInactive();
-        postJson("/api/reservations", reservationJson(roomId, inactiveUserId, FUTURE_START, ""))
-                .andExpect(status().isBadRequest());
+        putJson("/api/users/" + userId, """
+                {"email":"amina@example.test","fullName":"Amina Benali","role":"STUDENT","active":false}
+                """).andExpect(status().isOk());
+        postJsonAs("/api/reservations", userAuth, reservationCreateJson(roomId, FUTURE_START))
+                .andExpect(status().isForbidden());
     }
 
     @Test
     void revokeRequiresRevokerAndRecordsRevocation() throws Exception {
         String equipmentId = createEquipment();
         String userId = createUser();
+        String userAuth = security.bearerHeader("amina@example.test", "secret123");
         String adminId = createAdmin();
         String roomId = createRoom(equipmentId);
-        String reservationId = createReservation(roomId, userId);
+        String reservationId = createReservation(roomId, userAuth);
 
         putJson("/api/reservations/" + reservationId,
                 reservationJson(roomId, userId, FUTURE_START, ",\"status\":\"REVOKED\""))
@@ -245,11 +258,12 @@ class DemoApplicationTests {
     void uniquenessAndReferencedDeletesReturn409() throws Exception {
         String equipmentId = createEquipment();
         String userId = createUser();
+        String userAuth = security.bearerHeader("amina@example.test", "secret123");
         postJson("/api/equipment", "{\"name\":\"Projecteur\"}").andExpect(status().isConflict());
         postJson("/api/users", userJson(",\"password\":\"autreSecret123\""))
                 .andExpect(status().isConflict());
         String roomId = createRoom(equipmentId);
-        String reservationId = createReservation(roomId, userId);
+        String reservationId = createReservation(roomId, userAuth);
 
         mvc.perform(delete("/api/equipment/{id}", equipmentId)
                 .header(HttpHeaders.AUTHORIZATION, adminAuthorization())).andExpect(status().isConflict());
@@ -348,8 +362,8 @@ class DemoApplicationTests {
                 """.formatted(equipmentId)), "/api/rooms/");
     }
 
-    private String createReservation(String roomId, String userId) throws Exception {
-        return createdId(postJson("/api/reservations", reservationJson(roomId, userId, FUTURE_START, "")),
+    private String createReservation(String roomId, String userAuthorization) throws Exception {
+        return createdId(postJsonAs("/api/reservations", userAuthorization, reservationCreateJson(roomId, FUTURE_START)),
                 "/api/reservations/");
     }
 
@@ -361,8 +375,12 @@ class DemoApplicationTests {
     }
 
     private ResultActions postJson(String path, String json) throws Exception {
+        return postJsonAs(path, adminAuthorization(), json);
+    }
+
+    private ResultActions postJsonAs(String path, String authorization, String json) throws Exception {
         return mvc.perform(post(path)
-                .header(HttpHeaders.AUTHORIZATION, adminAuthorization())
+                .header(HttpHeaders.AUTHORIZATION, authorization)
                 .contentType(MediaType.APPLICATION_JSON)
                 .content(json));
     }
@@ -378,6 +396,12 @@ class DemoApplicationTests {
         return """
                 {"email":"amina@example.test","fullName":"Amina Benali","role":"STUDENT"%s}
                 """.formatted(extraFields);
+    }
+
+    private String reservationCreateJson(String roomId, String startAt) {
+        return """
+                {"roomId":"%s","startAt":"%s"}
+                """.formatted(roomId, startAt);
     }
 
     private String reservationJson(String roomId, String userId, String startAt, String extra) {

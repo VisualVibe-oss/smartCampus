@@ -104,8 +104,8 @@ class CrudRbacSecurityTests {
                         .header(HttpHeaders.AUTHORIZATION, studentAuth)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"roomId":"%s","userId":"%s","startAt":"%s"}
-                                """.formatted(roomId, studentUser.getId(), FUTURE_START)))
+                                {"roomId":"%s","startAt":"%s"}
+                                """.formatted(roomId, FUTURE_START)))
                 .andExpect(status().isCreated())
                 .andReturn();
         reservationId = JsonPath.read(reservationResult.getResponse().getContentAsString(), "$.id");
@@ -443,13 +443,15 @@ class CrudRbacSecurityTests {
 
         mvc.perform(get("/api/reservations")).andExpect(status().isUnauthorized());
         mvc.perform(head("/api/reservations")).andExpect(status().isUnauthorized());
+        mvc.perform(get("/api/reservations/me")).andExpect(status().isUnauthorized());
+        mvc.perform(head("/api/reservations/me")).andExpect(status().isUnauthorized());
         mvc.perform(get("/api/reservations/{id}", reservationId)).andExpect(status().isUnauthorized());
         mvc.perform(head("/api/reservations/{id}", reservationId)).andExpect(status().isUnauthorized());
         mvc.perform(post("/api/reservations")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"roomId":"%s","userId":"%s","startAt":"%s"}
-                                """.formatted(roomId, studentUser.getId(), FUTURE_START.plus(Duration.ofDays(14)))))
+                                {"roomId":"%s","startAt":"%s"}
+                                """.formatted(roomId, FUTURE_START.plus(Duration.ofDays(14)))))
                 .andExpect(status().isUnauthorized());
         mvc.perform(put("/api/reservations/{id}", reservationId)
                         .contentType(MediaType.APPLICATION_JSON)
@@ -469,14 +471,33 @@ class CrudRbacSecurityTests {
     void nonAdminCannotPhysicallyDeleteReservation(Role role) throws Exception {
         String callerAuth = authFor(role);
 
-        mvc.perform(get("/api/reservations").header(HttpHeaders.AUTHORIZATION, callerAuth))
-                .andExpect(status().isOk());
-        mvc.perform(head("/api/reservations").header(HttpHeaders.AUTHORIZATION, callerAuth))
-                .andExpect(status().isOk());
-        mvc.perform(get("/api/reservations/{id}", reservationId).header(HttpHeaders.AUTHORIZATION, callerAuth))
-                .andExpect(status().isOk());
-        mvc.perform(head("/api/reservations/{id}", reservationId).header(HttpHeaders.AUTHORIZATION, callerAuth))
-                .andExpect(status().isOk());
+        if (role == Role.STUDENT) {
+            mvc.perform(get("/api/reservations").header(HttpHeaders.AUTHORIZATION, callerAuth))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$", hasSize(1)))
+                    .andExpect(jsonPath("$[0].id").value(reservationId));
+            mvc.perform(get("/api/reservations/me").header(HttpHeaders.AUTHORIZATION, callerAuth))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$", hasSize(1)));
+            mvc.perform(head("/api/reservations").header(HttpHeaders.AUTHORIZATION, callerAuth))
+                    .andExpect(status().isOk());
+            mvc.perform(get("/api/reservations/{id}", reservationId).header(HttpHeaders.AUTHORIZATION, callerAuth))
+                    .andExpect(status().isOk());
+            mvc.perform(head("/api/reservations/{id}", reservationId).header(HttpHeaders.AUTHORIZATION, callerAuth))
+                    .andExpect(status().isOk());
+        } else {
+            // STAFF n'est pas titulaire de la réservation de STUDENT : isolation stricte
+            mvc.perform(get("/api/reservations").header(HttpHeaders.AUTHORIZATION, callerAuth))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$", hasSize(0)));
+            mvc.perform(get("/api/reservations/me").header(HttpHeaders.AUTHORIZATION, callerAuth))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$", hasSize(0)));
+            mvc.perform(get("/api/reservations/{id}", reservationId).header(HttpHeaders.AUTHORIZATION, callerAuth))
+                    .andExpect(status().isForbidden());
+            mvc.perform(head("/api/reservations/{id}", reservationId).header(HttpHeaders.AUTHORIZATION, callerAuth))
+                    .andExpect(status().isForbidden());
+        }
 
         mvc.perform(delete("/api/reservations/{id}", reservationId).header(HttpHeaders.AUTHORIZATION, callerAuth))
                 .andExpect(status().isForbidden())

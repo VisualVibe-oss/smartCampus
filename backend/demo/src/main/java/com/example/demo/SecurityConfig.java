@@ -99,10 +99,11 @@ public class SecurityConfig {
                 .requestMatchers(HttpMethod.PUT, "/api/equipment/{id}").hasRole("ADMIN")
                 .requestMatchers(HttpMethod.DELETE, "/api/equipment/{id}").hasRole("ADMIN")
 
-                // Réservations (SC-192 lot 2 : authentification requise et suppression physique ADMIN ;
-                // propriété, identité déduite du principal et transitions métier à sécuriser en mission 06)
-                .requestMatchers(HttpMethod.GET, "/api/reservations", "/api/reservations/{id}").authenticated()
-                .requestMatchers(HttpMethod.HEAD, "/api/reservations", "/api/reservations/{id}").authenticated()
+                // Réservations : authentification requise et isolation de propriété côté service/repository
+                .requestMatchers(HttpMethod.GET, "/api/reservations", "/api/reservations/me", "/api/reservations/{id}")
+                        .authenticated()
+                .requestMatchers(HttpMethod.HEAD, "/api/reservations", "/api/reservations/me", "/api/reservations/{id}")
+                        .authenticated()
                 .requestMatchers(HttpMethod.POST, "/api/reservations").authenticated()
                 .requestMatchers(HttpMethod.PUT, "/api/reservations/{id}").authenticated()
                 .requestMatchers(HttpMethod.DELETE, "/api/reservations/{id}").hasRole("ADMIN")
