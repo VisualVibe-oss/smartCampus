@@ -1,0 +1,53 @@
+# ==============================================================================
+# Contexte Docker strict (liste blanche) pour backend/Dockerfile (SC-133)
+# Utilise automatiquement par Docker BuildKit lors de `-f backend/Dockerfile .`
+# ==============================================================================
+
+# Tout exclure par defaut (VCS, IDE, secrets, Terraform, k8s, docs, logs, donnees, target, etc.)
+**
+
+# Autoriser uniquement les fichiers strictement necessaires au build Maven du backend
+!backend/demo/pom.xml
+!backend/demo/mvnw
+!backend/demo/.mvn/wrapper/maven-wrapper.properties
+!backend/demo/src/**
+
+# Defense en profondeur : re-exclure tout fichier sensible, temporaire ou de sortie
+# qui pourrait apparaitre sous backend/demo/src ou ailleurs
+**/.git
+**/.git/**
+**/.idea
+**/.idea/**
+**/.vscode
+**/.vscode/**
+**/target
+**/target/**
+**/.tools
+**/.tools/**
+**/data
+**/data/**
+**/.env
+**/.env.*
+**/*.env
+**/*.pem
+**/*.key
+**/*.p12
+**/*.jks
+**/*.pfx
+**/*.crt
+**/*.log
+**/*.bak
+**/*.dump
+**/*.pgdump
+**/*.sql.gz
+**/*.tmp
+**/*.swp
+**/*~
+**/.terraform
+**/.terraform/**
+**/*.tfstate
+**/*.tfstate.*
+**/*.tfvars
+**/*.tfvars.json
+**/k8s/secret*
+**/k8s/secrets/**

@@ -18,10 +18,14 @@ services:
     restart: unless-stopped
 
   api:
-    image: smartcampus:1.0
+    image: ${SMARTCAMPUS_IMAGE_NAME:-smartcampus-backend}:${SMARTCAMPUS_IMAGE_TAG:-local}
     build:
       context: .
       dockerfile: backend/Dockerfile
+      args:
+        VCS_REF: ${VCS_REF:-unknown}
+        BUILD_DATE: ${BUILD_DATE:-unknown}
+        IMAGE_VERSION: ${SMARTCAMPUS_IMAGE_TAG:-local}
     ports:
       - "${HOST_PORT:-8080}:8080"
     environment:
@@ -31,8 +35,15 @@ services:
       SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-smartcampus}
       SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-smartcampus}
       SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD}
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=128m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
-      test: ["CMD-SHELL", "curl --fail --silent --show-error http://localhost:8080/actuator/health/readiness || exit 1"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "-T", "3", "http://127.0.0.1:8080/actuator/health/readiness"]
       interval: 10s
       timeout: 5s
       start_period: 45s
