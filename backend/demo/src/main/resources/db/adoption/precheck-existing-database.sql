@@ -8,7 +8,7 @@
 -- Usage (sur une copie restaurée de la base, jamais en premier sur la production) :
 --   psql -v ON_ERROR_STOP=1 -f precheck-existing-database.sql "<chaîne de connexion>"
 --
--- Résultat : AUCUNE ligne = la base est compatible avec les migrations V2 à V6.
+-- Résultat : AUCUNE ligne = la base est compatible avec un baseline V1 puis les migrations V2 à V10.
 -- Chaque ligne retournée est un problème à corriger AVANT le baseline.
 -- Aucun e-mail ni condensat n'est affiché : uniquement des identifiants.
 -- ============================================================
@@ -20,6 +20,15 @@ DO $$
 DECLARE
     structure_ok boolean;
 BEGIN
+    -- ---- 0. Base déjà entièrement migrée par Flyway ---------------------
+    IF to_regclass(format('%I.flyway_schema_history', current_schema())) IS NOT NULL THEN
+        IF EXISTS (SELECT 1 FROM flyway_schema_history WHERE version = '10' AND success = true) THEN
+            INSERT INTO precheck_problems
+            VALUES ('already_managed_by_flyway', 'flyway_schema_history contient deja V10 en succes : ne pas executer de baseline');
+            RETURN;
+        END IF;
+    END IF;
+
     -- ---- 1. Extension requise par V3/V5 ---------------------------------
     INSERT INTO precheck_problems
     SELECT 'extension_unavailable', 'btree_gist'
@@ -74,6 +83,17 @@ BEGIN
               AND c.table_name = 'auth_sessions'
               AND c.column_name = e.column_name
         WHERE c.column_name IS NULL OR c.udt_name <> e.udt_name OR c.is_nullable <> 'NO';
+    END IF;
+
+    -- Les tables créées par V7 et V9 (CREATE TABLE sans IF NOT EXISTS) ne doivent pas préexister
+    -- avant un baseline V1 : une base générée par Hibernate récent (ddl-auto=update post-V7) doit
+    -- être migrée par sauvegarde logique / restauration contrôlée plutôt que par baseline aveugle.
+    IF to_regclass(format('%I.flyway_schema_history', current_schema())) IS NULL THEN
+        INSERT INTO precheck_problems
+        SELECT 'unexpected_table_for_v1_baseline',
+               t.table_name || ' (creee par V7/V9 : baseline V1 incompatible)'
+        FROM (VALUES ('login_attempts'), ('refresh_token_families'), ('refresh_tokens')) AS t(table_name)
+        WHERE to_regclass(format('%I.%I', current_schema(), t.table_name)) IS NOT NULL;
     END IF;
 
     SELECT NOT EXISTS (SELECT 1 FROM precheck_problems) INTO structure_ok;

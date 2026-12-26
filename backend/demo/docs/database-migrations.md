@@ -1,13 +1,16 @@
 # Migrations PostgreSQL versionnées (Flyway)
 
-Ticket : **SC-196**. Les tests associés sont décrits dans [`postgresql-integration-tests.md`](postgresql-integration-tests.md).
+Ticket : **SC-196** (implémentation Flyway V1–V10) et **SC-198** (activation opérationnelle dans Docker Compose et Kubernetes). Les tests associés sont décrits dans [`postgresql-integration-tests.md`](postgresql-integration-tests.md).
 
 ## Principe
 
-| Environnement | Schéma piloté par | Flyway | `ddl-auto` |
-| --- | --- | --- | --- |
-| Tests rapides et lancement local par défaut (H2) | Hibernate | désactivé | `update` / `create-drop` |
-| **PostgreSQL, profil Spring `postgres`** | **Flyway** | **activé** | **`validate`** |
+| Environnement | Profil Spring | Schéma piloté par | Flyway | `ddl-auto` |
+| --- | --- | --- | --- | --- |
+| Lancement local par défaut (H2 fichier) | *(défaut)* | Hibernate | désactivé | `update` |
+| Tests rapides Surefire (H2 mémoire) | `test` | Hibernate | désactivé | `create-drop` |
+| Tests d'intégration Failsafe (PostgreSQL 17) | `postgres` | **Flyway (V1–V10)** | **activé** | **`validate`** |
+| **Docker Compose (`compose.yaml`)** | **`postgres`** *(par défaut)* | **Flyway (V1–V10)** | **activé** | **`validate`** |
+| **Kubernetes (`k8s/configmap.yaml`)** | **`postgres`** | **Flyway (V1–V10)** | **activé** | **`validate`** |
 
 - Les migrations sont **spécifiques à PostgreSQL** (`btree_gist`, `EXCLUDE USING gist`, `tstzrange`). Elles ne sont jamais exécutées sur H2 : `spring.flyway.enabled=false` par défaut, et le profil `postgres` ([`application-postgres.properties`](../src/main/resources/application-postgres.properties)) l'active.
 - Hibernate ne modifie plus le schéma : en `validate`, un écart entre les entités JPA et la base fait échouer le démarrage (colonne manquante, type incompatible).
@@ -69,81 +72,116 @@ La contrainte d'exclusion est la **vraie** garantie base de données contre les 
 5. Ajouter ou mettre à jour un test `*PostgresIT` et lancer `./mvnw -B clean verify -Ppostgres-it`.
 6. Si la structure change, mettre aussi à jour [`schema.sql`](schema.sql) (schéma de référence lisible) ou noter l'écart dans la PR.
 
-## Trois situations de démarrage
+## Quatre situations de démarrage
 
-### 1. Base neuve et vide
+### 1. Base neuve et vide (scénario A)
 
-Rien à faire : Flyway applique V1 → V6, puis Hibernate valide.
+Rien à faire : Flyway crée `flyway_schema_history`, applique **V1 → V10**, puis Hibernate valide (`ddl-auto=validate`). Au redémarrage, aucune migration n'est réexécutée.
 
-### 2. Base existante créée par Hibernate (`ddl-auto=update`)
+### 2. Base déjà gérée par Flyway (scénario B)
 
-Cette base contient déjà V1 (et en général `auth_sessions`) mais **aucune** contrainte d'unicité d'e-mail, de durée ni d'anti-chevauchement. Flyway **refuse volontairement** de démarrer dessus (`Found non-empty schema(s) ... but no schema history table`).
+Flyway vérifie les checksums des migrations déjà appliquées (`validate-on-migrate=true`), n'exécute que les éventuelles nouvelles versions (`> version courante`) et préserve intégralement les données. Si la base est déjà à V10, `precheck-existing-database.sql` le signale (`already_managed_by_flyway`) pour éviter tout baseline accidentel.
 
-### 3. Base existante créée avec `docs/schema.sql`
+### 3. Base historique créée par Hibernate (`ddl-auto=update`, scénario C)
 
-Cette base contient V1 et la plupart des contraintes de V4/V5, mais pas `auth_sessions`. Même refus par défaut.
+Deux sous-cas existent :
+- **Schéma Hibernate pré-V7** (5 tables métier + `auth_sessions` historique à 5 colonnes, sans `login_attempts` ni `refresh_token_*`) : ne contient ni garde-fou d'e-mail ni anti-chevauchement. Flyway **refuse volontairement** de démarrer sans baseline (`Found non-empty schema(s) ... but no schema history table`). Adoptable via la procédure ci-dessous (`precheck` → `baselineVersion=1` → `migrate` V2–V10).
+- **Schéma Hibernate post-V7** (généré par `ddl-auto=update` avec les entités actuelles incluant `login_attempts`, `refresh_token_families`, `refresh_tokens`) : un baseline V1 est **incompatible** car V7 et V9 créent ces tables sans `IF NOT EXISTS`. `precheck-existing-database.sql` détecte et signale explicitement `unexpected_table_for_v1_baseline`. Dans ce cas, **ne pas forcer de baseline** : utiliser la procédure de sauvegarde logique (`pg_dump --data-only`) et restauration sur une base neuve migrée par Flyway (section *Sauvegarde et restauration*).
 
-### Adoption sécurisée d'une base existante (cas 2 et 3)
+### 4. Base historique créée avec `docs/schema.sql` (scénario D)
 
-> Toujours sur une **copie restaurée** de la base, jamais en premier sur la production. Faire une sauvegarde (`pg_dump`) avant la production. Rien dans cette procédure ne supprime de donnée.
+Cette base contient V1 et la plupart des contraintes de V4/V5, mais pas `auth_sessions`, `login_attempts`, `refresh_token_families` ni `refresh_tokens`. Même refus par défaut sans baseline ; adoptable via `precheck` → `baselineVersion=1` → `migrate` V2–V10 sans perte de données.
 
-1. **Pré-vérification en lecture seule** : [`precheck-existing-database.sql`](../src/main/resources/db/adoption/precheck-existing-database.sql).
+### Sauvegarde, adoption sécurisée et restauration
 
-   ```bash
-   psql -v ON_ERROR_STOP=1 -f src/main/resources/db/adoption/precheck-existing-database.sql "<chaîne de connexion>"
-   ```
+> Toujours exécuter d'abord sur une **copie restaurée** de la base, jamais en premier sur la base réelle. **Ne jamais supprimer un volume PostgreSQL existant, ne jamais activer `baseline-on-migrate=true` de façon permanente et ne jamais exécuter `flyway clean`.**
 
-   Résultat attendu : **aucune ligne**. Sinon chaque ligne est un problème (`problème | détail`) : table ou colonne manquante ou incompatible, `btree_gist` indisponible, e-mails en doublon (hors casse), rôle ou statut inconnu, capacité ≤ 0, doublon bâtiment/code, nom d'équipement en doublon, durée ≠ 168 h, états incohérents, **réservations `CONFIRMED` qui se chevauchent**, sessions au condensat invalide. Les corrections de données sont une décision métier manuelle (le script n'en fait aucune) et seuls des identifiants sont affichés, pas d'e-mail.
+#### Étape 0 — Sauvegarde préalable obligatoire (`pg_dump`)
 
-2. **Baseline explicite à la version 1**, une seule fois, avec le CLI Flyway ou une exécution ponctuelle de l'application :
+```bash
+# Sauvegarde complète (schéma + données, format binaire compressé)
+pg_dump --format=custom --no-owner --no-privileges \
+  --host=<hôte> --port=5432 --username=<utilisateur> --dbname=<base> \
+  --file=smartcampus-backup-$(date +%Y%m%d-%H%M%S).dump
 
-   ```bash
-   # CLI Flyway (même version que le projet : 12.x)
-   flyway -url=jdbc:postgresql://<hôte>/<base> -user=<utilisateur> -password=<…> \
-          -locations=filesystem:src/main/resources/db/migration \
-          -baselineVersion=1 -baselineDescription="Adoption base existante" baseline
-   ```
+# Alternative depuis un conteneur Docker Compose existant (sans toucher au volume) :
+docker compose exec -T postgres pg_dump -Fc -U smartcampus smartcampus > smartcampus-backup.dump
+```
 
-   ou, pour un démarrage unique de l'application (variables d'environnement, jamais commitées) :
+#### Étape 1 — Pré-vérification en lecture seule
 
-   ```bash
-   SPRING_PROFILES_ACTIVE=postgres SPRING_FLYWAY_BASELINE_ON_MIGRATE=true SPRING_FLYWAY_BASELINE_VERSION=1
-   ```
+Exécuter [`precheck-existing-database.sql`](../src/main/resources/db/adoption/precheck-existing-database.sql) sur la copie restaurée :
 
-   Retirer ensuite `SPRING_FLYWAY_BASELINE_ON_MIGRATE`. Le baseline à la version 1 déclare que la structure V1 est déjà présente : V1 n'est pas rejouée, V2 → V6 le sont.
+```bash
+psql -v ON_ERROR_STOP=1 -f src/main/resources/db/adoption/precheck-existing-database.sql "<chaîne de connexion>"
+```
 
-3. **Migrate** : V2 crée `auth_sessions` si absente, V3 installe `btree_gist`, V4/V5 ajoutent uniquement les contraintes manquantes (ajouts idempotents : une contrainte ou un index équivalent déjà présent n'est pas dupliqué), V6 ajoute les index.
-   - Chaque migration est transactionnelle sur PostgreSQL : si une donnée viole encore une règle, la migration concernée est annulée en bloc, sans modification partielle de ses objets. Les migrations déjà réussies restent appliquées (le test d'adoption le vérifie).
-   - V5 pose brièvement un verrou exclusif sur `reservations` pendant la construction de l'index GiST.
+Résultat attendu pour une adoption par baseline V1 : **aucune ligne**. Sinon chaque ligne indique un problème (`problème | détail`) :
+- `already_managed_by_flyway` : la base contient déjà V10 en succès (aucun baseline à faire).
+- `unexpected_table_for_v1_baseline` : présence de `login_attempts` / `refresh_token_families` / `refresh_tokens` sans historique Flyway (passer par sauvegarde logique + base neuve Flyway).
+- Table ou colonne manquante/incompatible, `btree_gist` indisponible, e-mails en doublon (hors casse), rôle ou statut inconnu, capacité ≤ 0, doublon bâtiment/code, nom d'équipement en doublon, durée ≠ 168 h, états incohérents, **réservations `CONFIRMED` qui se chevauchent**, sessions au condensat invalide. Les corrections de données sont une décision métier manuelle (le script ne modifie rien et n'affiche aucun e-mail).
 
-4. **Vérifier** : `SELECT version, type, success FROM flyway_schema_history ORDER BY installed_rank;` doit montrer `1 BASELINE` puis `2…6 SQL` en succès ; démarrer l'application (profil `postgres`) : Hibernate valide le schéma.
+#### Étape 2 — Baseline explicite à la version 1 (uniquement après pré-vérification vierge)
 
-Sur une base issue de `docs/schema.sql`, les contraintes de table non nommées par PostgreSQL (`reservations_check`, `reservations_check1`…) cohabitent avec les contraintes nommées de V4 : redondantes mais équivalentes. Elles peuvent être supprimées plus tard par une migration dédiée, après revue.
+Exécuter une seule fois avec le CLI Flyway ou un démarrage ponctuel isolé :
 
-Ces trois parcours sont couverts par `FlywayMigrationPostgresIT` et `ExistingDatabaseAdoptionPostgresIT` sur des bases PostgreSQL 17 jetables.
+```bash
+# CLI Flyway (version 12.x)
+flyway -url=jdbc:postgresql://<hôte>/<base> -user=<utilisateur> -password=<…> \
+       -locations=filesystem:src/main/resources/db/migration \
+       -baselineVersion=1 -baselineDescription="Adoption base existante" baseline
+```
 
-## Coexistence entre `compose.yaml`, `docs/schema.sql` et Flyway
+ou, pour un démarrage unique ponctuel (variables d'environnement temporaires, jamais commitées) :
 
-État actuel (volontairement conservé inchangé pendant la phase d'intégration) :
+```bash
+SPRING_PROFILES_ACTIVE=postgres SPRING_FLYWAY_BASELINE_ON_MIGRATE=true SPRING_FLYWAY_BASELINE_VERSION=1
+```
 
-- `compose.yaml` monte `./backend/demo/docs/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro` dans le service `postgres` et lance le service `api` **sans** le profil `postgres` (donc avec `spring.flyway.enabled=false` et `spring.jpa.hibernate.ddl-auto=update`).
-- `docs/schema.sql` ne crée pas `auth_sessions` ; c'est actuellement Hibernate (`ddl-auto=update`) qui la crée au premier démarrage de `api`.
-- **Attention** : si l'on active `SPRING_PROFILES_ACTIVE=postgres` sur `api` tout en laissant le montage `01-schema.sql` dans `compose.yaml`, PostgreSQL initialise les 5 tables avant le démarrage de l'API et Flyway **refuse volontairement** de démarrer sur un schéma non vide sans `flyway_schema_history` (`baseline-on-migrate=false`).
+Retirer immédiatement `SPRING_FLYWAY_BASELINE_ON_MIGRATE` après ce démarrage unique. Le baseline à la version 1 déclare que la structure V1 est déjà présente : V1 n'est pas rejouée, **V2 → V10** le sont.
 
-### Changements requis pour un futur déploiement Docker piloté par Flyway
+#### Étape 3 — Migration (`V2 → V10`) et validation
 
-1. **Nouvel environnement / nouveau volume `postgres_data`** :
-   - Retirer le montage `./backend/demo/docs/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro` de `compose.yaml`.
-   - Ajouter `SPRING_PROFILES_ACTIVE: postgres` dans l'environnement du service `api` (combinable avec `demo` en développement local : `SPRING_PROFILES_ACTIVE: postgres,demo`).
-   - Laisser Flyway créer le schéma complet (V1 → V6) sur la base vide puis Hibernate valider (`ddl-auto=validate`).
-2. **Volume `postgres_data` existant (ne jamais supprimer le volume ni exécuter `flyway clean`)** :
-   - Sauvegarder le volume (`pg_dump`).
-   - Exécuter `precheck-existing-database.sql` en lecture seule sur une copie restaurée, puis corriger toute anomalie signalée.
-   - Effectuer le **baseline explicite à la version 1** une seule fois (CLI Flyway ou démarrage ponctuel dédié), puis activer durablement `SPRING_PROFILES_ACTIVE=postgres` sans `baseline-on-migrate`.
-3. **`docs/schema.sql`** : conserver uniquement comme documentation lisible de référence (ou le générer depuis un schéma migré par Flyway lors des mises à jour majeures), et ne plus l'utiliser comme script d'initialisation automatique une fois Flyway activé en Compose/Kubernetes.
+- V2 crée `auth_sessions` si absente, V3 installe `btree_gist`, V4/V5 ajoutent uniquement les contraintes manquantes (idempotent), V6 ajoute les index, V7 crée `login_attempts`, V8 enrichit `auth_sessions` en conservant les sessions opaques existantes, V9 crée `refresh_token_families`/`refresh_tokens`, V10 élargit `equipments.name` à `VARCHAR(255)`.
+- Chaque migration est transactionnelle sur PostgreSQL : si une donnée viole encore une règle, la migration échoue en bloc sans corruption partielle ; après correction, relancer `precheck-existing-database.sql` puis reprendre `migrate`.
+- V5 pose brièvement un verrou exclusif sur `reservations` pendant la construction de l'index GiST.
+- Vérifier : `SELECT version, type, success FROM flyway_schema_history ORDER BY installed_rank;` doit afficher `1 BASELINE` puis `2…10 SQL` en succès (`t`), puis démarrer l'application avec le profil `postgres` (Hibernate `validate`).
+
+#### Étape 4 — Procédure de restauration en cas d'échec ou de schéma post-V7 incompatible
+
+```bash
+# Restauration complète dans une base cible propre
+pg_restore --clean --if-exists --no-owner --no-privileges \
+  --host=<hôte> --port=5432 --username=<utilisateur> --dbname=<base_cible> \
+  smartcampus-backup.dump
+```
+
+Pour migrer les données métier d'une base Hibernate post-V7 (sans historique Flyway) vers une base neuve gérée par Flyway :
+1. Démarrer l'application (`SPRING_PROFILES_ACTIVE=postgres`) sur une **nouvelle base PostgreSQL vide** afin que Flyway crée le schéma propre V1–V10.
+2. Exporter uniquement les données métier compatibles (`users`, `rooms`, `equipments`, `room_equipments`, `reservations`) depuis l'ancienne base via `pg_dump --data-only --table=...`.
+3. Importer dans la nouvelle base (en respectant l'ordre des clés étrangères) et valider les comptages et contraintes ; les sessions éphémères (`auth_sessions`, `login_attempts`, `refresh_tokens`) sont recréées naturellement à la reconnexion des utilisateurs.
+
+Sur une base issue de `docs/schema.sql`, les contraintes non nommées (`reservations_check`, `reservations_check1`…) cohabitent avec les contraintes nommées de V4 : redondantes mais équivalentes.
+
+Tous ces parcours sont couverts par `FlywayMigrationPostgresIT` et `ExistingDatabaseAdoptionPostgresIT` sur des bases PostgreSQL 17 jetables.
+
+## Fonctionnement dans Docker Compose et Kubernetes (`SC-198`)
+
+- **`compose.yaml`** : le service `api` active **`SPRING_PROFILES_ACTIVE=${SPRING_PROFILES_ACTIVE:-postgres}`** et le montage `./backend/demo/docs/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro` est supprimé afin d'éliminer toute double initialisation du schéma. Le volume persistant `postgres_data` est conservé sans renommage ni suppression.
+- **`k8s/configmap.yaml`** : définit explicitement **`SPRING_PROFILES_ACTIVE: "postgres"`**. Au démarrage simultané des 3 réplicas backend sur une base PostgreSQL 17 vide, Flyway sérialise les migrations via le verrou PostgreSQL sur `flyway_schema_history` (un réplica exécute V1–V10, les deux autres constatent `Schema "public" is up to date` et valident le schéma avec Hibernate).
+- **`docs/schema.sql`** : conservé uniquement comme documentation lisible de référence (non monté automatiquement).
+- **Profil `demo` et mode JWT** : restent **désactivés par défaut** dans Docker Compose et Kubernetes.
+
+## Diagnostic des erreurs fréquentes
+
+| Symptôme | Cause probable | Action corrective |
+| --- | --- | --- |
+| `Found non-empty schema(s) "public" but no schema history table` | Base existante créée par Hibernate ou `docs/schema.sql` sans historique Flyway | **Ne pas supprimer le volume.** Sauvegarder (`pg_dump`), exécuter `precheck-existing-database.sql` sur une copie, puis adopter explicitement (`baselineVersion=1`) ou migrer par export/import logique. |
+| `Schema-validation: missing column [...]` | Écart entre les entités JPA et la base (ex. migration non appliquée ou modification manuelle) | Vérifier `flyway_schema_history` (V1–V10 toutes en `success = true`) et que `SPRING_PROFILES_ACTIVE=postgres` est actif. |
+| `Validate failed: Migrations have failed validation` | Modification d'un fichier `V1..V10` déjà appliqué | Restaurer la migration d'origine ; toute évolution passe par une nouvelle migration `V<n+1>`. |
+| `unexpected_table_for_v1_baseline` dans le precheck | Base créée par Hibernate récent (`ddl-auto=update` post-V7) | Ne pas lancer de baseline V1 ; utiliser la migration par base neuve Flyway + export/import des tables métier. |
 
 ## Limites restantes
 
-- Les migrations n'ont pas de scripts « undo » (édition Flyway Community) : revenir en arrière = restaurer la sauvegarde ou écrire une migration corrective.
-- Hibernate valide la structure mais pas les contraintes `CHECK`/`EXCLUDE` : elles sont couvertes par les tests PostgreSQL.
-- `compose.yaml`, Kubernetes et Terraform ne sont pas encore basculés sur le profil `postgres` ; le plan de bascule ci-dessus reste à planifier dans une mission dédiée.
+- Les migrations n'ont pas de scripts « undo » (édition Flyway Community) : revenir en arrière = restaurer la sauvegarde `pg_dump` ou écrire une migration corrective.
+- Hibernate valide la structure mais pas les contraintes `CHECK`/`EXCLUDE` : elles sont couvertes par les tests d'intégration PostgreSQL 17 (`-Ppostgres-it`).

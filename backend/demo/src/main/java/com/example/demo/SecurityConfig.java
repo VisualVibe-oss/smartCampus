@@ -142,10 +142,16 @@ public class SecurityConfig {
                 // Preflight CORS
                 auth.requestMatchers(HttpMethod.OPTIONS, "/api/**").permitAll();
 
-                // Routes publiques communes
+                // Routes publiques communes (sondes de santé strictement limitées, jamais /actuator/**)
                 auth.requestMatchers(HttpMethod.POST, "/api/auth/login").permitAll();
-                auth.requestMatchers(HttpMethod.GET, "/actuator/health").permitAll();
-                auth.requestMatchers(HttpMethod.HEAD, "/actuator/health").permitAll();
+                auth.requestMatchers(HttpMethod.GET,
+                        "/actuator/health",
+                        "/actuator/health/liveness",
+                        "/actuator/health/readiness").permitAll();
+                auth.requestMatchers(HttpMethod.HEAD,
+                        "/actuator/health",
+                        "/actuator/health/liveness",
+                        "/actuator/health/readiness").permitAll();
 
                 // Endpoints d'authentification
                 auth.requestMatchers(HttpMethod.GET, "/api/auth/me").authenticated();

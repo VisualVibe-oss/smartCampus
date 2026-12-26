@@ -31,7 +31,13 @@ Après `clean verify`, le JAR peut aussi être lancé :
 java -jar target/demo-0.0.1-SNAPSHOT.jar
 ```
 
-Le serveur écoute sur **http://localhost:8080**. Le contrôle de santé est disponible sur [http://localhost:8080/actuator/health](http://localhost:8080/actuator/health). Seul l'endpoint Actuator `health` est exposé.
+Le serveur écoute sur **http://localhost:8080**. Les contrôles de santé Kubernetes/Docker sont disponibles sans authentification sur :
+
+- [http://localhost:8080/actuator/health](http://localhost:8080/actuator/health) (état global)
+- [http://localhost:8080/actuator/health/liveness](http://localhost:8080/actuator/health/liveness) (vivacité JVM `livenessState`, indépendante de PostgreSQL)
+- [http://localhost:8080/actuator/health/readiness](http://localhost:8080/actuator/health/readiness) (disponibilité `readinessState` + base de données `db`)
+
+Seul l'endpoint Actuator `health` est exposé, sans aucun détail interne ni composant (`show-details=never`, `show-components=never`), et toute autre route `/actuator/**` reste refusée par `denyAll()`.
 
 ## Structure
 
@@ -54,15 +60,19 @@ docs/schema.sql                  # Schéma PostgreSQL de référence
 
 ## Base de données
 
-Cinq tables :
+Neuf tables métier et sécurité (plus `flyway_schema_history` sous PostgreSQL / Flyway) :
 
 | Table | Rôle |
 | --- | --- |
 | `users` | Comptes et rôles (`STUDENT`, `STAFF`, `ADMIN`) |
 | `rooms` | Salles (`code`, `name`, `building`, `capacity`, `is_active`) |
-| `equipments` | Référentiel des équipements |
+| `equipments` | Référentiel des équipements (`VARCHAR(255)`, V10) |
 | `room_equipments` | Association salle ↔ équipement |
 | `reservations` | Réservations et historique (annulation, révocation) |
+| `auth_sessions` | Sessions opaques et sessions JWT (`session_id`, `session_type`, `revoked_at`, V2/V8) |
+| `login_attempts` | Suivi persistant des échecs consécutifs de connexion (V7) |
+| `refresh_token_families` | Familles de Refresh Tokens et durée maximale absolue (V9) |
+| `refresh_tokens` | Générations de Refresh Tokens avec détection de rejeu (V9) |
 
 Par défaut, H2 utilise le fichier `./data/smartcampus`, relatif au répertoire de lancement. Hibernate utilise `spring.jpa.hibernate.ddl-auto=update` ; `spring.jpa.open-in-view=false` oblige les services à lire les relations dans leurs transactions.
 
@@ -89,7 +99,7 @@ SPRING_DATASOURCE_USERNAME=<utilisateur>
 SPRING_DATASOURCE_PASSWORD=<mot de passe>
 ```
 
-Une base PostgreSQL existante (créée par Hibernate ou par `docs/schema.sql`) est **refusée** par Flyway tant qu'elle n'a pas été adoptée explicitement (pré-vérification en lecture seule, puis baseline à la version 1). Il n'y a aucun `baseline-on-migrate` implicite et `flyway clean` est désactivé. Procédure complète, création d'une migration et limites : [`docs/database-migrations.md`](docs/database-migrations.md). `docs/schema.sql` reste le schéma de référence lisible. `compose.yaml` n'est pas modifié et continue d'initialiser la base avec ce fichier.
+Une base PostgreSQL existante (créée par Hibernate ou par `docs/schema.sql`) est **refusée** par Flyway tant qu'elle n'a pas été adoptée explicitement (pré-vérification en lecture seule via `precheck-existing-database.sql`, puis baseline à la version 1 pour les bases compatibles, ou sauvegarde/restauration logique pour un schéma Hibernate post-V7). Il n'y a aucun `baseline-on-migrate` implicite et `flyway clean` est désactivé. Procédure complète (base vide, adoption, sauvegarde/restauration et diagnostic) : [`docs/database-migrations.md`](docs/database-migrations.md). `docs/schema.sql` est conservé uniquement comme schéma de référence documentaire et n'est plus monté dans `/docker-entrypoint-initdb.d/`.
 
 ### Tests : H2 et PostgreSQL 17
 
@@ -102,7 +112,7 @@ Les classes `*PostgresIT` (Failsafe, profil `postgres-it`) valident les migratio
 
 ## Docker et Docker Compose
 
-Depuis la racine du dépôt, après avoir produit le JAR (`cd backend/demo && ../mvnw package -DskipTests`) :
+Depuis la racine du dépôt, après avoir produit le JAR (`cd backend/demo && ./mvnw package -DskipTests`) :
 
 ```bash
 cp .env.example .env   # puis renseigner POSTGRES_PASSWORD
@@ -111,7 +121,11 @@ docker compose up -d
 docker compose logs -f api
 ```
 
-`compose.yaml` démarre **PostgreSQL 17** (initialisé avec `backend/demo/docs/schema.sql`) et l'**API** exposée sur `http://localhost:8080`. Le service `api` attend que PostgreSQL soit `healthy`.
+`compose.yaml` démarre **PostgreSQL 17** (volume persistant `postgres_data`, sans montage `schema.sql`) et l'**API** exposée sur `http://localhost:8080` avec **`SPRING_PROFILES_ACTIVE=${SPRING_PROFILES_ACTIVE:-postgres}`** :
+- Sur une base vide, Flyway applique automatiquement les migrations **V1 à V10** (extension `btree_gist`, contrainte anti-chevauchement `no_overlapping_reservations`, 9 tables métier/sécurité) puis Hibernate valide le schéma (`ddl-auto=validate`).
+- Le profil `demo` et le mode JWT restent **désactivés par défaut** (pour charger volontairement les données de démonstration en local : définir `SPRING_PROFILES_ACTIVE=postgres,demo` dans `.env`).
+- Le service `api` attend que PostgreSQL soit `healthy` (`pg_isready -h 127.0.0.1`) et expose son propre healthcheck sur `/actuator/health/readiness`.
+- Si un volume `postgres_data` historique existait avant l'activation de Flyway, **ne jamais le supprimer** : suivre la procédure de sauvegarde et d'adoption de [`docs/database-migrations.md`](docs/database-migrations.md).
 
 ## Données et comptes de démonstration (`SC-26`)
 
@@ -134,7 +148,7 @@ Toutes les règles ci-dessous sont appliquées côté serveur dans `SecurityConf
 | `/api/auth/login` | `POST` | Public *(CSRF en mode JWT)* | `200` / `400` / `401` / `403` | `200` | `200` |
 | `/api/auth/csrf` *(mode JWT)* | `GET` | Public *(refusé en mode opaque)* | `200` | `200` | `200` |
 | `/api/auth/refresh` *(mode JWT)* | `POST` | Cookie `HttpOnly` + CSRF *(refusé en mode opaque)* | `200` / `401` / `403` | `200` / `401` | `200` / `401` |
-| `/actuator/health` | `GET`, `HEAD` | Public | `200` | `200` | `200` |
+| `/actuator/health`, `/actuator/health/liveness`, `/actuator/health/readiness` | `GET`, `HEAD` | Public *(statut minimal uniquement, jamais `/actuator/**`)* | `200` / `503` | `200` / `503` | `200` / `503` |
 | `/api/auth/me` | `GET` | Authentifié | `401` | `200` | `200` |
 | `/api/auth/logout` | `POST` | Authentifié *(ou cookie refresh + CSRF en mode JWT)* | `401` / `204` | `204` | `204` |
 | `/api/admin/**` (dont `/api/admin/users`) | Toutes | `ROLE_ADMIN` | `401` | `403` | `200` |
@@ -540,5 +554,5 @@ curl -s -X POST $B/reservations -H "$AUTH" -H 'Content-Type: application/json' \
 
 ## Vérification automatisée
 
-- `.\mvnw.cmd -B clean verify` : compile, exécute toute la suite rapide H2 (CRUD, authentification opaque et JWT RS256, seed comptes et données de référence `SC-26`, catalogue/recherche/disponibilité, administration salles/réservations/utilisateurs/équipements, matrice RBAC globale, hash BCrypt et `/actuator/health`) et produit le JAR exécutable.
-- `.\mvnw.cmd -B clean verify -Ppostgres-it` : exécute en plus la suite complète d'intégration PostgreSQL 17 (Testcontainers, Flyway `V1`–`V10`, `ddl-auto=validate`), incluant les données de référence `SC-26` (`DemoReferenceDataPostgresIT`), le parcours complet multi-utilisateurs `SC-38` (`FullUserJourneyPostgresIT`, `FullUserJourneyJwtPostgresIT`), les scénarios de régression temporels et administratifs `SC-45` (`BusinessRegressionPostgresIT`) et la robustesse au redémarrage, à l'indisponibilité temporaire de l'API, aux requêtes invalides et aux tentatives répétées `SC-59` (`ResilienceAndRobustnessPostgresIT`). Détails et garanties démontrées : [`docs/postgresql-integration-tests.md`](docs/postgresql-integration-tests.md).
+- `.\mvnw.cmd -B clean verify` : compile, exécute toute la suite rapide H2 (CRUD, authentification opaque et JWT RS256, seed comptes et données de référence `SC-26`, catalogue/recherche/disponibilité, administration salles/réservations/utilisateurs/équipements, matrice RBAC globale, hash BCrypt et sondes Actuator `SC-48` via `ActuatorHealthProbesTests` et `ActuatorHealthProbesJwtTests`) et produit le JAR exécutable.
+- `.\mvnw.cmd -B clean verify -Ppostgres-it` : exécute en plus la suite complète d'intégration PostgreSQL 17 (Testcontainers, Flyway `V1`–`V10`, `ddl-auto=validate`), incluant les sondes Actuator face à une coupure/reprise PostgreSQL `SC-48` (`ActuatorHealthProbesPostgresIT`), les données de référence `SC-26` (`DemoReferenceDataPostgresIT`), le parcours complet multi-utilisateurs `SC-38` (`FullUserJourneyPostgresIT`, `FullUserJourneyJwtPostgresIT`), les scénarios de régression temporels et administratifs `SC-45` (`BusinessRegressionPostgresIT`) et la robustesse au redémarrage, à l'indisponibilité temporaire de l'API, aux requêtes invalides et aux tentatives répétées `SC-59` (`ResilienceAndRobustnessPostgresIT`). Détails et garanties démontrées : [`docs/postgresql-integration-tests.md`](docs/postgresql-integration-tests.md).

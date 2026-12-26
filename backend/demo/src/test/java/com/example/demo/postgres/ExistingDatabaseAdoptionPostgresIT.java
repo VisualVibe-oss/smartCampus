@@ -2,6 +2,9 @@ package com.example.demo.postgres;
 
 import com.example.demo.entity.AuthSession;
 import com.example.demo.entity.Equipment;
+import com.example.demo.entity.LoginAttempt;
+import com.example.demo.entity.RefreshToken;
+import com.example.demo.entity.RefreshTokenFamily;
 import com.example.demo.entity.Reservation;
 import com.example.demo.entity.Room;
 import com.example.demo.entity.User;
@@ -160,6 +163,38 @@ class ExistingDatabaseAdoptionPostgresIT {
 
             assertThat(FlywayMigrationPostgresIT.tables(jdbc)).doesNotContain("flyway_schema_history");
             assertThat(snapshot(jdbc)).isEqualTo(before);
+        }
+    }
+
+    @Test
+    void precheckDetectsCurrentHibernateSchemaIncompatibleWithV1BaselineWithoutAlteringData() {
+        try (IsolatedDatabase database = IsolatedDatabase.create("adopt_current_hibernate")) {
+            createCurrentHibernateSchema(database);
+            seedRepresentativeData(database, false);
+            JdbcTemplate jdbc = database.jdbc();
+            Map<String, List<Map<String, Object>>> before = snapshot(jdbc);
+
+            List<String> problems = runPrecheck(database);
+            assertThat(problems).anyMatch(p -> p.startsWith("unexpected_table_for_v1_baseline: login_attempts"));
+            assertThat(problems).anyMatch(p -> p.startsWith("unexpected_table_for_v1_baseline: refresh_token_families"));
+            assertThat(problems).anyMatch(p -> p.startsWith("unexpected_table_for_v1_baseline: refresh_tokens"));
+
+            // Flyway refuse proprement sans baseline et n'altère aucune donnée.
+            assertThatThrownBy(() -> FlywayMigrationPostgresIT.flyway(database).migrate())
+                    .hasMessageContaining("schema history table");
+            assertThat(snapshot(jdbc)).isEqualTo(before);
+        }
+    }
+
+    @Test
+    void precheckFlagsDatabaseAlreadyManagedByFlyway() {
+        try (IsolatedDatabase database = IsolatedDatabase.create("adopt_already_flyway")) {
+            FlywayMigrationPostgresIT.flyway(database).migrate();
+
+            List<String> problems = runPrecheck(database);
+            assertThat(problems).singleElement()
+                    .asString()
+                    .startsWith("already_managed_by_flyway:");
         }
     }
 
@@ -377,6 +412,27 @@ class ExistingDatabaseAdoptionPostgresIT {
                     ALTER TABLE auth_sessions DROP COLUMN IF EXISTS revoked_at;
                     ALTER TABLE auth_sessions ALTER COLUMN token_hash SET NOT NULL;
                     """);
+        } finally {
+            StandardServiceRegistryBuilder.destroy(registry);
+        }
+    }
+
+    private static void createCurrentHibernateSchema(IsolatedDatabase database) {
+        StandardServiceRegistry registry = new StandardServiceRegistryBuilder()
+                .applySetting("jakarta.persistence.jdbc.url", database.url())
+                .applySetting("jakarta.persistence.jdbc.user", database.username())
+                .applySetting("jakarta.persistence.jdbc.password", database.password())
+                .build();
+        try {
+            Metadata metadata = new MetadataSources(registry)
+                    .addAnnotatedClass(User.class).addAnnotatedClass(Room.class)
+                    .addAnnotatedClass(Equipment.class).addAnnotatedClass(Reservation.class)
+                    .addAnnotatedClass(AuthSession.class).addAnnotatedClass(LoginAttempt.class)
+                    .addAnnotatedClass(RefreshTokenFamily.class).addAnnotatedClass(RefreshToken.class)
+                    .buildMetadata();
+            try (org.hibernate.SessionFactory sessionFactory = metadata.buildSessionFactory()) {
+                sessionFactory.getSchemaManager().exportMappedObjects(false);
+            }
         } finally {
             StandardServiceRegistryBuilder.destroy(registry);
         }
