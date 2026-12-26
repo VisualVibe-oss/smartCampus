@@ -1,8 +1,10 @@
 package com.example.demo;
 
+import com.example.demo.entity.Role;
 import com.example.demo.repository.AuthSessionRepository;
 import com.example.demo.repository.UserRepository;
 import com.jayway.jsonpath.JsonPath;
+import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -10,6 +12,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
@@ -33,9 +36,13 @@ class AuthControllerTests {
     @Autowired MockMvc mvc;
     @Autowired UserRepository userRepository;
     @Autowired AuthSessionRepository authSessionRepository;
+    @Autowired PasswordEncoder passwordEncoder;
+
+    private SecurityTestSupport security;
 
     @BeforeEach
     void resetDatabase() {
+        security = new SecurityTestSupport(mvc, userRepository, passwordEncoder);
         authSessionRepository.deleteAll();
         userRepository.deleteAll();
     }
@@ -172,25 +179,24 @@ class AuthControllerTests {
         MvcResult result = login("etudiant@univ.test", "secret123")
                 .andExpect(status().isOk()).andReturn();
         String token = JsonPath.read(result.getResponse().getContentAsString(), "$.token");
+        String adminAuth = security.seedAndAuthenticate("admin@univ.test", "AdminSecret123!", Role.ADMIN);
 
-        mvc.perform(delete("/api/users/{id}", userId)).andExpect(status().isNoContent());
+        mvc.perform(delete("/api/users/{id}", userId)
+                        .header(HttpHeaders.AUTHORIZATION, adminAuth))
+                .andExpect(status().isNoContent());
 
-        assertThat(userRepository.existsById(java.util.UUID.fromString(userId))).isFalse();
-        assertThat(authSessionRepository.count()).isZero();
+        UUID deletedUserId = UUID.fromString(userId);
+        assertThat(userRepository.existsById(deletedUserId)).isFalse();
+        assertThat(authSessionRepository.findAll())
+                .hasSize(1)
+                .noneMatch(session -> session.getUser().getId().equals(deletedUserId));
         mvc.perform(get("/api/auth/me").header(HttpHeaders.AUTHORIZATION, "Bearer " + token))
                 .andExpect(status().isUnauthorized());
     }
 
-    private String createUser(String email, String password, boolean enabled) throws Exception {
-        MvcResult result = mvc.perform(post("/api/users")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"email":"%s","password":"%s","fullName":"Amina Benali",
-                                 "role":"STUDENT","active":%s}
-                                """.formatted(email, password, enabled)))
-                .andExpect(status().isCreated())
-                .andReturn();
-        return JsonPath.read(result.getResponse().getContentAsString(), "$.id");
+    private String createUser(String email, String password, boolean enabled) {
+        return security.seedUser(email, password, "Amina Benali", Role.STUDENT, enabled)
+                .getId().toString();
     }
 
     private org.springframework.test.web.servlet.ResultActions login(String email, String password)
