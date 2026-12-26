@@ -54,7 +54,7 @@ Emplacement : `src/main/resources/db/migration/`.
 
 L'intervalle est **semi-ouvert** `[début, fin[` : deux créneaux adjacents (fin = début suivant) sont acceptés ; un chevauchement d'une seule seconde est refusé. Les réservations `CANCELLED` et `REVOKED` sortent de la contrainte (`WHERE status = 'CONFIRMED'`) et libèrent le créneau.
 
-La contrainte d'exclusion est la **vraie** garantie contre les courses : le contrôle applicatif `existsOverlap` du service ne suffit pas quand deux transactions concurrentes le franchissent simultanément ; PostgreSQL rejette alors la seconde (`SQLSTATE 23P01` ou, en cas d'insertions GiST exactement simultanées sans verrou sur `rooms`, `SQLSTATE 40P01` `deadlock_detected`) et aucune double réservation n'est jamais validée. `GlobalExceptionHandler` traduit `DataIntegrityViolationException` (`23P01`) en **HTTP 409**. Lors de l'intégration avec la mission 06 (PR #15, qui ajoute un verrou `SELECT ... FOR UPDATE` sur `rooms`), les créations concurrentes sont sérialisées par salle et évitent les `40P01` ; il reste recommandé de mapper aussi `ConcurrencyFailureException` en HTTP 409 par défense en profondeur.
+La contrainte d'exclusion est la **vraie** garantie base de données contre les doubles réservations : même si une transaction contourne le contrôle applicatif `existsOverlap`, PostgreSQL rejette tout chevauchement (`SQLSTATE 23P01` ou, en cas d'insertions SQL brutes simultanées dans l'index GiST sans verrou sur `rooms`, `SQLSTATE 40P01` `deadlock_detected`). Côté API, `ReservationService.create` acquiert un verrou pessimiste `SELECT ... FOR UPDATE` sur la salle (`RoomRepository.findByIdForUpdate`), ce qui sérialise les demandes par salle et permet de traduire les conflits métier en **HTTP 409** sans masquer aveuglément d'éventuelles erreurs SQL ou deadlocks inattendus.
 
 ## Créer une nouvelle migration
 
@@ -118,13 +118,28 @@ Sur une base issue de `docs/schema.sql`, les contraintes de table non nommées p
 
 Ces trois parcours sont couverts par `FlywayMigrationPostgresIT` et `ExistingDatabaseAdoptionPostgresIT` sur des bases PostgreSQL 17 jetables.
 
-## Docker Compose
+## Coexistence entre `compose.yaml`, `docs/schema.sql` et Flyway
 
-`compose.yaml` monte encore `docs/schema.sql` dans `docker-entrypoint-initdb.d` et lance l'API sans profil `postgres` : le comportement actuel (Hibernate `update`) est **inchangé** par SC-196. Pour utiliser Flyway avec Compose sur une base neuve, retirer ce montage et définir `SPRING_PROFILES_ACTIVE=postgres` pour le service `api` ; un volume `postgres_data` déjà initialisé suit la procédure d'adoption ci-dessus.
+État actuel (volontairement conservé inchangé pendant la phase d'intégration) :
+
+- `compose.yaml` monte `./backend/demo/docs/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro` dans le service `postgres` et lance le service `api` **sans** le profil `postgres` (donc avec `spring.flyway.enabled=false` et `spring.jpa.hibernate.ddl-auto=update`).
+- `docs/schema.sql` ne crée pas `auth_sessions` ; c'est actuellement Hibernate (`ddl-auto=update`) qui la crée au premier démarrage de `api`.
+- **Attention** : si l'on active `SPRING_PROFILES_ACTIVE=postgres` sur `api` tout en laissant le montage `01-schema.sql` dans `compose.yaml`, PostgreSQL initialise les 5 tables avant le démarrage de l'API et Flyway **refuse volontairement** de démarrer sur un schéma non vide sans `flyway_schema_history` (`baseline-on-migrate=false`).
+
+### Changements requis pour un futur déploiement Docker piloté par Flyway
+
+1. **Nouvel environnement / nouveau volume `postgres_data`** :
+   - Retirer le montage `./backend/demo/docs/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro` de `compose.yaml`.
+   - Ajouter `SPRING_PROFILES_ACTIVE: postgres` dans l'environnement du service `api` (combinable avec `demo` en développement local : `SPRING_PROFILES_ACTIVE: postgres,demo`).
+   - Laisser Flyway créer le schéma complet (V1 → V6) sur la base vide puis Hibernate valider (`ddl-auto=validate`).
+2. **Volume `postgres_data` existant (ne jamais supprimer le volume ni exécuter `flyway clean`)** :
+   - Sauvegarder le volume (`pg_dump`).
+   - Exécuter `precheck-existing-database.sql` en lecture seule sur une copie restaurée, puis corriger toute anomalie signalée.
+   - Effectuer le **baseline explicite à la version 1** une seule fois (CLI Flyway ou démarrage ponctuel dédié), puis activer durablement `SPRING_PROFILES_ACTIVE=postgres` sans `baseline-on-migrate`.
+3. **`docs/schema.sql`** : conserver uniquement comme documentation lisible de référence (ou le générer depuis un schéma migré par Flyway lors des mises à jour majeures), et ne plus l'utiliser comme script d'initialisation automatique une fois Flyway activé en Compose/Kubernetes.
 
 ## Limites restantes
 
 - Les migrations n'ont pas de scripts « undo » (édition Flyway Community) : revenir en arrière = restaurer la sauvegarde ou écrire une migration corrective.
 - Hibernate valide la structure mais pas les contraintes `CHECK`/`EXCLUDE` : elles sont couvertes par les tests PostgreSQL.
-- Les déploiements Kubernetes et Terraform ne sont pas modifiés ; activer le profil `postgres` y reste à planifier.
-- Le contrat des réservations sera modifié par la mission 06 (voir [`postgresql-integration-tests.md`](postgresql-integration-tests.md)).
+- `compose.yaml`, Kubernetes et Terraform ne sont pas encore basculés sur le profil `postgres` ; le plan de bascule ci-dessus reste à planifier dans une mission dédiée.

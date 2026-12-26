@@ -68,30 +68,28 @@ Package `com.example.demo.postgres` (`src/test/java`) :
 | `RoomCataloguePostgresIT` | Salles actives seulement, ordre bâtiment/code ; ordre déterministe des équipements (`HDMI` avant `hdmi`) ; authentification requise |
 | `SchemaConstraintsPostgresIT` | E-mail unique hors casse, rôles, capacité, code unique par bâtiment, équipement unique, sessions, clés étrangères |
 | `ReservationConstraintsPostgresIT` | Création valide ; 168 h exactes ; durées invalides refusées en SQL ; chevauchement d'une minute / d'une seconde ; créneaux adjacents ; libération après annulation et révocation ; réactivation refusée si le créneau est repris ; cohérence statut/dates |
-| `ReservationApiPostgresIT` | HTTP : 201 avec `endAt` = `startAt` + 168 h ; **409** sur chevauchement d'une minute ; adjacents acceptés ; annulation et révocation libèrent ; **6 requêtes HTTP simultanées → 1×201 et 5×409** |
-| `ReservationConcurrencyPostgresIT` | Deux transactions sur deux connexions : la seconde attend (observée dans `pg_stat_activity`) puis échoue en `23P01` après commit de la première, ou réussit après rollback ; 8 transactions brutes simultanées → une seule confirmée (les 7 autres rejetées en `23P01` ou `40P01`) ; 4 transactions sérialisées par `SELECT ... FOR UPDATE` sur `rooms` → 1 confirmée et 3× `23P01` sans deadlock ; créneaux adjacents simultanés → deux confirmées ; annulation concurrente d'une insertion |
+| `ReservationApiPostgresIT` | HTTP sécurisé (comptes BCrypt réels + jetons Bearer) : 201 avec `endAt` = `startAt` + 168 h ; **409** sur chevauchement d'une minute sans fuite PII ; adjacents acceptés ; libération après `PATCH .../cancel` et `PATCH /api/admin/.../revoke` ; **SC-32** : 2 comptes authentifiés concurrents → `1×201` + `1×409` sans fuite ; **6 comptes authentifiés concurrents** → `1×201`, `5×409`, `0×500` ; annulation et révocation simultanées → `1×200` + `1×409` ; 2 salles distinctes simultanées → `2×201` |
+| `ReservationSecurityPostgresIT` | Sécurité RBAC complète sur PostgreSQL 17 : anonyme refusé (`401`), accès aux réservations d'autrui refusé (`403`), rejet de `userId` et `revokedBy` (`400`), révocation interdite aux non-ADMIN (`403`), annulation réservée au titulaire (`403` même pour ADMIN), accès ADMIN, isolation de `GET /api/reservations/me` (tous rôles dont ADMIN), conservation de l'historique + refus `PUT`/`DELETE`, sessions expirées et déconnectées refusées (`401`) |
+| `ReservationTemporalLockingPostgresIT` | Horloge injectable (`Clock`) + verrous pessimistes réels PostgreSQL (`SELECT ... FOR UPDATE`) : annulation et révocation rejetées en `409` si la réservation atteint `endAt` pendant l'attente du verrou, création rejetée en `400` si `startAt` passe dans le passé sous verrou, frontières exactes de 168 h et statut dérivé `COMPLETED` |
+| `ReservationConcurrencyPostgresIT` | Deux transactions sur deux connexions : la seconde attend (observée dans `pg_stat_activity`) puis échoue en `23P01` après commit de la première, ou réussit après rollback ; 8 transactions brutes simultanées → une seule confirmée (les 7 autres rejetées en `23P01` ou `40P01`, distingués des conflits métier) ; 4 transactions sérialisées par `SELECT ... FOR UPDATE` sur `rooms` → 1 confirmée et 3× `23P01` sans deadlock ; créneaux adjacents simultanés → deux confirmées ; annulation concurrente d'une insertion |
 
 ### Éviter les `sleep`
 
 Les tests de concurrence utilisent des `CyclicBarrier` pour lancer les transactions ensemble et Awaitility (avec délai maximal) pour attendre qu'une transaction soit réellement bloquée sur un verrou PostgreSQL. Aucun `Thread.sleep`.
 
-## Adapter les tests après la mission 06 (contrat des réservations)
+## Contrat sécurisé intégré (SC-192 / PR #15 + PR #16)
 
-Les scénarios HTTP de `ReservationApiPostgresIT` passent exclusivement par `ReservationApiContract`. La branche `feat/SC-192-rbac-crud` (PR #15, commit `c258dae`) fait évoluer le contrat comme suit :
+Les tests HTTP PostgreSQL (`ReservationApiPostgresIT`, `ReservationSecurityPostgresIT`, `ReservationTemporalLockingPostgresIT`) s'exécutent avec la chaîne complète **Spring Security** active (aucun filtre désactivé, aucun rôle simulé), de véritables comptes BCrypt (`DatabaseFixtures.loginUser`) et de véritables sessions opaques obtenues via `POST /api/auth/login` et persistées dans `auth_sessions` :
 
-- Création (`POST /api/reservations`) : `ReservationCreateRequest` n'accepte plus que `{"roomId","startAt"}` (`userId` est rejeté en HTTP 400 ; le titulaire est déduit du jeton Bearer).
-- Annulation : `PATCH /api/reservations/{id}/cancel` sans corps, authentifié avec le jeton Bearer du titulaire (suppression de `PUT /api/reservations/{id}`).
-- Révocation : `PATCH /api/admin/reservations/{id}/revoke` avec `{"reason":"..."}`, authentifié avec un jeton Bearer `ADMIN`.
-- Réponse (`ReservationResponse`) : ajout de `roomCode`, `roomName`, `roomBuilding` et `displayStatus` (`id`, `status`, `endAt`, `revokedBy` restent inchangés).
-- Concurrence service : `ReservationService.create` verrouille désormais la salle via `RoomRepository.findByIdForUpdate` (`PESSIMISTIC_WRITE`), ce qui élimine les `40P01` GiST côté API.
+- Création : `POST /api/reservations` avec `{"roomId","startAt"}` uniquement (`userId` rejeté en HTTP 400).
+- Consultation : `GET /api/reservations`, `GET /api/reservations/me`, `GET /api/reservations/{id}`.
+- Annulation : `PATCH /api/reservations/{id}/cancel` (titulaire uniquement, sans corps).
+- Révocation : `PATCH /api/admin/reservations/{id}/revoke` (`ADMIN` uniquement, corps facultatif `{"reason":"..."}`).
 
-Lors de l'intégration, seuls `ReservationApiContract` (`create`, `cancel`, `revoke`) et la fourniture des jetons Bearer (`student` / `admin`) dans `ReservationApiPostgresIT` seront à adapter. Les tests SQL (`ReservationConstraintsPostgresIT`, `ReservationConcurrencyPostgresIT`) ne dépendent pas du contrat HTTP.
-
-> Note d'intégration : sur `main`, `GlobalExceptionHandler` traduit `DataIntegrityViolationException` (`23P01`) en HTTP 409 mais ne capture pas encore `ConcurrencyFailureException` (`40P01`). Avec le verrou `findByIdForUpdate` de la PR #15 ce cas est éliminé au niveau service ; ajouter un handler `ConcurrencyFailureException -> 409` reste recommandé en défense en profondeur.
+Les conflits métier normaux retournent HTTP 409 sans exposer aucune donnée personnelle du titulaire ; les codes SQL `40P01` observés dans les courses SQL brutes sur l'index GiST sans verrou `rooms` restent explicitement distingués des conflits métier et ne sont pas masqués par un gestionnaire global aveugle.
 
 ## Limites restantes
 
-- Les tests HTTP appellent les endpoints de réservation sans jeton (état actuel de `main`, où `anyRequest().permitAll()`) ; ils devront s'authentifier après les missions 05/06.
 - Un seul conteneur partagé : les classes `*PostgresIT` s'exécutent séquentiellement dans une JVM Failsafe.
-- Les tests d'intégration ne sont pas branchés dans le `Jenkinsfile` (il n'a pas été modifié) : un agent Docker est nécessaire.
+- Les tests d'intégration ne sont pas encore branchés dans le `Jenkinsfile` : un agent disposant de Docker est nécessaire.
 - Pas de test de montée en charge ni de reprise après redémarrage de PostgreSQL.

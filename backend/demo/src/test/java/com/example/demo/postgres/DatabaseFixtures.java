@@ -40,15 +40,24 @@ public final class DatabaseFixtures {
 
     /** Compte capable de se connecter réellement (hash BCrypt d'un mot de passe de test). */
     public UUID loginUser(String email, String role, String rawPassword) {
-        return userWithHash(email, role, passwordEncoder.encode(rawPassword), true);
+        return loginUser(email, "Utilisateur " + email, role, rawPassword);
+    }
+
+    /** Compte capable de se connecter réellement avec nom complet explicite. */
+    public UUID loginUser(String email, String fullName, String role, String rawPassword) {
+        return userWithHash(email, fullName, role, passwordEncoder.encode(rawPassword), true);
     }
 
     public UUID userWithHash(String email, String role, String passwordHash, boolean active) {
+        return userWithHash(email, "Utilisateur " + email, role, passwordHash, active);
+    }
+
+    public UUID userWithHash(String email, String fullName, String role, String passwordHash, boolean active) {
         UUID id = UUID.randomUUID();
         jdbc.update("""
                 INSERT INTO users (id, full_name, email, password_hash, role, is_active, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
-                """, id, "Utilisateur " + email, email, passwordHash, role, active, ts(Instant.now()));
+                """, id, fullName, email, passwordHash, role, active, ts(Instant.now()));
         return id;
     }
 
