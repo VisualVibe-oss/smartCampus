@@ -121,10 +121,12 @@ Toutes les règles ci-dessous sont appliquées côté serveur dans `SecurityConf
 | `/api/equipment` | `POST` | `ROLE_ADMIN` | `401` | `403` | `201` / `400` / `409` |
 | `/api/equipment/{id}` | `PUT` | `ROLE_ADMIN` | `401` | `403` | `200` / `400` / `404` / `409` |
 | `/api/equipment/{id}` | `DELETE` | `ROLE_ADMIN` | `401` | `403` | `204` / `404` / `409` |
-| `/api/reservations`, `/api/reservations/{id}` | `GET`, `HEAD` | Authentifié\* | `401` | `200` / `404`\* | `200` / `404` |
-| `/api/reservations` | `POST` | Authentifié\* | `401` | `201`\* | `201` |
-| `/api/reservations/{id}` | `PUT` | Authentifié\* | `401` | `200`\* | `200` |
-| `/api/reservations/{id}` | `DELETE` | `ROLE_ADMIN` | `401` | `403` | `204` / `404` |
+| `/api/reservations`, `/api/reservations/{id}` | `GET`, `HEAD` | Authentifié (propres réservations ou `ADMIN`) | `401` | `200` / `403` / `404` | `200` / `404` |
+| `/api/reservations/me` | `GET`, `HEAD` | Authentifié (propres réservations, y compris `ADMIN`) | `401` | `200` | `200` |
+| `/api/reservations` | `POST` | Authentifié (titulaire déduit du jeton) | `401` | `201` / `400` / `409` | `201` / `400` / `409` |
+| `/api/reservations/{id}/cancel` | `PATCH` | Titulaire uniquement (avant fin) | `401` | `200` / `403` / `409` | `200` (si titulaire) / `403` |
+| `/api/admin/reservations/{id}/revoke` | `PATCH` | `ROLE_ADMIN` (avant fin) | `401` | `403` | `200` / `400` / `404` / `409` |
+| `/api/reservations/{id}` *(supprimé)* | `PUT`, `DELETE` | `denyAll()` | `401` | `403` | `403` |
 | Toute autre route ou méthode HTTP | Toutes | `denyAll()` | `401` | `403` | `403` |
 
 ### Réponses de sécurité (`401` et `403`)
@@ -141,13 +143,9 @@ Les refus de sécurité retournent le format JSON standard (`timestamp`, `status
   - Compte désactivé (`Ce compte est désactivé. Contactez l'administration.`).
   - Utilisateur authentifié appelant une route ou méthode refusée par la politique par défaut `denyAll()`.
 
-### Limites restantes sur les réservations (\* périmètre mission 06)
+### Cycle de vie et sécurité des réservations (`SC-192`, `SC-29` à `SC-43`)
 
-Dans le lot 2 de `SC-192`, les endpoints `/api/reservations` exigent une authentification valide (`401` en anonyme) et la suppression physique `DELETE /api/reservations/{id}` est réservée à `ADMIN` (`403` pour `STUDENT`/`STAFF`). **Les réservations ne sont pas encore complètement sécurisées** — les contrôles métier suivants restent à implémenter lors de la mission 06 :
-
-1. **Contrôle de propriété (IDOR)** : `GET /api/reservations`, `GET /api/reservations/{id}` et `PUT /api/reservations/{id}` ne filtrent pas encore par propriétaire authentifié ; un compte non-admin authentifié peut encore consulter ou modifier une réservation d'un autre utilisateur.
-2. **Identité déduite du principal authentifié** : `userId` (création) et `revokedBy` (révocation) proviennent encore du corps de la requête au lieu d'être imposés depuis le `User` authentifié dans `SecurityContextHolder`.
-3. **Transitions de statut contrôlées** : `PUT /api/reservations/{id}` accepte encore un statut arbitraire (`CANCELLED` / `REVOKED` / `CONFIRMED`) ; les transitions doivent être restreintes (annulation réservée au titulaire avant fin de réservation selon `SC-36`, révocation réservée à `ADMIN` avec traçabilité selon `SC-43`).
+Le contrôle de propriété côté serveur, la déduction exclusive du titulaire (`userId`) et du révocateur (`revokedBy`) depuis le principal authentifié, le statut dérivé `COMPLETED`, la conservation de l'historique (suppression de `PUT` et `DELETE` sur `/api/reservations/{id}`) et le verrouillage pessimiste transactionnel sont détaillés dans [`docs/reservations-security.md`](docs/reservations-security.md).
 
 ### Catalogue des salles (`SC-22`)
 
@@ -182,23 +180,22 @@ Champs obligatoires :
 - Équipement : `name`, non vide et unique.
 - Salle : `code`, `name`, `building`, `capacity` strictement positive et `equipmentIds` (tableau, éventuellement vide). Le `code` est unique par bâtiment.
 - Utilisateur : `email` valide et unique (insensible à la casse), `fullName`, `role` et, à la création, `password` (≥ 8 caractères).
-- Réservation : `roomId`, `userId` et `startAt`. `endAt` est calculé par le serveur.
+- Réservation : `roomId` et `startAt` uniquement (`userId` est déduit du jeton Bearer et rejeté en `400` s'il est envoyé par le client). `endAt` est calculé par le serveur (+168 h).
 
-Valeurs de `role` : `STUDENT`, `STAFF`, `ADMIN`. Valeurs de `status` : `CONFIRMED`, `CANCELLED`, `REVOKED`.
+Valeurs de `role` : `STUDENT`, `STAFF`, `ADMIN`. Valeurs de `status` : `CONFIRMED`, `CANCELLED`, `REVOKED` (`displayStatus` ajoute `COMPLETED` à la lecture uniquement lorsque `CONFIRMED` et `endAt <= maintenant`).
 
-Les dates utilisent `Instant` : chaînes **ISO 8601 avec fuseau horaire**, par exemple `2026-12-01T09:00:00Z`.
+Les dates utilisent `Instant` : chaînes **ISO 8601 avec fuseau horaire**, par exemple `2027-01-10T09:00:00Z`.
 
 Exemple de création d'une réservation :
 
 ```json
 {
   "roomId": "a07d627e-b812-4d24-868a-974d8ee6dbbf",
-  "userId": "784638ce-9c91-4d1a-8302-c05ddde89e53",
-  "startAt": "2026-12-01T09:00:00Z"
+  "startAt": "2027-01-10T09:00:00Z"
 }
 ```
 
-La réponse ajoute `id`, `endAt` (= `startAt` + 7 jours), `status`, `createdAt` et les champs de révocation/annulation.
+La réponse ajoute `id`, `roomCode`, `roomName`, `roomBuilding`, `userId`, `endAt` (= `startAt` + 168 h), `status`, `displayStatus`, `createdAt` et les champs de révocation/annulation.
 
 ## Parcours de démonstration
 
@@ -212,12 +209,10 @@ AUTH="Authorization: Bearer $TOKEN_ADMIN"
 
 EQ=$(curl -s -X POST $B/equipment -H "$AUTH" -H 'Content-Type: application/json' \
   -d '{"name":"Projecteur"}' | jq -r .id)
-US=$(curl -s -X POST $B/users -H "$AUTH" -H 'Content-Type: application/json' \
-  -d '{"email":"amina@ensa.ma","password":"secret123","fullName":"Amina","role":"STUDENT"}' | jq -r .id)
 RM=$(curl -s -X POST $B/rooms -H "$AUTH" -H 'Content-Type: application/json' \
   -d "{\"code\":\"A101\",\"name\":\"A101\",\"building\":\"B1\",\"capacity\":30,\"equipmentIds\":[\"$EQ\"]}" | jq -r .id)
 curl -s -X POST $B/reservations -H "$AUTH" -H 'Content-Type: application/json' \
-  -d "{\"roomId\":\"$RM\",\"userId\":\"$US\",\"startAt\":\"2026-12-01T09:00:00Z\"}" | jq
+  -d "{\"roomId\":\"$RM\",\"startAt\":\"2027-01-10T09:00:00Z\"}" | jq
 ```
 
 ## Vérification automatisée
