@@ -62,9 +62,13 @@ public final class DatabaseFixtures {
     }
 
     public UUID room(String building, String code, int capacity, boolean active) {
+        return room(building, code, "Salle " + code, capacity, active);
+    }
+
+    public UUID room(String building, String code, String name, int capacity, boolean active) {
         UUID id = UUID.randomUUID();
         jdbc.update("INSERT INTO rooms (id, code, name, building, capacity, is_active) VALUES (?, ?, ?, ?, ?, ?)",
-                id, code, "Salle " + code, building, capacity, active);
+                id, code, name, building, capacity, active);
         return id;
     }
 

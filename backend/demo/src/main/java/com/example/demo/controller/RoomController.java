@@ -3,6 +3,7 @@ package com.example.demo.controller;
 import com.example.demo.dto.RoomCatalogueResponse;
 import com.example.demo.dto.RoomRequest;
 import com.example.demo.dto.RoomResponse;
+import com.example.demo.dto.RoomSearchCriteria;
 import com.example.demo.service.RoomService;
 import jakarta.validation.Valid;
 import java.net.URI;
@@ -16,6 +17,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 @RestController
@@ -28,8 +30,13 @@ public class RoomController {
     }
 
     @GetMapping
-    public List<RoomCatalogueResponse> findCatalogue() {
-        return service.findCatalogue();
+    public List<RoomCatalogueResponse> findCatalogue(
+            @RequestParam(required = false) String name,
+            @RequestParam(required = false) String building,
+            @RequestParam(required = false) Integer minCapacity,
+            @RequestParam(required = false) UUID equipmentId) {
+        RoomSearchCriteria criteria = RoomSearchCriteria.of(name, building, minCapacity, equipmentId);
+        return service.findCatalogue(criteria);
     }
 
     @GetMapping("/{id}")

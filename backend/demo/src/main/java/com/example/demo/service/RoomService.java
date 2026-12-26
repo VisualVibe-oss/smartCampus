@@ -4,6 +4,7 @@ import com.example.demo.dto.EquipmentSummary;
 import com.example.demo.dto.RoomCatalogueResponse;
 import com.example.demo.dto.RoomRequest;
 import com.example.demo.dto.RoomResponse;
+import com.example.demo.dto.RoomSearchCriteria;
 import com.example.demo.entity.Equipment;
 import com.example.demo.entity.Room;
 import com.example.demo.exception.ConflictException;
@@ -11,6 +12,7 @@ import com.example.demo.exception.ResourceNotFoundException;
 import com.example.demo.repository.EquipmentRepository;
 import com.example.demo.repository.ReservationRepository;
 import com.example.demo.repository.RoomRepository;
+import com.example.demo.repository.RoomSpecifications;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -18,12 +20,16 @@ import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.UUID;
+import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
 @Transactional(readOnly = true)
 public class RoomService {
+    private static final Sort CATALOGUE_SORT = Sort.by(
+            Sort.Order.asc("building"),
+            Sort.Order.asc("code"));
     private static final Comparator<Equipment> EQUIPMENT_ORDER = Comparator
             .comparing(Equipment::getName, String.CASE_INSENSITIVE_ORDER)
             .thenComparing(Equipment::getName)
@@ -41,7 +47,11 @@ public class RoomService {
     }
 
     public List<RoomCatalogueResponse> findCatalogue() {
-        return roomRepository.findAllByActiveTrueOrderByBuildingAscCodeAsc().stream()
+        return findCatalogue(RoomSearchCriteria.empty());
+    }
+
+    public List<RoomCatalogueResponse> findCatalogue(RoomSearchCriteria criteria) {
+        return roomRepository.findAll(RoomSpecifications.activeCatalogueMatching(criteria), CATALOGUE_SORT).stream()
                 .map(this::toCatalogueResponse)
                 .toList();
     }

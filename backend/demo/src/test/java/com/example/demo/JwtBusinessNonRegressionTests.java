@@ -158,6 +158,24 @@ class JwtBusinessNonRegressionTests {
                 .andExpect(jsonPath("$[0].id").value(roomId))
                 .andExpect(jsonPath("$[0].equipment[0].name").value("Projecteur 4K"));
 
+        // Recherche et filtrage combinés sous authentification JWT RS256 (SC-24)
+        mvc.perform(get("/api/rooms")
+                        .param("name", "jwt")
+                        .param("building", "sciences")
+                        .param("minCapacity", "40")
+                        .param("equipmentId", eqId)
+                        .header(HttpHeaders.AUTHORIZATION, student1Bearer))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(1)))
+                .andExpect(jsonPath("$[0].id").value(roomId))
+                .andExpect(jsonPath("$[0].equipment[0].name").value("Projecteur 4K"));
+
+        mvc.perform(get("/api/rooms")
+                        .param("minCapacity", "41")
+                        .header(HttpHeaders.AUTHORIZATION, staffBearer))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(0)));
+
         // Administration utilisateurs : réservée à ADMIN
         mvc.perform(get("/api/users").header(HttpHeaders.AUTHORIZATION, student1Bearer))
                 .andExpect(status().isForbidden());
