@@ -1,6 +1,6 @@
 # Déploiement Kubernetes SmartCampus — Gestion sécurisée des ConfigMaps et Secrets
 
-Ce guide documente la séparation entre la configuration non sensible (`ConfigMap`) et les identifiants sensibles (`Secret`) pour le déploiement Kubernetes de SmartCampus (tickets Jira `SC-46`, `SC-135`, `SC-160`).
+Ce guide documente la séparation entre la configuration non sensible (`ConfigMap`) et les identifiants sensibles (`Secret`), l'activation de Flyway (`SPRING_PROFILES_ACTIVE=postgres`), les sondes de santé (`startupProbe`, `readinessProbe`, `livenessProbe`) et le dimensionnement des ressources pour le déploiement Kubernetes de SmartCampus (tickets Jira `SC-46`, `SC-48`, `SC-134`, `SC-135`, `SC-136`, `SC-138`, `SC-160`, `SC-198`).
 
 ---
 
@@ -8,7 +8,7 @@ Ce guide documente la séparation entre la configuration non sensible (`ConfigMa
 
 | Ressource Kubernetes | Nom | Contenu | Suivi dans Git |
 | --- | --- | --- | --- |
-| `ConfigMap` | `smartcampus-config` | `SPRING_APPLICATION_NAME`, `SERVER_PORT`, `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME` | Oui (`k8s/configmap.yaml`) |
+| `ConfigMap` | `smartcampus-config` | `SPRING_APPLICATION_NAME`, `SERVER_PORT`, `SPRING_PROFILES_ACTIVE` (`postgres`), `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME` | Oui (`k8s/configmap.yaml`) |
 | `Secret` (`Opaque`) | `smartcampus-db-secret` | `SPRING_DATASOURCE_PASSWORD` | **Non** (créé hors Git) |
 
 Les deux workloads consomment exactement le même `Secret` (`smartcampus-db-secret`) et la même clé (`SPRING_DATASOURCE_PASSWORD`) :
@@ -16,8 +16,10 @@ Les deux workloads consomment exactement le même `Secret` (`smartcampus-db-secr
 - **PostgreSQL** (`k8s/postgres.yaml`) :
   - `POSTGRES_USER` ← `ConfigMap` `smartcampus-config` / clé `SPRING_DATASOURCE_USERNAME`
   - `POSTGRES_PASSWORD` ← `Secret` `smartcampus-db-secret` / clé `SPRING_DATASOURCE_PASSWORD`
-- **Backend Spring Boot** (`k8s/deployment.yaml`) :
-  - `envFrom` ← `ConfigMap` `smartcampus-config` + `Secret` `smartcampus-db-secret` (injecte `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME`, `SPRING_DATASOURCE_PASSWORD`, `SPRING_APPLICATION_NAME`, `SERVER_PORT`).
+- **Backend Spring Boot** (`k8s/deployment.yaml`, `replicas: 3`) :
+  - `envFrom` ← `ConfigMap` `smartcampus-config` + `Secret` `smartcampus-db-secret` (injecte `SPRING_PROFILES_ACTIVE=postgres`, `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME`, `SPRING_DATASOURCE_PASSWORD`, `SPRING_APPLICATION_NAME`, `SERVER_PORT`).
+  - Flyway applique et valide les migrations **V1 à V10** (Hibernate en mode `validate`) ; le profil `demo` et le mode JWT restent désactivés par défaut.
+  - Au démarrage simultané des 3 réplicas sur une base PostgreSQL 17 vierge, Flyway sérialise les migrations via le verrou PostgreSQL sur `flyway_schema_history` (un réplica applique V1–V10, les deux autres attendent puis constatent le schéma à jour).
 
 ### Principes essentiels
 
@@ -241,3 +243,43 @@ withCredentials([string(credentialsId: 'smartcampus-db-password', variable: 'DB_
 - Toujours désactiver la trace des commandes (`set +x` sur Linux, `@echo off` sur Windows) autour des opérations sur secrets.
 - Ne jamais archiver (`archiveArtifacts`) de fichier `.env`, `secret.yaml` ou `kubeconfig`.
 - Séparer les credentials par environnement (développement, recette, production).
+
+---
+
+## 9. Sondes de santé (`SC-48`) et ressources CPU/mémoire
+
+### Sondes Actuator et séparation liveness / readiness
+
+Le backend expose exclusivement `GET`/`HEAD` sur `/actuator/health`, `/actuator/health/liveness` et `/actuator/health/readiness` sans authentification et sans aucun détail sensible (`show-details=never`, `show-components=never`, `denyAll()` maintenu sur le reste de `/actuator/**`) :
+
+| Sonde | Workload | Mécanisme / Endpoint | Paramètres | Rôle |
+| --- | --- | --- | --- | --- |
+| `startupProbe` | `smartcampus` | `HTTP GET /actuator/health/liveness` (`port: http` / `8080`) | `initialDelaySeconds: 10`, `periodSeconds: 5`, `timeoutSeconds: 3`, `failureThreshold: 24` (fenêtre max 130 s) | Laisse le temps au démarrage JVM + migrations Flyway V1–V10 (y compris sérialisation entre 3 réplicas) avant d'activer `livenessProbe` et `readinessProbe`. |
+| `readinessProbe` | `smartcampus` | `HTTP GET /actuator/health/readiness` (`port: http` / `8080`) | `periodSeconds: 5`, `timeoutSeconds: 3`, `failureThreshold: 3` | Vérifie `readinessState` **et** la connectivité PostgreSQL (`db`). Retire le pod du Service (`503 DOWN`) en cas de perte PostgreSQL sans redémarrer le conteneur. |
+| `livenessProbe` | `smartcampus` | `HTTP GET /actuator/health/liveness` (`port: http` / `8080`) | `periodSeconds: 10`, `timeoutSeconds: 3`, `failureThreshold: 3` | Vérifie uniquement `livenessState` (processus JVM), indépendamment de PostgreSQL, afin d'éviter un redémarrage en cascade lors d'une coupure base. |
+| `startup` / `readiness` / `liveness` | `postgres` | `pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"` | `startup`: `5s / 5s × 12` ; `readiness`: `5s × 3` ; `liveness`: `10s × 3` | Vérifie la disponibilité TCP réelle de PostgreSQL 17 avec les identifiants du pod. |
+
+Cohérence des ports : Service `smartcampus` (`port: 80` → `targetPort: 8080`) ↔ Conteneur `smartcampus` (`name: http`, `containerPort: 8080`) ↔ Sondes (`port: http`). Service `postgres` (`port: 5432` → `targetPort: 5432`).
+
+### Dimensionnement des ressources
+
+| Workload | Réplicas | `requests` (CPU / Mémoire) | `limits` (CPU / Mémoire) | Justification |
+| --- | :---: | --- | --- | --- |
+| `smartcampus` | 3 | `200m` / `384Mi` | `1000m` / `768Mi` | Total de `600m` CPU / `1152Mi` RAM en requêtes : planifiable sur un cluster local (Docker Desktop, Minikube, Kind) tout en laissant suffisamment de marge JVM/Flyway/BCrypt sous `768Mi` sans OOMKill. |
+| `postgres` | 1 | `100m` / `256Mi` | `500m` / `512Mi` | Suffisant pour PostgreSQL 17 avec index GiST et connexions des 3 réplicas, sans saturer la mémoire locale (`total cluster requests = 700m CPU / 1408Mi RAM`). |
+
+---
+
+## 10. Validations réalisées vs contrôles statiques et diagnostic
+
+| Type de contrôle | Périmètre vérifié | Preuve / Statut |
+| --- | --- | --- |
+| **Contrôles statiques** | Syntaxe YAML et validation schéma API Kubernetes (`kubectl apply --dry-run=client` et `--dry-run=server` sur `configmap.yaml`, `postgres.yaml`, `deployment.yaml`, `service.yaml`) | Validé sans erreur |
+| **Validation réelle en cluster local isolé** | Namespace jetable dédié sur Docker Desktop Kubernetes (`v1.36.1`, sans modifier le contexte `minikube` ni `default`), image de test isolée, Secret temporaire via `--from-env-file` : démarrage PostgreSQL 17 + PVC `postgres-data` `Bound`, démarrage simultané des 3 réplicas backend avec Flyway V1–V10 (`0` `CrashLoopBackOff`), accessibilité du Service `smartcampus:80` (`/health`, `/liveness`, `/readiness` → `200`, `/actuator/env` → `401`), redémarrage automatique d'un pod backend supprimé (`3/3 Ready`), persistance des données après suppression du pod PostgreSQL | Validé en réel puis namespace jetable supprimé |
+| **Reste à valider (hors périmètre backend)** | Déploiement du frontend Next.js (`SC-46` complet), Ingress/port-forward frontal (`SC-137`), intégration CD Jenkins (`SC-47`) et cluster distant | Non encore réalisés |
+
+### Diagnostic rapide des erreurs fréquentes
+
+- **Pod `smartcampus` en `CrashLoopBackOff` avec erreur Flyway `Found non-empty schema`** : le PVC `postgres-data` contient déjà des tables sans `flyway_schema_history`. Ne jamais supprimer le PVC : consulter [`backend/demo/docs/database-migrations.md`](../../backend/demo/docs/database-migrations.md) pour la sauvegarde et l'adoption.
+- **Pod `smartcampus` `0/1 Ready` (`Running`)** : `liveness` est UP mais `readiness` retourne `503` (PostgreSQL indisponible ou mot de passe incohérent avec `smartcampus-db-secret`). Vérifier `kubectl describe pod` et `kubectl logs deployment/smartcampus` sans afficher de secret.
+- **`ImagePullBackOff` sur `smartcampus:1.0`** : construire l'image localement (`docker build -t smartcampus:1.0 -f backend/Dockerfile .`) et la charger dans le cluster cible (ex. `minikube image load smartcampus:1.0` ou `kind load docker-image smartcampus:1.0` ; directement partagée sous Docker Desktop Kubernetes).
