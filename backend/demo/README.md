@@ -135,6 +135,8 @@ Toutes les règles ci-dessous sont appliquées côté serveur dans `SecurityConf
 | `/api/auth/me` | `GET` | Authentifié | `401` | `200` | `200` |
 | `/api/auth/logout` | `POST` | Authentifié *(ou cookie refresh + CSRF en mode JWT)* | `401` / `204` | `204` | `204` |
 | `/api/admin/**` (dont `/api/admin/users`) | Toutes | `ROLE_ADMIN` | `401` | `403` | `200` |
+| `/api/admin/rooms` | `POST` | `ROLE_ADMIN` | `401` *(ou `403` sans CSRF en mode JWT)* | `403` | `201` / `400` / `404` / `409` |
+| `/api/admin/rooms/{id}` | `PATCH` | `ROLE_ADMIN` | `401` *(ou `403` sans CSRF en mode JWT)* | `403` | `200` / `400` / `404` / `409` |
 | `/api/users`, `/api/users/{id}` | `GET`, `HEAD` | `ROLE_ADMIN` | `401` | `403` | `200` / `404` |
 | `/api/users` | `POST` | `ROLE_ADMIN` | `401` | `403` | `201` / `400` / `409` |
 | `/api/users/{id}` | `PUT` | `ROLE_ADMIN` | `401` | `403` | `200` / `400` / `404` / `409` |
@@ -269,6 +271,80 @@ Exemple de réponse (`200 OK`) :
   "status": "AVAILABLE"
 }
 ```
+
+### Administration sécurisée des salles (`SC-40`, `SC-41`)
+
+Les routes d'administration dédiées des salles sont exposées sous `/api/admin/rooms` (protégées exclusivement pour `ROLE_ADMIN` par `/api/admin/**`) et réutilisent la logique métier transactionnelle de `RoomService` sans duplication. Les routes historiques `/api/rooms` (`POST`), `/api/rooms/{id}` (`PUT`, `DELETE`) restent conservées et strictement rétro-compatibles (avec le même verrouillage pessimiste sur `PUT` et `DELETE`).
+
+#### Création administrative (`POST /api/admin/rooms` — `SC-40`)
+
+- **Accès** : `ADMIN` uniquement (`401 Unauthorized` si anonyme en mode opaque ou avec CSRF valide / Bearer invalide en mode JWT ; `403 Forbidden` pour `STUDENT` et `STAFF`).
+- **DTO d'entrée (`RoomRequest`)** :
+  - `code` : obligatoire, normalisé (`trim`), non vide, 1 à 30 caractères.
+  - `name` : obligatoire, normalisé (`trim`), non vide, 1 à 120 caractères.
+  - `building` : obligatoire, normalisé (`trim`), non vide, 1 à 120 caractères.
+  - `capacity` : entier obligatoire strictement positif (`> 0`).
+  - `equipmentIds` : tableau JSON d'UUID obligatoire (utiliser `[]` pour aucun équipement ; un élément `null` renvoie `400`, un UUID inexistant renvoie `404`).
+  - `active` : booléen optionnel, **`true` par défaut** à la création (correspond à la colonne SQL `rooms.is_active`).
+- **Unicité & atomicité** : le couple `(building, code)` est unique (`409 Conflict` sur doublon, y compris après `trim`, garanti en PostgreSQL par `uq_rooms_building_code`) ; un même `code` est autorisé dans deux bâtiments distincts. Toute erreur (`400`, `404`, `409`) annule intégralement la transaction sans aucune persistance partielle dans `rooms` ni `room_equipments`.
+- **Réponse** : HTTP `201 Created`, en-tête `Location: /api/rooms/{id}` et corps `RoomResponse` (`id`, `code`, `name`, `building`, `capacity`, `active`, `equipmentIds`, `equipments` triés de manière déterministe). La salle active créée est immédiatement visible dans `GET /api/rooms`.
+
+Exemple de requête (`POST /api/admin/rooms`) :
+
+```json
+{
+  "code": "A101",
+  "name": "Laboratoire informatique",
+  "building": "A",
+  "capacity": 30,
+  "equipmentIds": []
+}
+```
+
+#### Modification partielle, désactivation et réactivation (`PATCH /api/admin/rooms/{id}` — `SC-41`)
+
+- **Accès** : `ADMIN` uniquement (`401` anonyme, `403` `STUDENT` / `STAFF`).
+- **DTO dédié (`RoomPatchRequest`)** : modification partielle véritable basée sur le suivi explicite de présence de chaque champ JSON :
+  - **Champ absent** : la valeur existante en base est conservée intacte.
+  - **Champ explicitement `null`** (ex. `{"name": null}`, `{"active": null}`, `{"equipmentIds": null}`) : **rejeté en HTTP `400 Bad Request`**, car aucune colonne métier de `rooms` n'est nullable en base. Pour retirer tous les équipements, envoyer `{"equipmentIds": []}`.
+  - **Corps vide `{}`** : rejeté en HTTP `400 Bad Request` (au moins un champ doit être fourni).
+  - **Propriété inconnue** (ex. `id`, `is_active`, champ non déclaré) : rejetée en HTTP `400 Bad Request` (`spring.jackson.deserialization.fail-on-unknown-properties=true`).
+  - **Convention JSON / SQL** : le champ JSON est `active` (cohérent avec `RoomRequest` et `RoomResponse`) et correspond à la colonne SQL `rooms.is_active`.
+- **Validation & codes HTTP** :
+  - `200 OK` : salle mise à jour (`RoomResponse`).
+  - `400 Bad Request` : corps vide, valeur `null` explicite, champ texte vide ou dépassant sa longueur maximale (`code ≤ 30`, `name ≤ 120`, `building ≤ 120`), `capacity ≤ 0`, `equipmentIds` contenant `null`, UUID mal formé ou propriété inconnue.
+  - `404 Not Found` : salle `{id}` inexistante ou identifiant d'équipement inexistant (transaction annulée sans modification partielle).
+  - `409 Conflict` : doublon `(building, code)` avec une autre salle après modification (conserver son propre `(building, code)` est autorisé).
+- **Exemples JSON (`PATCH /api/admin/rooms/{id}`)** :
+
+```json
+// Modification de capacité seule (code, name, building, active et equipmentIds préservés)
+{ "capacity": 50 }
+
+// Suppression de toutes les associations d'équipements
+{ "equipmentIds": [] }
+
+// Désactivation (met rooms.is_active = false)
+{ "active": false }
+
+// Réactivation (met rooms.is_active = true)
+{ "active": true }
+```
+
+- **Règles métier de désactivation (`active: false`)** :
+  - La salle disparaît immédiatement du catalogue actif (`GET /api/rooms`) et de tous les résultats de recherche filtrée.
+  - Sa fiche détaillée (`GET /api/rooms/{id}`) reste consultable et retourne `active: false`.
+  - Sa disponibilité (`GET /api/rooms/{id}/availability`) retourne `UNAVAILABLE` (`available: false`).
+  - Toute nouvelle tentative de réservation (`POST /api/reservations`) est refusée en HTTP `400 Bad Request`.
+  - **Préservation stricte de l'existant** : les réservations `CONFIRMED` déjà en place restent confirmées, l'historique (`CANCELLED`, `REVOKED`) reste intact ; aucune annulation automatique, aucune révocation automatique et aucune suppression physique n'est effectuée.
+- **Règles métier de réactivation (`active: true`)** :
+  - La salle réapparaît immédiatement dans le catalogue actif et les recherches filtrées.
+  - Sa disponibilité est recalculée normalement (`OCCUPIED` sur toute période chevauchée par une réservation `CONFIRMED` conservée, `AVAILABLE` ailleurs).
+  - Les réservations `CONFIRMED` existantes continuent de bloquer leurs périodes (`409 Conflict` sur chevauchement).
+- **Cohérence transactionnelle et concurrence (`SELECT ... FOR UPDATE`)** :
+  - `RoomService.patch`, `RoomService.update` et `RoomService.delete` acquièrent le même verrou pessimiste de ligne PostgreSQL (`RoomRepository.findByIdForUpdate`) que `ReservationService.create`.
+  - Deux `PATCH` concurrents sur des champs distincts sont sérialisés sans perte de mise à jour (lost update).
+  - Une désactivation et une création de réservation simultanées sont strictement ordonnées : si la réservation valide avant la désactivation, elle est conservée (`201` + `200`) ; si la désactivation valide avant la réservation, la réservation relit `is_active = false` et est refusée (`200` + `400`).
 
 ### Administration sécurisée des utilisateurs et des équipements (`SC-193`, `SC-194`)
 

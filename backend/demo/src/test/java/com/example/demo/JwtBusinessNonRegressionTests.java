@@ -137,20 +137,45 @@ class JwtBusinessNonRegressionTests {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$", hasSize(1)));
 
-        // Catalogue des salles : création ADMIN, lecture authentifiée STUDENT/STAFF
+        // Catalogue des salles : création ADMIN (route historique /api/rooms et /api/admin/rooms SC-40), lecture STUDENT/STAFF
         mvc.perform(post("/api/rooms")
                         .header(HttpHeaders.AUTHORIZATION, staffBearer)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"code\":\"A1\",\"name\":\"Salle A1\",\"building\":\"B1\",\"capacity\":20,\"equipmentIds\":[]}"))
                 .andExpect(status().isForbidden());
+        MvcResult anonCsrf = mvc.perform(get("/api/auth/csrf")).andExpect(status().isOk()).andReturn();
+        String anonCsrfToken = JsonPath.read(anonCsrf.getResponse().getContentAsString(), "$.token");
+        Cookie anonCsrfCookie = anonCsrf.getResponse().getCookie("XSRF-TOKEN");
+        mvc.perform(post("/api/admin/rooms")
+                        .cookie(anonCsrfCookie)
+                        .header("X-XSRF-TOKEN", anonCsrfToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"code\":\"ADM0\",\"name\":\"Anonyme\",\"building\":\"B1\",\"capacity\":20,\"equipmentIds\":[]}"))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(post("/api/admin/rooms")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer invalid.jwt.token")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"code\":\"ADM0\",\"name\":\"Anonyme\",\"building\":\"B1\",\"capacity\":20,\"equipmentIds\":[]}"))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(post("/api/admin/rooms")
+                        .header(HttpHeaders.AUTHORIZATION, student1Bearer)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"code\":\"ADM1\",\"name\":\"Student\",\"building\":\"B1\",\"capacity\":20,\"equipmentIds\":[]}"))
+                .andExpect(status().isForbidden());
+        mvc.perform(post("/api/admin/rooms")
+                        .header(HttpHeaders.AUTHORIZATION, staffBearer)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"code\":\"ADM2\",\"name\":\"Staff\",\"building\":\"B1\",\"capacity\":20,\"equipmentIds\":[]}"))
+                .andExpect(status().isForbidden());
 
-        String roomId = JsonPath.read(mvc.perform(post("/api/rooms")
+        String roomId = JsonPath.read(mvc.perform(post("/api/admin/rooms")
                         .header(HttpHeaders.AUTHORIZATION, adminBearer)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"code":"A101","name":"Amphi JWT","building":"Sciences","capacity":40,"equipmentIds":["%s"],"active":true}
+                                {"code":"A101","name":"Amphi JWT","building":"Sciences","capacity":40,"equipmentIds":["%s"]}
                                 """.formatted(eqId)))
                 .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.active").value(true))
                 .andReturn().getResponse().getContentAsString(), "$.id");
 
         mvc.perform(get("/api/rooms").header(HttpHeaders.AUTHORIZATION, student1Bearer))
@@ -192,6 +217,44 @@ class JwtBusinessNonRegressionTests {
                 .andExpect(jsonPath("$.available").value(true))
                 .andExpect(jsonPath("$.status").value("AVAILABLE"))
                 .andExpect(jsonPath("$.endAt").value(availStart.plus(168, ChronoUnit.HOURS).toString()));
+
+        // Modification partielle, désactivation et réactivation sous authentification JWT RS256 (SC-41)
+        mvc.perform(patch("/api/admin/rooms/{id}", roomId)
+                        .header(HttpHeaders.AUTHORIZATION, student1Bearer)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"capacity\": 60}"))
+                .andExpect(status().isForbidden());
+        mvc.perform(patch("/api/admin/rooms/{id}", roomId)
+                        .header(HttpHeaders.AUTHORIZATION, staffBearer)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"active\": false}"))
+                .andExpect(status().isForbidden());
+        mvc.perform(patch("/api/admin/rooms/{id}", roomId)
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"capacity\": 60, \"active\": false}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.capacity").value(60))
+                .andExpect(jsonPath("$.active").value(false))
+                .andExpect(jsonPath("$.code").value("A101"))
+                .andExpect(jsonPath("$.equipmentIds", hasSize(1)));
+        mvc.perform(get("/api/rooms").header(HttpHeaders.AUTHORIZATION, student1Bearer))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(0)));
+        mvc.perform(get("/api/rooms/{id}/availability", roomId)
+                        .param("startAt", availStart.toString())
+                        .header(HttpHeaders.AUTHORIZATION, student1Bearer))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("UNAVAILABLE"));
+        mvc.perform(patch("/api/admin/rooms/{id}", roomId)
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"active\": true}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.active").value(true));
+        mvc.perform(get("/api/rooms").header(HttpHeaders.AUTHORIZATION, student1Bearer))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(1)));
 
         // Administration utilisateurs : réservée à ADMIN
         mvc.perform(get("/api/users").header(HttpHeaders.AUTHORIZATION, student1Bearer))
