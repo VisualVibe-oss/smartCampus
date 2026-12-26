@@ -131,14 +131,22 @@ chmod 600 /run/secrets/jwt-private.pem
 | `SMARTCAMPUS_SECURITY_REFRESH_TOKEN_TTL` | `P7D` | Durée de vie d'une génération de Refresh Token (7 jours). |
 | `SMARTCAMPUS_SECURITY_REFRESH_TOKEN_FAMILY_MAX_TTL` | `P30D` | Plafond absolu d'une famille de sessions (30 jours). |
 | `SMARTCAMPUS_SECURITY_COOKIE_NAME` | `sc_refresh_token` | Nom du cookie `HttpOnly` portant le Refresh Token. |
-| `SMARTCAMPUS_SECURITY_COOKIE_SECURE` | `true` | Attribut `Secure` (`true` obligatoire hors développement HTTP local et lorsque `SameSite=None`). |
-| `SMARTCAMPUS_SECURITY_COOKIE_SAME_SITE` | `Strict` | `Strict` (recommandé), `Lax` ou `None`. |
-| `SMARTCAMPUS_SECURITY_COOKIE_PATH` | `/api/auth` | Limite l'envoi du cookie aux seuls endpoints `/api/auth/*`. |
+| `SMARTCAMPUS_SECURITY_COOKIE_SECURE` | `true` | Attribut `Secure` (`true` obligatoire hors développement HTTP local explicite et lorsque `SameSite=None`). |
+| `SMARTCAMPUS_SECURITY_COOKIE_SAME_SITE` | `Strict` | `Strict` (recommandé), `Lax` ou `None` (`None` exige `Secure=true`). |
+| `SMARTCAMPUS_SECURITY_COOKIE_PATH` | `/api/auth` | Limite strictement l'envoi du cookie aux routes `/api/auth` (les chemins trop larges comme `/` ou `/api` sont refusés au démarrage). |
 | `SMARTCAMPUS_SECURITY_COOKIE_DOMAIN` | *(vide)* | Host-only par défaut (pas de `Domain` global inutile). |
+| `SMARTCAMPUS_SECURITY_COOKIE_ALLOW_INSECURE_LOCAL_DEV` | `false` | Opt-in explicite requis pour autoriser `Secure=false` en développement HTTP local uniquement (refusé au démarrage en profil `prod`/`production` ou dès qu'une origine CORS non locale/HTTPS est présente). |
 | `SMARTCAMPUS_SECURITY_CORS_ALLOWED_ORIGINS` | `http://localhost:3000` *(dev)* / *(vide en profil `postgres`)* | Liste blanche d'origines autorisées séparées par des virgules. Les wildcards (`*`) sont refusés au démarrage. |
 | `SMARTCAMPUS_SECURITY_CLEANUP_ENABLED` | `true` | Active la tâche planifiée `AuthCleanupService`. |
 | `SMARTCAMPUS_SECURITY_CLEANUP_INTERVAL` | `PT1H` | Intervalle entre deux purges automatiques. |
+| `SMARTCAMPUS_SECURITY_CLEANUP_INITIAL_DELAY` | `PT5M` | Délai initial avant la première purge planifiée. |
 | `SMARTCAMPUS_SECURITY_CLEANUP_EXPIRED_GRACE_PERIOD` | `PT1H` | Délai de grâce après `family_expires_at` avant suppression définitive. |
+| `SMARTCAMPUS_SECURITY_CLEANUP_BATCH_SIZE` | `100` | Taille maximale d'un lot de purge `SKIP LOCKED`. |
+| `SMARTCAMPUS_AUTH_LOGIN_ATTEMPTS_SECURITY_LOG_THRESHOLD` | `3` | Nombre d'échecs consécutifs déclenchant l'événement `SECURITY_AUDIT`. |
+| `SMARTCAMPUS_AUTH_LOGIN_ATTEMPTS_RETENTION` | `PT24H` | Fenêtre de rétention des compteurs d'échecs de connexion. |
+| `SMARTCAMPUS_AUTH_LOGIN_ATTEMPTS_MAX_ENTRIES` | `10000` | Borne maximale d'entrées dans `login_attempts`. |
+
+> **Vérification du binding kebab-case Spring Boot 4.1.1** : toutes les variables ci-dessus (ex. `SMARTCAMPUS_SECURITY_JWT_PRIVATE_KEY_LOCATION` → `smartcampus.security.jwt.private-key-location`, `SMARTCAMPUS_SECURITY_REFRESH_TOKEN_FAMILY_MAX_TTL` → `smartcampus.security.refresh-token.family-max-ttl`, `SMARTCAMPUS_SECURITY_COOKIE_SAME_SITE` → `smartcampus.security.cookie.same-site`) sont validées par `SecurityConfigurationBindingTests` en surcharge réelle de `application.properties` et `application-postgres.properties`.
 
 ---
 

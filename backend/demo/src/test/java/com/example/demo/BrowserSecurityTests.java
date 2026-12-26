@@ -113,7 +113,7 @@ class BrowserSecurityTests {
                 .isInstanceOf(IllegalArgumentException.class);
 
         assertThatThrownBy(() -> new AuthCookieProperties(
-                REFRESH_COOKIE, false, "None", "/api/auth", ""))
+                REFRESH_COOKIE, false, "None", "/api/auth", "", true))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("secure");
     }
