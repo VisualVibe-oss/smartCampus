@@ -39,7 +39,7 @@ Le serveur écoute sur **http://localhost:8080**. Le contrôle de santé est dis
 src/main/java/com/example/demo/
 ├── DemoApplication.java
 ├── SecurityConfig.java          # Chaîne Spring Security, RBAC explicite et denyAll par défaut
-├── config/       # DemoAccountInitializer (seed opt-in des comptes de démonstration)
+├── config/       # DemoAccountInitializer & DemoReferenceDataInitializer (seed opt-in de démonstration)
 ├── security/     # BearerTokenAuthenticationFilter (sessions opaques Bearer)
 ├── entity/       # Equipment, Room, User, AuthSession, Reservation, Role, ReservationStatus
 ├── repository/   # Interfaces JpaRepository (identifiants UUID)
@@ -113,12 +113,15 @@ docker compose logs -f api
 
 `compose.yaml` démarre **PostgreSQL 17** (initialisé avec `backend/demo/docs/schema.sql`) et l'**API** exposée sur `http://localhost:8080`. Le service `api` attend que PostgreSQL soit `healthy`.
 
-## Comptes de démonstration
+## Données et comptes de démonstration (`SC-26`)
 
-Des comptes de test `STUDENT`, `STAFF` et `ADMIN` peuvent être initialisés au démarrage (opt-in). Aucun mot de passe réel n'est commité ; les mots de passe de démo sont configurables par variables d'environnement.
+Des comptes de test (`STUDENT`, `STAFF`, `ADMIN`) et un jeu de données de référence universitaire réaliste (**4 bâtiments**, **12 salles** dont **10 actives** et **2 désactivées**, **9 équipements** et leurs associations, **sans réservation artificielle**) peuvent être initialisés au démarrage de manière strictement opt-in, transactionnelle, idempotente et non destructive :
 
-- Activation : profil `demo` ou `SMARTCAMPUS_DEMO_SEED=true`.
-- Détail, variables et scénario de démonstration : [`docs/demo-comptes.md`](docs/demo-comptes.md).
+- Activation H2 locale : profil `demo` (`.\mvnw.cmd spring-boot:run "-Dspring-boot.run.profiles=demo"`).
+- Activation PostgreSQL 17 + Flyway : profils conjoints `postgres,demo` (`SPRING_PROFILES_ACTIVE=postgres,demo`). Le schéma reste piloté exclusivement par Flyway (`V1` à `V10`) et `ddl-auto=validate` ; les données de démonstration ne modifient jamais les migrations structurelles et ne sont jamais chargées en production.
+- Activation par variable : `SMARTCAMPUS_DEMO_SEED=true` (et `SMARTCAMPUS_DEMO_REFERENCE_DATA_SEED=false` pour désactiver séparément les salles/équipements).
+- Comportement au redémarrage : aucun doublon créé, aucune donnée supprimée, aucune modification manuelle écrasée.
+- Détail complet (bâtiments, salles, équipements, variables et garanties d'idempotence) : [`docs/demo-comptes.md`](docs/demo-comptes.md).
 
 ## Endpoints et matrice des autorisations (RBAC)
 
@@ -537,4 +540,5 @@ curl -s -X POST $B/reservations -H "$AUTH" -H 'Content-Type: application/json' \
 
 ## Vérification automatisée
 
-`./mvnw clean verify` compile, exécute les tests et produit le JAR exécutable. La suite couvre le CRUD complet, l'authentification par sessions opaques, le seed de démonstration, le catalogue de salles et son tri déterministe, les réponses plates, les validations, la durée de 7 jours, le refus des chevauchements, la matrice RBAC globale (`401`/`403`/politique `denyAll`), le hash BCrypt et `/actuator/health`.
+- `.\mvnw.cmd -B clean verify` : compile, exécute toute la suite rapide H2 (CRUD, authentification opaque et JWT RS256, seed comptes et données de référence `SC-26`, catalogue/recherche/disponibilité, administration salles/réservations/utilisateurs/équipements, matrice RBAC globale, hash BCrypt et `/actuator/health`) et produit le JAR exécutable.
+- `.\mvnw.cmd -B clean verify -Ppostgres-it` : exécute en plus la suite complète d'intégration PostgreSQL 17 (Testcontainers, Flyway `V1`–`V10`, `ddl-auto=validate`), incluant les données de référence `SC-26` (`DemoReferenceDataPostgresIT`), le parcours complet multi-utilisateurs `SC-38` (`FullUserJourneyPostgresIT`, `FullUserJourneyJwtPostgresIT`), les scénarios de régression temporels et administratifs `SC-45` (`BusinessRegressionPostgresIT`) et la robustesse au redémarrage, à l'indisponibilité temporaire de l'API, aux requêtes invalides et aux tentatives répétées `SC-59` (`ResilienceAndRobustnessPostgresIT`). Détails et garanties démontrées : [`docs/postgresql-integration-tests.md`](docs/postgresql-integration-tests.md).
