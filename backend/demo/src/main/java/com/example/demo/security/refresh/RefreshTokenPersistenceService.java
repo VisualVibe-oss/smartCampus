@@ -271,24 +271,72 @@ public class RefreshTokenPersistenceService {
         }
     }
 
-    /**
-     * Révoque la session identifiée par un Refresh Token brut (ex. déconnexion alors que
-     * l'Access Token JWT est déjà expiré). Retourne {@code true} si une session correspondante
-     * a été trouvée.
-     */
-    @Transactional
-    public boolean revokeSessionByRefreshToken(String rawRefreshToken) {
+    @Transactional(readOnly = true)
+    public Optional<UUID> findSessionIdByRefreshToken(String rawRefreshToken) {
         if (rawRefreshToken == null || rawRefreshToken.isBlank()) {
-            return false;
+            return Optional.empty();
         }
         String tokenHash = refreshTokenGenerator.hash(rawRefreshToken.trim());
-        Optional<RefreshTokenRepository.RefreshTokenCoordinates> coordinates =
-                refreshTokenRepository.findCoordinatesByTokenHash(tokenHash);
-        if (coordinates.isEmpty()) {
-            return false;
+        return refreshTokenRepository.findCoordinatesByTokenHash(tokenHash)
+                .map(RefreshTokenRepository.RefreshTokenCoordinates::getSessionId);
+    }
+
+    /**
+     * Révoque la session identifiée par un Refresh Token brut actif (ex. déconnexion alors que
+     * l'Access Token JWT est déjà expiré) dans l'ordre canonique des verrous
+     * ({@code auth_sessions -> refresh_token_families -> refresh_tokens}).
+     *
+     * <ul>
+     *   <li>Jeton déjà consommé : détecte le rejeu, révoque de façon persistante toute la famille
+     *       ({@code noRollbackFor = RefreshTokenReuseException.class}), journalise l'audit et rejette en 401.</li>
+     *   <li>Jeton expiré, déjà révoqué ou inconnu : rejette en 401 sans accorder un faux 204.</li>
+     *   <li>Jeton actif et valide : révoque la session et sa famille et retourne le {@code sessionId}.</li>
+     * </ul>
+     */
+    @Transactional(noRollbackFor = RefreshTokenReuseException.class)
+    public UUID revokeSessionByRefreshToken(String rawRefreshToken) {
+        if (rawRefreshToken == null || rawRefreshToken.isBlank()) {
+            throw new UnauthorizedException(INVALID_REFRESH_TOKEN);
         }
-        revokeSession(coordinates.get().getSessionId());
-        return true;
+        String tokenHash = refreshTokenGenerator.hash(rawRefreshToken.trim());
+        RefreshTokenRepository.RefreshTokenCoordinates coordinates =
+                refreshTokenRepository.findCoordinatesByTokenHash(tokenHash)
+                        .orElseThrow(() -> new UnauthorizedException(INVALID_REFRESH_TOKEN));
+
+        // Ordre canonique des verrous : auth_sessions -> refresh_token_families -> refresh_tokens.
+        AuthSession session = authSessionRepository.findBySessionIdForUpdate(coordinates.getSessionId())
+                .orElseThrow(() -> new UnauthorizedException(INVALID_REFRESH_TOKEN));
+        RefreshTokenFamily family = familyRepository.findByIdForUpdate(coordinates.getFamilyId())
+                .orElseThrow(() -> new UnauthorizedException(INVALID_REFRESH_TOKEN));
+        RefreshToken currentToken = refreshTokenRepository.findByIdForUpdate(coordinates.getId())
+                .orElseThrow(() -> new UnauthorizedException(INVALID_REFRESH_TOKEN));
+
+        Instant now = Instant.now(clock).truncatedTo(ChronoUnit.MICROS);
+
+        if (currentToken.isConsumed()) {
+            revokeLockedSessionAndFamily(session, family, now);
+            SECURITY_LOGGER.warn(
+                    "SECURITY_EVENT event=REFRESH_TOKEN_REUSE_DETECTED reason=CONSUMED_TOKEN_LOGOUT_REUSE "
+                            + "sessionId={} familyId={} tokenId={} generation={} occurredAt={}",
+                    session.getSessionId(),
+                    family.getId(),
+                    currentToken.getId(),
+                    currentToken.getGeneration(),
+                    now);
+            throw new RefreshTokenReuseException(INVALID_REFRESH_TOKEN);
+        }
+
+        if (currentToken.isRevoked()
+                || session.getSessionType() != AuthSessionType.JWT
+                || !session.isActiveAt(now)
+                || family.isRevoked()
+                || family.isExpiredAt(now)
+                || currentToken.isExpiredAt(now)) {
+            throw new UnauthorizedException(INVALID_REFRESH_TOKEN);
+        }
+
+        revokeLockedSessionAndFamily(session, family, now);
+        return session.getSessionId();
     }
 
     /**

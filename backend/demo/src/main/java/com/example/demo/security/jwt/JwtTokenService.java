@@ -8,18 +8,26 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator;
 import org.springframework.security.oauth2.jose.jws.SignatureAlgorithm;
 import org.springframework.security.oauth2.jwt.JwsHeader;
 import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.security.oauth2.jwt.JwtClaimNames;
+import org.springframework.security.oauth2.jwt.JwtClaimValidator;
 import org.springframework.security.oauth2.jwt.JwtClaimsSet;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.security.oauth2.jwt.JwtEncoder;
 import org.springframework.security.oauth2.jwt.JwtEncoderParameters;
 import org.springframework.security.oauth2.jwt.JwtException;
+import org.springframework.security.oauth2.jwt.JwtIssuerValidator;
+import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
 import org.springframework.stereotype.Service;
 
 /**
@@ -37,14 +45,30 @@ public class JwtTokenService {
 
     private final JwtEncoder jwtEncoder;
     private final JwtDecoder jwtDecoder;
+    private final JwtDecoder signatureOnlyDecoder;
     private final JwtProperties properties;
     private final Clock clock;
 
     public JwtTokenService(JwtEncoder jwtEncoder, JwtDecoder jwtDecoder, JwtProperties properties, Clock clock) {
+        this(jwtEncoder, jwtDecoder, null, properties, clock);
+    }
+
+    @Autowired
+    public JwtTokenService(
+            JwtEncoder jwtEncoder,
+            JwtDecoder jwtDecoder,
+            ObjectProvider<RsaKeyLoader.RsaKeyMaterial> keyMaterialProvider,
+            JwtProperties properties,
+            Clock clock) {
         this.jwtEncoder = Objects.requireNonNull(jwtEncoder, "jwtEncoder is required");
         this.jwtDecoder = Objects.requireNonNull(jwtDecoder, "jwtDecoder is required");
         this.properties = Objects.requireNonNull(properties, "properties is required");
         this.clock = Objects.requireNonNull(clock, "clock is required");
+        RsaKeyLoader.RsaKeyMaterial keyMaterial =
+                keyMaterialProvider != null ? keyMaterialProvider.getIfAvailable() : null;
+        this.signatureOnlyDecoder = keyMaterial != null
+                ? buildSignatureOnlyDecoder(keyMaterial.publicKey(), properties, clock)
+                : null;
     }
 
     public IssuedAccessToken issueAccessToken(User user, UUID sessionId) {
@@ -102,5 +126,44 @@ public class JwtTokenService {
             LOGGER.debug("JWT claims parsing failed ({})", exception.getClass().getSimpleName());
             throw new UnauthorizedException(INVALID_ACCESS_TOKEN_MESSAGE);
         }
+    }
+
+    /**
+     * Extrait le claim {@code sid} d'un JWT dont la signature RS256, l'émetteur ({@code iss}),
+     * l'audience ({@code aud}) et la structure des claims sont authentiques, même si le jeton est expiré.
+     * Utilisé exclusivement lors de la déconnexion pour garantir l'isolation entre un JWT expiré
+     * et un cookie Refresh Token appartenant à une session différente.
+     */
+    public Optional<UUID> extractSessionIdFromSignatureVerifiedJwt(String rawToken) {
+        if (signatureOnlyDecoder == null || rawToken == null || rawToken.isBlank()) {
+            return Optional.empty();
+        }
+        try {
+            Jwt jwt = signatureOnlyDecoder.decode(rawToken.trim());
+            String sid = jwt.getClaimAsString(SmartCampusJwtClaimsValidator.SESSION_ID_CLAIM);
+            if (sid == null || sid.isBlank()) {
+                return Optional.empty();
+            }
+            return Optional.of(UUID.fromString(sid.trim()));
+        } catch (RuntimeException exception) {
+            return Optional.empty();
+        }
+    }
+
+    private static JwtDecoder buildSignatureOnlyDecoder(
+            java.security.interfaces.RSAPublicKey publicKey,
+            JwtProperties properties,
+            Clock clock) {
+        NimbusJwtDecoder decoder = NimbusJwtDecoder.withPublicKey(publicKey)
+                .signatureAlgorithm(SignatureAlgorithm.RS256)
+                .build();
+        String expectedAudience = properties.trimmedAudience();
+        decoder.setJwtValidator(new DelegatingOAuth2TokenValidator<>(
+                new JwtIssuerValidator(properties.trimmedIssuer()),
+                new JwtClaimValidator<List<String>>(
+                        JwtClaimNames.AUD,
+                        audiences -> audiences != null && audiences.contains(expectedAudience)),
+                new SmartCampusJwtClaimsValidator(clock, properties.clockSkew())));
+        return decoder;
     }
 }

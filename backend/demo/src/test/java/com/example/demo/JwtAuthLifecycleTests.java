@@ -6,6 +6,11 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.example.demo.config.JwtConfig;
 import com.example.demo.config.TimeConfig;
+import com.example.demo.dto.LoginRequest;
+import com.example.demo.dto.LoginResponse;
+import com.example.demo.dto.UserCreateRequest;
+import com.example.demo.dto.UserResponse;
+import com.example.demo.dto.UserUpdateRequest;
 import com.example.demo.entity.AuthSession;
 import com.example.demo.entity.AuthSessionType;
 import com.example.demo.entity.RefreshToken;
@@ -538,6 +543,127 @@ class JwtAuthLifecycleTests {
         assertThat(idempotent.expiredJwtSessionsDeleted()).isZero();
         assertThat(idempotent.expiredFamiliesDeleted()).isZero();
         assertThat(idempotent.expiredRefreshTokensDeleted()).isZero();
+    }
+
+    @Test
+    void logoutHandlesExpiredAndConsumedRefreshTokensAndPreservesCrossSessionIsolation() throws Exception {
+        Logger securityLogger = (Logger) LoggerFactory.getLogger(LoginAttemptService.SECURITY_AUDIT_LOGGER_NAME);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        securityLogger.addAppender(appender);
+
+        try {
+            security.seedUser("iso@univ.test", PASSWORD, "Isolation User", Role.STUDENT, true);
+
+            // 1. Plusieurs sessions indépendantes (A et B) d'un même utilisateur :
+            //    logout avec JWT valide de A + cookie de B -> révoque UNIQUEMENT A, préserve B et son cookie !
+            AuthTokens sessionA = performJwtLogin("iso@univ.test", PASSWORD);
+            AuthTokens sessionB = performJwtLogin("iso@univ.test", PASSWORD);
+
+            CsrfPair csrf = fetchCsrf();
+            MvcResult mismatchValidJwt = mvc.perform(post("/api/auth/logout")
+                            .cookie(csrf.cookie(), new Cookie(REFRESH_COOKIE_NAME, sessionB.refreshToken()))
+                            .header(CSRF_HEADER_NAME, csrf.token())
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + sessionA.accessToken()))
+                    .andExpect(status().isNoContent())
+                    .andReturn();
+
+            // Le cookie de session B n'est PAS écrasé par Max-Age=0.
+            assertThat(mismatchValidJwt.getResponse().getHeaders(HttpHeaders.SET_COOKIE))
+                    .noneMatch(header -> header.startsWith(REFRESH_COOKIE_NAME + "="));
+            // Session A est immédiatement révoquée.
+            mvc.perform(get("/api/auth/me").header(HttpHeaders.AUTHORIZATION, "Bearer " + sessionA.accessToken()))
+                    .andExpect(status().isUnauthorized());
+            // Session B reste intégralement utilisable (JWT et Refresh Token).
+            mvc.perform(get("/api/auth/me").header(HttpHeaders.AUTHORIZATION, "Bearer " + sessionB.accessToken()))
+                    .andExpect(status().isOk());
+
+            // 2. JWT expiré de C + cookie d'une autre session B -> 401, ne touche NI à B NI à son cookie !
+            AuthTokens sessionC = performJwtLogin("iso@univ.test", PASSWORD);
+            mutableClock.advance(Duration.ofMinutes(20)); // JWT de B et C expirés, Refresh Tokens toujours valides
+
+            MvcResult mismatchExpiredJwt = mvc.perform(post("/api/auth/logout")
+                            .cookie(csrf.cookie(), new Cookie(REFRESH_COOKIE_NAME, sessionB.refreshToken()))
+                            .header(CSRF_HEADER_NAME, csrf.token())
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + sessionC.accessToken()))
+                    .andExpect(status().isUnauthorized())
+                    .andReturn();
+            assertThat(mismatchExpiredJwt.getResponse().getHeaders(HttpHeaders.SET_COOKIE))
+                    .noneMatch(header -> header.startsWith(REFRESH_COOKIE_NAME + "="));
+
+            // B est toujours renouvelable (prouve que B n'a pas été révoquée par le JWT expiré de C).
+            AuthTokens sessionB2 = performRefresh(sessionB.refreshToken());
+            mvc.perform(get("/api/auth/me").header(HttpHeaders.AUTHORIZATION, "Bearer " + sessionB2.accessToken()))
+                    .andExpect(status().isOk());
+
+            // 3. Déconnexion avec Refresh Token déjà consommé (sessionB gen1) -> 401 + détection de rejeu persistée !
+            MvcResult consumedLogout = mvc.perform(post("/api/auth/logout")
+                            .cookie(csrf.cookie(), new Cookie(REFRESH_COOKIE_NAME, sessionB.refreshToken()))
+                            .header(CSRF_HEADER_NAME, csrf.token()))
+                    .andExpect(status().isUnauthorized())
+                    .andReturn();
+            assertThat(findRefreshSetCookie(consumedLogout)).contains("Max-Age=0");
+
+            // Toute la famille B (y compris B2 non expiré) est révoquée de manière persistante ; C reste intacte !
+            mvc.perform(get("/api/auth/me").header(HttpHeaders.AUTHORIZATION, "Bearer " + sessionB2.accessToken()))
+                    .andExpect(status().isUnauthorized());
+            AuthTokens sessionC2 = performRefresh(sessionC.refreshToken());
+            mvc.perform(get("/api/auth/me").header(HttpHeaders.AUTHORIZATION, "Bearer " + sessionC2.accessToken()))
+                    .andExpect(status().isOk());
+
+            // 4. Déconnexion avec Refresh Token expiré (sans JWT valide) -> 401 + suppression cookie
+            AuthTokens sessionD = performJwtLogin("iso@univ.test", PASSWORD);
+            mutableClock.advance(Duration.ofDays(8)); // > 7 jours TTL refresh token
+            MvcResult expiredRefreshLogout = mvc.perform(post("/api/auth/logout")
+                            .cookie(csrf.cookie(), new Cookie(REFRESH_COOKIE_NAME, sessionD.refreshToken()))
+                            .header(CSRF_HEADER_NAME, csrf.token()))
+                    .andExpect(status().isUnauthorized())
+                    .andReturn();
+            assertThat(findRefreshSetCookie(expiredRefreshLogout)).contains("Max-Age=0");
+
+            // Aucun jeton brut ni secret dans les journaux de sécurité
+            List<String> allAuditLogs = appender.list.stream()
+                    .map(ILoggingEvent::getFormattedMessage)
+                    .toList();
+            assertThat(allAuditLogs)
+                    .anyMatch(msg -> msg.contains("SESSION_LOGOUT_COOKIE_MISMATCH"))
+                    .anyMatch(msg -> msg.contains("CONSUMED_TOKEN_LOGOUT_REUSE"))
+                    .noneMatch(msg -> msg.contains(sessionA.accessToken()))
+                    .noneMatch(msg -> msg.contains(sessionB.refreshToken()))
+                    .noneMatch(msg -> msg.contains(sessionB2.accessToken()))
+                    .noneMatch(msg -> msg.contains(sessionC.refreshToken()))
+                    .noneMatch(msg -> msg.contains(sessionD.refreshToken()));
+        } finally {
+            securityLogger.detachAppender(appender);
+            appender.stop();
+        }
+    }
+
+    @Test
+    void sensitiveDtosAndEntitiesRedactTokensAndPasswordsInToString() {
+        String secretJwt = "eyJhbGciOiJSUzI1NiJ9.super-secret-payload.signature-value";
+        String secretPassword = "UltraSecretPassword!987";
+        String secretHash = "$2a$10$abcdef1234567890abcdef1234567890abcdef1234567890abcde";
+
+        UserResponse userResp = new UserResponse(
+                UUID.randomUUID(), "mask@univ.test", "Mask User", Role.STUDENT, true, BASE_NOW);
+        LoginResponse loginResponse = new LoginResponse(secretJwt, "Bearer", BASE_NOW.plusSeconds(900), userResp);
+        LoginRequest loginRequest = new LoginRequest("mask@univ.test", secretPassword);
+        UserCreateRequest createReq = new UserCreateRequest(
+                "mask@univ.test", secretPassword, "Mask User", Role.STUDENT, true);
+        UserUpdateRequest updateReq = new UserUpdateRequest(
+                "mask@univ.test", secretPassword, "Mask User", Role.STUDENT, true);
+        User userEntity = new User();
+        userEntity.setId(UUID.randomUUID());
+        userEntity.setEmail("mask@univ.test");
+        userEntity.setPasswordHash(secretHash);
+        userEntity.setRole(Role.STUDENT);
+
+        assertThat(loginResponse.toString()).doesNotContain(secretJwt).contains("<redacted>");
+        assertThat(loginRequest.toString()).doesNotContain(secretPassword).contains("<redacted>");
+        assertThat(createReq.toString()).doesNotContain(secretPassword).contains("<redacted>");
+        assertThat(updateReq.toString()).doesNotContain(secretPassword).contains("<redacted>");
+        assertThat(userEntity.toString()).doesNotContain(secretHash).contains("<redacted>");
     }
 
     private CsrfPair fetchCsrf() throws Exception {

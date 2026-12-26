@@ -9,6 +9,8 @@ import com.example.demo.security.cookie.RefreshTokenCookieService;
 import com.example.demo.security.jwt.ValidatedAccessToken;
 import com.example.demo.service.AuthService;
 import com.example.demo.service.AuthService.AuthLoginOutcome;
+import com.example.demo.service.AuthService.LogoutOutcome;
+import com.example.demo.service.AuthService.SessionMismatchLogoutException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
@@ -95,15 +97,25 @@ public class AuthController {
             return ResponseEntity.noContent().build();
         }
 
-        // Efface systématiquement le cookie Refresh Token avec les mêmes paramètres Path/Domain/SameSite/Secure.
-        response.addHeader(HttpHeaders.SET_COOKIE, cookieService.clearRefreshCookie().toString());
         ValidatedAccessToken validatedAccessToken =
                 (authentication != null && authentication.getDetails() instanceof ValidatedAccessToken validated)
                         ? validated
                         : null;
+        String rawBearerToken = extractOptionalBearerToken(authorization);
         String rawRefreshToken = cookieService.extractRefreshToken(request).orElse(null);
-        service.logoutJwtSession(validatedAccessToken, rawRefreshToken);
-        return ResponseEntity.noContent().build();
+        try {
+            LogoutOutcome outcome = service.logoutJwtSession(validatedAccessToken, rawBearerToken, rawRefreshToken);
+            if (outcome.clearRefreshCookie()) {
+                response.addHeader(HttpHeaders.SET_COOKIE, cookieService.clearRefreshCookie().toString());
+            }
+            return ResponseEntity.noContent().build();
+        } catch (SessionMismatchLogoutException exception) {
+            // Préserve le cookie appartenant à une autre session indépendante.
+            throw exception;
+        } catch (UnauthorizedException exception) {
+            response.addHeader(HttpHeaders.SET_COOKIE, cookieService.clearRefreshCookie().toString());
+            throw exception;
+        }
     }
 
     @GetMapping("/csrf")
@@ -127,5 +139,16 @@ public class AuthController {
                     "Format d'authentification invalide : utilisez « Authorization: Bearer <jeton> ».");
         }
         return authorization.substring(BEARER_PREFIX.length()).trim();
+    }
+
+    private String extractOptionalBearerToken(String authorization) {
+        if (authorization == null || authorization.isBlank()) {
+            return null;
+        }
+        if (!authorization.regionMatches(true, 0, BEARER_PREFIX, 0, BEARER_PREFIX.length())) {
+            return null;
+        }
+        String token = authorization.substring(BEARER_PREFIX.length()).trim();
+        return token.isEmpty() ? null : token;
     }
 }

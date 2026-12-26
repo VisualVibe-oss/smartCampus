@@ -158,7 +158,19 @@ chmod 600 /run/secrets/jwt-private.pem
 | `POST /api/auth/login` | Origin + CSRF | JSON `{ email, password }` | `200 OK` `LoginResponse` (`token` = JWT RS256, `tokenType: "Bearer"`, `expiresAt`, `user`) + `Set-Cookie: sc_refresh_token` (`HttpOnly`) |
 | `GET /api/auth/me` | Bearer JWT RS256 + `sid` actif | `Authorization: Bearer <jwt>` | `200 OK` `UserResponse` |
 | `POST /api/auth/refresh` | Origin + CSRF + Cookie `sc_refresh_token` | Aucun corps requis (fonctionne après expiration du JWT) | `200 OK` `LoginResponse` (nouveau JWT avec nouveau `jti`) + `Set-Cookie: sc_refresh_token` (génération N+1) ; `401` + suppression du cookie si invalide/expiré/rejoué |
-| `POST /api/auth/logout` | Origin + CSRF + (Bearer JWT valide **ou** Cookie `sc_refresh_token` valide) | Optionnel `Authorization: Bearer <jwt>` + cookie | `204 No Content` + suppression du cookie (`Max-Age=0`) ; `401` si aucun jeton reconnaissable |
+| `POST /api/auth/logout` | Origin + CSRF + (Bearer JWT valide **ou** Cookie `sc_refresh_token` valide) | Optionnel `Authorization: Bearer <jwt>` + cookie | `204 No Content` + suppression du cookie (`Max-Age=0`) ; `401` si aucun jeton valide |
+
+### Règles de déconnexion et d'isolation des sessions (`POST /api/auth/logout`)
+
+| Cas | Comportement garanti |
+| --- | --- |
+| JWT valide (avec ou sans cookie de la même session) | Révoque immédiatement `sid` et sa famille, efface le cookie (`Max-Age=0`), retourne `204`. |
+| JWT expiré + Refresh Token valide de la **même session** | Révoque `sid` et sa famille, efface le cookie (`Max-Age=0`), retourne `204`. |
+| Refresh Token **expiré** ou déjà révoqué (sans JWT valide) | Rejette en `401 Unauthorized` et efface le cookie obsolète (`Max-Age=0`). |
+| Refresh Token **déjà consommé** (sans JWT valide) | Détecte le rejeu (`REFRESH_TOKEN_REUSE_DETECTED`), révoque toute la famille de manière persistante (`noRollbackFor`), efface le cookie et retourne `401`. |
+| JWT valide (`sidA`) + cookie d'une **autre session** (`sidB`) | Révoque **uniquement `sidA`**, préserve strictement `sidB` et ne supprime pas le cookie de `sidB`, journalise `SESSION_LOGOUT_COOKIE_MISMATCH`, retourne `204`. |
+| JWT expiré (`sidA`) + cookie d'une **autre session** (`sidB`) | Rejette en `401`, ne révoque pas `sidB` et ne supprime pas son cookie (préservation stricte de l'isolation). |
+| Plusieurs sessions indépendantes d'un même utilisateur | La déconnexion d'une session n'affecte jamais les autres sessions actives du compte. |
 
 ### Claims obligatoires du JWT RS256
 - En-tête JWS : `alg=RS256`, `typ=JWT`, `kid=<key-id>`

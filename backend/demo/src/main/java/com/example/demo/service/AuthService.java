@@ -34,6 +34,7 @@ import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import org.slf4j.Logger;
@@ -73,6 +74,20 @@ public class AuthService {
         public String toString() {
             return "AuthLoginOutcome[hasRefreshCookie=" + hasRefreshCookie()
                     + ", refreshExpiresAt=" + refreshExpiresAt + "]";
+        }
+    }
+
+    public record LogoutOutcome(boolean clearRefreshCookie) {
+    }
+
+    /**
+     * Signal interne (mappé en HTTP 401 par {@code GlobalExceptionHandler}) indiquant que le
+     * cookie Refresh Token présent appartient à une session différente de celle du JWT expiré :
+     * le contrôleur ne doit donc pas effacer le cookie de cette autre session indépendante.
+     */
+    public static class SessionMismatchLogoutException extends UnauthorizedException {
+        public SessionMismatchLogoutException(String message) {
+            super(message);
         }
     }
 
@@ -273,29 +288,65 @@ public class AuthService {
     }
 
     /**
-     * Déconnexion immédiate en mode JWT (SC-189) :
-     * révoque la session courante et sa famille de Refresh Tokens, que le client fournisse
-     * un Access Token JWT valide ou (si l'Access Token est expiré) un cookie Refresh Token valide.
+     * Déconnexion immédiate en mode JWT (SC-189) avec isolation stricte entre sessions :
+     * <ul>
+     *   <li>JWT valide : révoque immédiatement sa session ({@code sid}) ; si un cookie Refresh Token
+     *       appartenant à une <em>autre</em> session est présent, cette autre session et son cookie
+     *       sont strictement préservés.</li>
+     *   <li>JWT expiré + cookie d'une autre session : rejette en 401 sans toucher à l'autre session
+     *       ni effacer son cookie.</li>
+     *   <li>JWT expiré (ou absent) + Refresh Token valide de la même session : révoque la session
+     *       et efface le cookie.</li>
+     *   <li>Refresh Token expiré, révoqué ou inconnu (sans JWT valide) : rejette en 401 et efface
+     *       le cookie obsolète.</li>
+     *   <li>Refresh Token déjà consommé (sans JWT valide) : détecte le rejeu, révoque toute la
+     *       famille de manière persistante ({@code noRollbackFor = RefreshTokenReuseException.class})
+     *       et rejette en 401.</li>
+     * </ul>
      */
-    @Transactional
-    public void logoutJwtSession(ValidatedAccessToken validatedAccessToken, String rawRefreshToken) {
+    @Transactional(noRollbackFor = RefreshTokenReuseException.class)
+    public LogoutOutcome logoutJwtSession(
+            ValidatedAccessToken validatedAccessToken,
+            String rawBearerToken,
+            String rawRefreshToken) {
         if (!jwtProperties.enabled()) {
             throw new UnauthorizedException(INVALID_SESSION);
         }
+
+        Optional<UUID> cookieSessionId = refreshTokenPersistenceService.findSessionIdByRefreshToken(rawRefreshToken);
+
         if (validatedAccessToken != null) {
-            refreshTokenPersistenceService.revokeSession(validatedAccessToken.sessionId());
-            SECURITY_LOGGER.info("SECURITY_EVENT event=SESSION_LOGOUT mode=ACCESS_TOKEN sessionId={}",
-                    validatedAccessToken.sessionId());
-            return;
-        }
-        if (rawRefreshToken != null && !rawRefreshToken.isBlank()) {
-            boolean revoked = refreshTokenPersistenceService.revokeSessionByRefreshToken(rawRefreshToken);
-            if (revoked) {
-                SECURITY_LOGGER.info("SECURITY_EVENT event=SESSION_LOGOUT mode=REFRESH_COOKIE");
-                return;
+            UUID jwtSessionId = validatedAccessToken.sessionId();
+            refreshTokenPersistenceService.revokeSession(jwtSessionId);
+            if (cookieSessionId.isPresent() && !cookieSessionId.get().equals(jwtSessionId)) {
+                SECURITY_LOGGER.warn(
+                        "SECURITY_EVENT event=SESSION_LOGOUT_COOKIE_MISMATCH mode=ACCESS_TOKEN sessionId={}",
+                        jwtSessionId);
+                return new LogoutOutcome(false);
             }
-            throw new UnauthorizedException(INVALID_SESSION);
+            SECURITY_LOGGER.info("SECURITY_EVENT event=SESSION_LOGOUT mode=ACCESS_TOKEN sessionId={}",
+                    jwtSessionId);
+            return new LogoutOutcome(true);
         }
+
+        Optional<UUID> expiredOrRevokedJwtSessionId =
+                jwtTokenService.extractSessionIdFromSignatureVerifiedJwt(rawBearerToken);
+        if (expiredOrRevokedJwtSessionId.isPresent()
+                && cookieSessionId.isPresent()
+                && !cookieSessionId.get().equals(expiredOrRevokedJwtSessionId.get())) {
+            SECURITY_LOGGER.warn(
+                    "SECURITY_EVENT event=SESSION_LOGOUT_COOKIE_MISMATCH mode=EXPIRED_ACCESS_TOKEN sessionId={}",
+                    expiredOrRevokedJwtSessionId.get());
+            throw new SessionMismatchLogoutException(INVALID_SESSION);
+        }
+
+        if (rawRefreshToken != null && !rawRefreshToken.isBlank()) {
+            UUID revokedSessionId = refreshTokenPersistenceService.revokeSessionByRefreshToken(rawRefreshToken);
+            SECURITY_LOGGER.info("SECURITY_EVENT event=SESSION_LOGOUT mode=REFRESH_COOKIE sessionId={}",
+                    revokedSessionId);
+            return new LogoutOutcome(true);
+        }
+
         throw new UnauthorizedException(SESSION_REQUIRED);
     }
 

@@ -16,4 +16,9 @@ public record LoginRequest(
         // La validation @Email s'applique apres cette normalisation.
         email = email == null ? null : email.trim();
     }
+
+    @Override
+    public String toString() {
+        return "LoginRequest[email=" + email + ", password=<redacted>]";
+    }
 }

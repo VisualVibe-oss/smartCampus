@@ -15,4 +15,13 @@ public record UserUpdateRequest(
         @Size(max = 150, message = "Le nom complet ne doit pas dépasser 150 caractères.") String fullName,
         @NotNull(message = "Le rôle est obligatoire.") Role role,
         Boolean active) {
+
+    @Override
+    public String toString() {
+        return "UserUpdateRequest[email=" + email
+                + ", password=<redacted>"
+                + ", fullName=" + fullName
+                + ", role=" + role
+                + ", active=" + active + "]";
+    }
 }
