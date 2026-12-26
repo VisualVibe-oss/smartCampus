@@ -23,6 +23,9 @@ public interface RoomRepository extends JpaRepository<Room, UUID>, JpaSpecificat
     @EntityGraph(attributePaths = "equipment")
     List<Room> findAll(Specification<Room> spec, Sort sort);
 
+    @EntityGraph(attributePaths = "equipment")
+    Optional<Room> findWithEquipmentById(UUID id);
+
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select r from Room r where r.id = :id")
     Optional<Room> findByIdForUpdate(@Param("id") UUID id);

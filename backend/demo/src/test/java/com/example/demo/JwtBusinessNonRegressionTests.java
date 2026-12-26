@@ -176,6 +176,23 @@ class JwtBusinessNonRegressionTests {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$", hasSize(0)));
 
+        // Fiche salle enrichie + disponibilité 168 h sous authentification JWT RS256 (SC-25)
+        mvc.perform(get("/api/rooms/{id}", roomId).header(HttpHeaders.AUTHORIZATION, staffBearer))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value(roomId))
+                .andExpect(jsonPath("$.equipments[0].id").value(eqId))
+                .andExpect(jsonPath("$.equipments[0].name").value("Projecteur 4K"));
+
+        Instant availStart = Instant.now().plus(5, ChronoUnit.DAYS).truncatedTo(ChronoUnit.SECONDS);
+        mvc.perform(get("/api/rooms/{id}/availability", roomId)
+                        .param("startAt", availStart.toString())
+                        .header(HttpHeaders.AUTHORIZATION, student1Bearer))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.roomId").value(roomId))
+                .andExpect(jsonPath("$.available").value(true))
+                .andExpect(jsonPath("$.status").value("AVAILABLE"))
+                .andExpect(jsonPath("$.endAt").value(availStart.plus(168, ChronoUnit.HOURS).toString()));
+
         // Administration utilisateurs : réservée à ADMIN
         mvc.perform(get("/api/users").header(HttpHeaders.AUTHORIZATION, student1Bearer))
                 .andExpect(status().isForbidden());

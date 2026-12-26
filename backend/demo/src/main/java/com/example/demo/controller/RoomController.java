@@ -1,9 +1,11 @@
 package com.example.demo.controller;
 
+import com.example.demo.dto.RoomAvailabilityResponse;
 import com.example.demo.dto.RoomCatalogueResponse;
 import com.example.demo.dto.RoomRequest;
 import com.example.demo.dto.RoomResponse;
 import com.example.demo.dto.RoomSearchCriteria;
+import com.example.demo.service.RoomAvailabilityService;
 import com.example.demo.service.RoomService;
 import jakarta.validation.Valid;
 import java.net.URI;
@@ -24,9 +26,11 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping("/api/rooms")
 public class RoomController {
     private final RoomService service;
+    private final RoomAvailabilityService availabilityService;
 
-    public RoomController(RoomService service) {
+    public RoomController(RoomService service, RoomAvailabilityService availabilityService) {
         this.service = service;
+        this.availabilityService = availabilityService;
     }
 
     @GetMapping
@@ -42,6 +46,13 @@ public class RoomController {
     @GetMapping("/{id}")
     public RoomResponse findById(@PathVariable UUID id) {
         return service.findById(id);
+    }
+
+    @GetMapping("/{id}/availability")
+    public RoomAvailabilityResponse checkAvailability(
+            @PathVariable UUID id,
+            @RequestParam(name = "startAt") String startAt) {
+        return availabilityService.checkAvailability(id, startAt);
     }
 
     @PostMapping

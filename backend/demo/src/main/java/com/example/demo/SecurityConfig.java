@@ -169,8 +169,10 @@ public class SecurityConfig {
                 auth.requestMatchers(HttpMethod.DELETE, "/api/users/{id}").hasRole("ADMIN");
 
                 // Salles : lecture authentifiée, mutations réservées à ADMIN
-                auth.requestMatchers(HttpMethod.GET, "/api/rooms", "/api/rooms/{id}").authenticated();
-                auth.requestMatchers(HttpMethod.HEAD, "/api/rooms", "/api/rooms/{id}").authenticated();
+                auth.requestMatchers(HttpMethod.GET, "/api/rooms", "/api/rooms/{id}", "/api/rooms/{id}/availability")
+                        .authenticated();
+                auth.requestMatchers(HttpMethod.HEAD, "/api/rooms", "/api/rooms/{id}", "/api/rooms/{id}/availability")
+                        .authenticated();
                 auth.requestMatchers(HttpMethod.POST, "/api/rooms").hasRole("ADMIN");
                 auth.requestMatchers(HttpMethod.PUT, "/api/rooms/{id}").hasRole("ADMIN");
                 auth.requestMatchers(HttpMethod.DELETE, "/api/rooms/{id}").hasRole("ADMIN");

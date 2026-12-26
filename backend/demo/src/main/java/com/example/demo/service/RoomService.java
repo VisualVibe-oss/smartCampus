@@ -57,7 +57,9 @@ public class RoomService {
     }
 
     public RoomResponse findById(UUID id) {
-        return toResponse(findRoom(id));
+        Room room = roomRepository.findWithEquipmentById(id)
+                .orElseThrow(() -> new ResourceNotFoundException("Salle introuvable : " + id));
+        return toResponse(room);
     }
 
     @Transactional
@@ -132,7 +134,8 @@ public class RoomService {
         for (Equipment equipment : room.getEquipment()) {
             equipmentIds.add(equipment.getId());
         }
+        List<EquipmentSummary> equipments = sortedEquipmentSummaries(room.getEquipment());
         return new RoomResponse(room.getId(), room.getCode(), room.getName(), room.getBuilding(),
-                room.getCapacity(), room.isActive(), equipmentIds);
+                room.getCapacity(), room.isActive(), equipmentIds, equipments);
     }
 }
