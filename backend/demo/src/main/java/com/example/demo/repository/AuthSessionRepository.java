@@ -84,4 +84,7 @@ public interface AuthSessionRepository extends JpaRepository<AuthSession, Long> 
     long deleteByExpiresAtBefore(Instant cutoff);
 
     long deleteBySessionTypeAndExpiresAtBefore(AuthSessionType sessionType, Instant cutoff);
+
+    long deleteByUser_IdAndSessionTypeAndExpiresAtBefore(
+            UUID userId, AuthSessionType sessionType, Instant cutoff);
 }

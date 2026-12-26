@@ -16,6 +16,7 @@ import com.example.demo.service.LoginAttemptService;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -98,7 +99,7 @@ public class RefreshTokenPersistenceService {
         Objects.requireNonNull(user.getId(), "user must be persisted");
         validateDurations(refreshTokenTtl, familyMaxTtl);
 
-        Instant now = Instant.now(clock);
+        Instant now = Instant.now(clock).truncatedTo(ChronoUnit.MICROS);
         Instant familyExpiresAt = now.plus(familyMaxTtl);
         Instant tokenExpiresAt = clampExpiry(now.plus(refreshTokenTtl), familyExpiresAt);
 
@@ -180,7 +181,7 @@ public class RefreshTokenPersistenceService {
         RefreshToken currentToken = refreshTokenRepository.findByIdForUpdate(tokenId)
                 .orElseThrow(() -> new UnauthorizedException(INVALID_REFRESH_TOKEN));
 
-        Instant now = Instant.now(clock);
+        Instant now = Instant.now(clock).truncatedTo(ChronoUnit.MICROS);
 
         // Rejeu / réutilisation d'un token déjà consommé ou révoqué -> révocation persistante de toute la famille.
         if (currentToken.isConsumed() || currentToken.isRevoked()) {
@@ -261,11 +262,11 @@ public class RefreshTokenPersistenceService {
         AuthSession session = lockedSession.get();
         Optional<RefreshTokenFamily> lockedFamily = familyRepository.findBySessionIdForUpdate(sessionId);
         // Mesure l'horloge APRES acquisition des verrous pessimistes pour garantir revoked_at >= created_at.
-        Instant now = Instant.now(clock);
+        Instant now = Instant.now(clock).truncatedTo(ChronoUnit.MICROS);
         if (lockedFamily.isPresent()) {
             revokeLockedSessionAndFamily(session, lockedFamily.get(), now);
         } else {
-            session.revoke(now);
+            session.revoke(clampNotBefore(now, session.getCreatedAt()));
             authSessionRepository.saveAndFlush(session);
         }
     }
@@ -292,30 +293,33 @@ public class RefreshTokenPersistenceService {
 
     /**
      * Révoque toutes les sessions actives (JWT et opaques), familles et Refresh Tokens d'un utilisateur
-     * dans l'ordre canonique des verrous ({@code auth_sessions -> refresh_token_families -> refresh_tokens}).
-     * Lorsqu'appelée depuis {@code UserService.update}, le verrou niveau 1 ({@code users}) est déjà détenu.
+     * dans l'ordre canonique des verrous ({@code users -> auth_sessions -> refresh_token_families -> refresh_tokens}).
+     * Acquiert systématiquement le verrou niveau 1 ({@code users}) afin de sérialiser strictement toute
+     * révocation globale avec les créations de sessions concurrentes dans {@code AuthService.loginWithSession}.
      */
     @Transactional
     public void revokeAllForUser(UUID userId) {
         Objects.requireNonNull(userId, "userId is required");
 
+        // Verrou niveau 1 : users (réentrant dans PostgreSQL si déjà détenu par UserService.update/delete).
+        userRepository.findByIdForUpdate(userId);
         // Verrou niveau 2 : auth_sessions actives triées par id ASC
         List<AuthSession> activeSessions = authSessionRepository.findActiveByUserIdForUpdateOrdered(userId);
         // Verrou niveau 3 : refresh_token_families actives triées par id ASC
         List<RefreshTokenFamily> activeFamilies = familyRepository.findActiveByUserIdForUpdateOrdered(userId);
 
-        // Mesure l'horloge APRES acquisition des verrous niveaux 2 et 3 pour garantir revoked_at >= created_at.
-        Instant now = Instant.now(clock);
+        // Mesure l'horloge APRES acquisition des verrous niveaux 1, 2 et 3 pour garantir revoked_at >= created_at.
+        Instant now = Instant.now(clock).truncatedTo(ChronoUnit.MICROS);
 
         for (AuthSession session : activeSessions) {
-            session.revoke(now);
+            session.revoke(clampNotBefore(now, session.getCreatedAt()));
         }
         if (!activeSessions.isEmpty()) {
             authSessionRepository.saveAllAndFlush(activeSessions);
         }
 
         for (RefreshTokenFamily family : activeFamilies) {
-            family.revoke(now);
+            family.revoke(clampNotBefore(now, family.getCreatedAt()));
         }
         if (!activeFamilies.isEmpty()) {
             familyRepository.saveAllAndFlush(activeFamilies);
@@ -338,13 +342,22 @@ public class RefreshTokenPersistenceService {
     }
 
     private void revokeLockedSessionAndFamily(AuthSession session, RefreshTokenFamily family, Instant now) {
-        session.revoke(now);
+        Instant sessionRevokedAt = clampNotBefore(now, session.getCreatedAt());
+        session.revoke(sessionRevokedAt);
         authSessionRepository.saveAndFlush(session);
 
-        family.revoke(now);
+        Instant familyRevokedAt = clampNotBefore(now, family.getCreatedAt());
+        family.revoke(familyRevokedAt);
         familyRepository.saveAndFlush(family);
 
-        refreshTokenRepository.revokeActiveFamily(family.getId(), now);
+        refreshTokenRepository.revokeActiveFamily(family.getId(), familyRevokedAt);
+    }
+
+    private static Instant clampNotBefore(Instant candidate, Instant lowerBound) {
+        if (lowerBound != null && candidate.isBefore(lowerBound)) {
+            return lowerBound;
+        }
+        return candidate;
     }
 
     private static Instant clampExpiry(Instant candidate, Instant familyExpiresAt) {

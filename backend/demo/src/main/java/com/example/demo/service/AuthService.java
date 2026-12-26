@@ -12,18 +12,22 @@ import com.example.demo.exception.RefreshTokenReuseException;
 import com.example.demo.exception.UnauthorizedException;
 import com.example.demo.repository.AuthSessionRepository;
 import com.example.demo.repository.UserRepository;
+import com.example.demo.repository.UserRepository.UserLoginCandidate;
 import com.example.demo.security.jwt.IssuedAccessToken;
 import com.example.demo.security.jwt.JwtTokenService;
 import com.example.demo.security.jwt.ValidatedAccessToken;
 import com.example.demo.security.refresh.IssuedRefreshTokenSession;
 import com.example.demo.security.refresh.RefreshTokenPersistenceService;
 import com.example.demo.security.refresh.RefreshTokenPersistenceService.RotatedRefreshToken;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.LockModeType;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HexFormat;
@@ -31,16 +35,18 @@ import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 @Service
-@Transactional(readOnly = true)
 public class AuthService {
 
     static final String INVALID_CREDENTIALS = "Adresse e-mail ou mot de passe incorrect.";
@@ -77,6 +83,8 @@ public class AuthService {
     private final RefreshTokenPersistenceService refreshTokenPersistenceService;
     private final JwtProperties jwtProperties;
     private final JwtTokenService jwtTokenService;
+    private final TransactionTemplate writeTransactionTemplate;
+    private final EntityManager entityManager;
     private final Duration sessionTtl;
     private final Set<String> institutionalDomains;
     private final SecureRandom secureRandom = new SecureRandom();
@@ -89,6 +97,8 @@ public class AuthService {
             RefreshTokenPersistenceService refreshTokenPersistenceService,
             JwtProperties jwtProperties,
             ObjectProvider<JwtTokenService> jwtTokenServiceProvider,
+            PlatformTransactionManager transactionManager,
+            EntityManager entityManager,
             @Value("${smartcampus.auth.session-ttl:PT8H}") Duration sessionTtl,
             @Value("${smartcampus.auth.institutional-domains:}") String institutionalDomains) {
         this.userRepository = userRepository;
@@ -98,6 +108,9 @@ public class AuthService {
         this.refreshTokenPersistenceService = refreshTokenPersistenceService;
         this.jwtProperties = Objects.requireNonNull(jwtProperties, "jwtProperties is required");
         this.jwtTokenService = jwtTokenServiceProvider.getIfAvailable();
+        this.writeTransactionTemplate = new TransactionTemplate(
+                Objects.requireNonNull(transactionManager, "transactionManager is required"));
+        this.entityManager = Objects.requireNonNull(entityManager, "entityManager is required");
         this.sessionTtl = sessionTtl;
         this.institutionalDomains = parseDomains(institutionalDomains);
         if (this.jwtProperties.enabled() && this.jwtTokenService == null) {
@@ -106,63 +119,102 @@ public class AuthService {
         }
     }
 
-    @Transactional
     public LoginResponse login(LoginRequest request) {
         return loginWithSession(request).response();
     }
 
-    @Transactional
+    /**
+     * Authentification en deux phases garantissant la cohérence transactionnelle avec les mutations
+     * concurrentes du compte ({@code UserService.update} / {@code revokeAllForUser}) sans jamais
+     * détenir de verrou SQL ni de transaction d'écriture pendant le calcul BCrypt coûteux :
+     * <ol>
+     *   <li>Phase 1 (sans verrou, projection scalaire sans cache L1) : vérification BCrypt du mot de passe.</li>
+     *   <li>Phase 2 (transaction courte, verrou niveau 1 {@code users} via {@code FOR UPDATE}) :
+     *       relecture fraîche de l'état verrouillé ({@code active}, {@code passwordHash}, {@code email}, {@code role})
+     *       puis création atomique de la session (JWT RS256 ou opaque historique).</li>
+     * </ol>
+     */
     public AuthLoginOutcome loginWithSession(LoginRequest request) {
         String normalizedEmail = loginAttemptService.normalizeIdentifier(request.email());
         checkInstitutionalDomain(normalizedEmail);
 
-        User user = userRepository.findByEmailIgnoreCase(normalizedEmail).orElse(null);
-        if (user == null
+        // Phase 1 : projection scalaire sans verrou (aucune entité User mise en cache L1 Hibernate) + BCrypt hors verrou.
+        UserLoginCandidate candidate = userRepository.findLoginCandidateByEmailIgnoreCase(normalizedEmail).orElse(null);
+        if (candidate == null
                 || request.password().getBytes(StandardCharsets.UTF_8).length > 72
-                || !passwordEncoder.matches(request.password(), user.getPasswordHash())) {
+                || !passwordEncoder.matches(request.password(), candidate.getPasswordHash())) {
             loginAttemptService.recordFailure(normalizedEmail, LoginAttemptService.FailureReason.INVALID_CREDENTIALS);
             throw new UnauthorizedException(INVALID_CREDENTIALS);
         }
 
-        if (!user.isActive()) {
+        if (!candidate.isActive()) {
             loginAttemptService.recordFailure(normalizedEmail, LoginAttemptService.FailureReason.ACCOUNT_DISABLED);
             throw new ForbiddenException(DISABLED_ACCOUNT);
         }
 
-        if (jwtProperties.enabled()) {
-            // Persistance de la session JWT, famille, Refresh Token initial et émission du JWT dans une même transaction.
-            IssuedRefreshTokenSession refreshSession = refreshTokenPersistenceService.issueSessionAndFamily(user);
-            IssuedAccessToken accessToken = jwtTokenService.issueAccessToken(user, refreshSession.sessionId());
+        UUID candidateId = candidate.getId();
+        String verifiedPasswordHash = candidate.getPasswordHash();
+
+        // Phase 2 : transaction d'écriture courte avec verrou pessimiste niveau 1 (users -> ...).
+        return writeTransactionTemplate.execute(status -> {
+            User user = lockAndLoadFreshUser(candidateId);
+            if (user == null
+                    || !Objects.equals(verifiedPasswordHash, user.getPasswordHash())
+                    || !user.getEmail().trim().equalsIgnoreCase(normalizedEmail)) {
+                loginAttemptService.recordFailure(normalizedEmail, LoginAttemptService.FailureReason.INVALID_CREDENTIALS);
+                throw new UnauthorizedException(INVALID_CREDENTIALS);
+            }
+
+            if (!user.isActive()) {
+                loginAttemptService.recordFailure(normalizedEmail, LoginAttemptService.FailureReason.ACCOUNT_DISABLED);
+                throw new ForbiddenException(DISABLED_ACCOUNT);
+            }
+
+            if (jwtProperties.enabled()) {
+                // Persistance de la session JWT, famille, Refresh Token initial et émission du JWT dans une même transaction.
+                IssuedRefreshTokenSession refreshSession = refreshTokenPersistenceService.issueSessionAndFamily(user);
+                IssuedAccessToken accessToken = jwtTokenService.issueAccessToken(user, refreshSession.sessionId());
+                loginAttemptService.recordSuccess(normalizedEmail);
+
+                LoginResponse response = new LoginResponse(
+                        accessToken.tokenValue(),
+                        "Bearer",
+                        accessToken.expiresAt(),
+                        toResponse(user));
+                return new AuthLoginOutcome(
+                        response,
+                        refreshSession.rawRefreshToken(),
+                        refreshSession.expiresAt(),
+                        refreshSession.createdAt());
+            }
+
+            Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+            sessionRepository.deleteByUser_IdAndSessionTypeAndExpiresAtBefore(
+                    user.getId(), AuthSessionType.OPAQUE, now);
+
+            String token = generateToken();
+            AuthSession session = new AuthSession();
+            session.setSessionType(AuthSessionType.OPAQUE);
+            session.setTokenHash(hashToken(token));
+            session.setUser(user);
+            session.setCreatedAt(now);
+            session.setExpiresAt(now.plus(sessionTtl));
+            sessionRepository.saveAndFlush(session);
+
             loginAttemptService.recordSuccess(normalizedEmail);
 
-            LoginResponse response = new LoginResponse(
-                    accessToken.tokenValue(),
-                    "Bearer",
-                    accessToken.expiresAt(),
-                    toResponse(user));
-            return new AuthLoginOutcome(
-                    response,
-                    refreshSession.rawRefreshToken(),
-                    refreshSession.expiresAt(),
-                    refreshSession.createdAt());
+            LoginResponse response = new LoginResponse(token, "Bearer", session.getExpiresAt(), toResponse(user));
+            return new AuthLoginOutcome(response, null, null, now);
+        });
+    }
+
+    private User lockAndLoadFreshUser(UUID userId) {
+        User locked = userRepository.findByIdForUpdate(userId).orElse(null);
+        if (locked != null && entityManager.contains(locked)) {
+            // Défense contre le cache L1 Hibernate si une transaction englobante avait déjà chargé l'entité.
+            entityManager.refresh(locked, LockModeType.PESSIMISTIC_WRITE);
         }
-
-        Instant now = Instant.now();
-        sessionRepository.deleteBySessionTypeAndExpiresAtBefore(AuthSessionType.OPAQUE, now);
-
-        String token = generateToken();
-        AuthSession session = new AuthSession();
-        session.setSessionType(AuthSessionType.OPAQUE);
-        session.setTokenHash(hashToken(token));
-        session.setUser(user);
-        session.setCreatedAt(now);
-        session.setExpiresAt(now.plus(sessionTtl));
-        sessionRepository.saveAndFlush(session);
-
-        loginAttemptService.recordSuccess(normalizedEmail);
-
-        LoginResponse response = new LoginResponse(token, "Bearer", session.getExpiresAt(), toResponse(user));
-        return new AuthLoginOutcome(response, null, null, now);
+        return locked;
     }
 
     /**
@@ -195,6 +247,7 @@ public class AuthService {
                 rotated.session().createdAt());
     }
 
+    @Transactional(readOnly = true)
     public UserResponse currentUser(String bearerToken) {
         AuthSession session = findActiveSession(bearerToken);
         return toResponse(session.getUser());
@@ -207,6 +260,7 @@ public class AuthService {
         return toResponse(user);
     }
 
+    @Transactional(readOnly = true)
     public User authenticateBearerToken(String bearerToken) {
         return findActiveSession(bearerToken).getUser();
     }

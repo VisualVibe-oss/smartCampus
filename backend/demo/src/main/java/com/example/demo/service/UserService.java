@@ -89,6 +89,14 @@ public class UserService {
      */
     @Transactional
     public UserResponse update(UUID id, UserUpdateRequest request) {
+        if (!userRepository.existsById(id)) {
+            throw new ResourceNotFoundException("Utilisateur introuvable : " + id);
+        }
+
+        boolean passwordChanged = request.password() != null;
+        // Calcul BCrypt effectué avant acquisition du verrou pessimiste afin de minimiser la durée de détention du verrou SQL.
+        String encodedPassword = passwordChanged ? hashPassword(request.password()) : null;
+
         // Verrou niveau 1 de l'ordre canonique : users -> auth_sessions -> refresh_token_families -> refresh_tokens.
         User user = userRepository.findByIdForUpdate(id)
                 .orElseThrow(() -> new ResourceNotFoundException("Utilisateur introuvable : " + id));
@@ -99,7 +107,6 @@ public class UserService {
         }
 
         Role previousRole = user.getRole();
-        boolean passwordChanged = request.password() != null;
 
         user.setEmail(email);
         user.setFullName(request.fullName().trim());
@@ -108,7 +115,7 @@ public class UserService {
             user.setActive(request.active());
         }
         if (passwordChanged) {
-            user.setPasswordHash(hashPassword(request.password()));
+            user.setPasswordHash(encodedPassword);
         }
         User saved = userRepository.saveAndFlush(user);
 

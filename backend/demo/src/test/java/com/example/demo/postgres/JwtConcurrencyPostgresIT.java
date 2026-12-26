@@ -1,6 +1,8 @@
 package com.example.demo.postgres;
 
 import com.example.demo.security.cleanup.AuthCleanupService;
+import com.example.demo.security.refresh.RefreshTokenPersistenceService;
+import com.jayway.jsonpath.JsonPath;
 import com.nimbusds.jwt.SignedJWT;
 import jakarta.servlet.http.Cookie;
 import java.util.List;
@@ -34,6 +36,9 @@ class JwtConcurrencyPostgresIT extends AbstractJwtPostgresIT {
 
     @Autowired
     private AuthCleanupService cleanupService;
+
+    @Autowired
+    private RefreshTokenPersistenceService refreshTokenPersistenceService;
 
     @RepeatedTest(3)
     void concurrentRefreshWithSameTokenAllowsSingleRotationRejectsReplayAndRevokesFamily() throws Exception {
@@ -261,6 +266,218 @@ class JwtConcurrencyPostgresIT extends AbstractJwtPostgresIT {
         assertThat(summary.expiredJwtSessionsDeleted()).isEqualTo(1);
         assertThat(jdbc.queryForObject("SELECT count(*) FROM refresh_token_families", Integer.class)).isEqualTo(1);
         assertThat(jdbc.queryForObject("SELECT count(*) FROM refresh_tokens", Integer.class)).isEqualTo(2);
+    }
+
+    @RepeatedTest(3)
+    void concurrentLoginAndPasswordChangeNeverLeavesUsableSessionForOldCredentials() throws Exception {
+        fixtures.loginUser("race.login.admin1@univ.test", "ADMIN", PASSWORD);
+        UUID userId = fixtures.loginUser("race.login.pwd@univ.test", "STUDENT", PASSWORD);
+        JwtSessionTokens adminTokens = jwtLogin("race.login.admin1@univ.test", PASSWORD);
+        CsrfTokens csrf = fetchCsrf();
+
+        List<MvcResult> results = runConcurrently(
+                () -> mvc.perform(post("/api/auth/login")
+                                .header(HttpHeaders.ORIGIN, ALLOWED_ORIGIN)
+                                .cookie(csrf.cookie())
+                                .header(CSRF_HEADER, csrf.token())
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content("""
+                                        {"email":"race.login.pwd@univ.test","password":"%s"}
+                                        """.formatted(PASSWORD)))
+                        .andReturn(),
+                () -> mvc.perform(put("/api/users/{id}", userId)
+                                .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminTokens.accessToken())
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content("""
+                                        {"email":"race.login.pwd@univ.test","fullName":"User","role":"STUDENT","active":true,"password":"BrandNewPassword999!"}
+                                        """))
+                        .andReturn());
+
+        int loginStatus = results.get(0).getResponse().getStatus();
+        int updateStatus = results.get(1).getResponse().getStatus();
+        assertThat(loginStatus).isIn(200, 401);
+        assertThat(updateStatus).isEqualTo(200);
+
+        // Quelle que soit l'ordre d'exécution, aucune session créée avec l'ancien mot de passe ne reste active.
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM auth_sessions WHERE user_id = ? AND revoked_at IS NULL",
+                Integer.class, userId)).isZero();
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM refresh_tokens WHERE user_id = ? AND revoked_at IS NULL",
+                Integer.class, userId)).isZero();
+
+        if (loginStatus == 200) {
+            JwtSessionTokens issued = extractSessionTokens(results.get(0));
+            mvc.perform(get("/api/auth/me")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + issued.accessToken()))
+                    .andExpect(status().isUnauthorized());
+            CsrfTokens postCsrf = fetchCsrf();
+            mvc.perform(post("/api/auth/refresh")
+                            .header(HttpHeaders.ORIGIN, ALLOWED_ORIGIN)
+                            .cookie(postCsrf.cookie(), new Cookie(REFRESH_COOKIE, issued.refreshToken()))
+                            .header(CSRF_HEADER, postCsrf.token()))
+                    .andExpect(status().isUnauthorized());
+        }
+    }
+
+    @RepeatedTest(3)
+    void concurrentLoginAndDeactivationNeverLeavesUsableSessionEvenAfterReactivation() throws Exception {
+        fixtures.loginUser("race.login.admin2@univ.test", "ADMIN", PASSWORD);
+        UUID userId = fixtures.loginUser("race.login.disable@univ.test", "STUDENT", PASSWORD);
+        JwtSessionTokens adminTokens = jwtLogin("race.login.admin2@univ.test", PASSWORD);
+        CsrfTokens csrf = fetchCsrf();
+
+        List<MvcResult> results = runConcurrently(
+                () -> mvc.perform(post("/api/auth/login")
+                                .header(HttpHeaders.ORIGIN, ALLOWED_ORIGIN)
+                                .cookie(csrf.cookie())
+                                .header(CSRF_HEADER, csrf.token())
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content("""
+                                        {"email":"race.login.disable@univ.test","password":"%s"}
+                                        """.formatted(PASSWORD)))
+                        .andReturn(),
+                () -> mvc.perform(put("/api/users/{id}", userId)
+                                .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminTokens.accessToken())
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content("""
+                                        {"email":"race.login.disable@univ.test","fullName":"User","role":"STUDENT","active":false}
+                                        """))
+                        .andReturn());
+
+        int loginStatus = results.get(0).getResponse().getStatus();
+        int disableStatus = results.get(1).getResponse().getStatus();
+        assertThat(loginStatus).isIn(200, 403);
+        assertThat(disableStatus).isEqualTo(200);
+
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM auth_sessions WHERE user_id = ? AND revoked_at IS NULL",
+                Integer.class, userId)).isZero();
+
+        // Réactivation : ne doit JAMAIS restaurer une session issue de la course avant/pendant désactivation.
+        mvc.perform(put("/api/users/{id}", userId)
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminTokens.accessToken())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"email":"race.login.disable@univ.test","fullName":"User","role":"STUDENT","active":true}
+                                """))
+                .andExpect(status().isOk());
+
+        if (loginStatus == 200) {
+            JwtSessionTokens issued = extractSessionTokens(results.get(0));
+            mvc.perform(get("/api/auth/me")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + issued.accessToken()))
+                    .andExpect(status().isUnauthorized());
+            CsrfTokens postCsrf = fetchCsrf();
+            mvc.perform(post("/api/auth/refresh")
+                            .header(HttpHeaders.ORIGIN, ALLOWED_ORIGIN)
+                            .cookie(postCsrf.cookie(), new Cookie(REFRESH_COOKIE, issued.refreshToken()))
+                            .header(CSRF_HEADER, postCsrf.token()))
+                    .andExpect(status().isUnauthorized());
+        }
+    }
+
+    @RepeatedTest(3)
+    void concurrentLoginAndRoleDowngradeNeverRetainsOldPrivileges() throws Exception {
+        fixtures.loginUser("race.login.admin3@univ.test", "ADMIN", PASSWORD);
+        UUID userId = fixtures.loginUser("race.login.role@univ.test", "ADMIN", PASSWORD);
+        JwtSessionTokens adminTokens = jwtLogin("race.login.admin3@univ.test", PASSWORD);
+        CsrfTokens csrf = fetchCsrf();
+
+        List<MvcResult> results = runConcurrently(
+                () -> mvc.perform(post("/api/auth/login")
+                                .header(HttpHeaders.ORIGIN, ALLOWED_ORIGIN)
+                                .cookie(csrf.cookie())
+                                .header(CSRF_HEADER, csrf.token())
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content("""
+                                        {"email":"race.login.role@univ.test","password":"%s"}
+                                        """.formatted(PASSWORD)))
+                        .andReturn(),
+                () -> mvc.perform(put("/api/users/{id}", userId)
+                                .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminTokens.accessToken())
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content("""
+                                        {"email":"race.login.role@univ.test","fullName":"Downgraded","role":"STUDENT","active":true}
+                                        """))
+                        .andReturn());
+
+        int loginStatus = results.get(0).getResponse().getStatus();
+        int updateStatus = results.get(1).getResponse().getStatus();
+        assertThat(loginStatus).isEqualTo(200);
+        assertThat(updateStatus).isEqualTo(200);
+
+        JwtSessionTokens issued = extractSessionTokens(results.get(0));
+        String jwtRole = SignedJWT.parse(issued.accessToken()).getJWTClaimsSet().getStringClaim("role");
+
+        // Les anciens privilèges ADMIN ne sont jamais utilisables : soit le JWT ADMIN a été révoqué (401),
+        // soit la session a été émise après mutation avec le rôle STUDENT (403 sur /api/users).
+        int adminEndpointStatus = mvc.perform(get("/api/users")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + issued.accessToken()))
+                .andReturn().getResponse().getStatus();
+        if ("ADMIN".equals(jwtRole)) {
+            assertThat(adminEndpointStatus).isEqualTo(401);
+            mvc.perform(get("/api/auth/me")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + issued.accessToken()))
+                    .andExpect(status().isUnauthorized());
+        } else {
+            assertThat(jwtRole).isEqualTo("STUDENT");
+            assertThat(adminEndpointStatus).isEqualTo(403);
+            mvc.perform(get("/api/auth/me")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + issued.accessToken()))
+                    .andExpect(status().isOk())
+                    .andExpect(result -> assertThat(
+                            JsonPath.<String>read(result.getResponse().getContentAsString(), "$.role"))
+                            .isEqualTo("STUDENT"));
+        }
+    }
+
+    @RepeatedTest(3)
+    void concurrentLoginAndGlobalRevocationNeverDeadlockAndPreserveConsistency() throws Exception {
+        UUID userId = fixtures.loginUser("race.login.revoke@univ.test", "STUDENT", PASSWORD);
+        JwtSessionTokens preExisting = jwtLogin("race.login.revoke@univ.test", PASSWORD);
+        UUID preExistingSid = UUID.fromString(
+                SignedJWT.parse(preExisting.accessToken()).getJWTClaimsSet().getStringClaim("sid"));
+        CsrfTokens csrf = fetchCsrf();
+
+        List<Object> results = runConcurrently(
+                () -> mvc.perform(post("/api/auth/login")
+                                .header(HttpHeaders.ORIGIN, ALLOWED_ORIGIN)
+                                .cookie(csrf.cookie())
+                                .header(CSRF_HEADER, csrf.token())
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content("""
+                                        {"email":"race.login.revoke@univ.test","password":"%s"}
+                                        """.formatted(PASSWORD)))
+                        .andReturn(),
+                () -> {
+                    refreshTokenPersistenceService.revokeAllForUser(userId);
+                    return "REVOKED";
+                });
+
+        MvcResult loginResult = (MvcResult) results.get(0);
+        assertThat(loginResult.getResponse().getStatus()).isEqualTo(200);
+        assertThat(results.get(1)).isEqualTo("REVOKED");
+
+        // La session préexistante est garantie révoquée dans tous les cas.
+        assertThat(jdbc.queryForObject(
+                "SELECT revoked_at IS NOT NULL FROM auth_sessions WHERE session_id = ?",
+                Boolean.class, preExistingSid)).isTrue();
+        mvc.perform(get("/api/auth/me")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + preExisting.accessToken()))
+                .andExpect(status().isUnauthorized());
+
+        // Cohérence DB pour la nouvelle session (soit révoquée si antérieure, soit active si postérieure au verrou).
+        JwtSessionTokens concurrentLogin = extractSessionTokens(loginResult);
+        UUID newSid = UUID.fromString(
+                SignedJWT.parse(concurrentLogin.accessToken()).getJWTClaimsSet().getStringClaim("sid"));
+        Boolean newSessionRevoked = jdbc.queryForObject(
+                "SELECT revoked_at IS NOT NULL FROM auth_sessions WHERE session_id = ?",
+                Boolean.class, newSid);
+        int expectedMeStatus = Boolean.TRUE.equals(newSessionRevoked) ? 401 : 200;
+        mvc.perform(get("/api/auth/me")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + concurrentLogin.accessToken()))
+                .andExpect(status().is(expectedMeStatus));
     }
 
     @SafeVarargs

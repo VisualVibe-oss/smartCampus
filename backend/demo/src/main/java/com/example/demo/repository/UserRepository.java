@@ -14,7 +14,31 @@ public interface UserRepository extends JpaRepository<User, UUID> {
 
     boolean existsByEmailIgnoreCaseAndIdNot(String email, UUID id);
 
+    /**
+     * Projection scalaire utilisée en phase 1 de connexion (avant BCrypt) afin de ne charger
+     * aucune entité {@link User} dans le cache L1 Hibernate avant le verrou pessimiste phase 2.
+     */
+    interface UserLoginCandidate {
+        UUID getId();
+
+        String getEmail();
+
+        String getPasswordHash();
+
+        boolean isActive();
+    }
+
     Optional<User> findByEmailIgnoreCase(String email);
+
+    @Query("""
+            SELECT u.id AS id,
+                   u.email AS email,
+                   u.passwordHash AS passwordHash,
+                   u.active AS active
+            FROM User u
+            WHERE LOWER(u.email) = LOWER(:email)
+            """)
+    Optional<UserLoginCandidate> findLoginCandidateByEmailIgnoreCase(@Param("email") String email);
 
     /**
      * Verrou niveau 1 de l'ordre canonique ({@code users -> auth_sessions -> refresh_token_families -> refresh_tokens})
