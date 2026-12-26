@@ -1,26 +1,37 @@
 package com.example.demo.postgres;
 
-import org.springframework.context.ConfigurableApplicationContext;
-import org.springframework.boot.builder.SpringApplicationBuilder;
+import java.util.ArrayList;
+import java.util.List;
 import org.springframework.boot.WebApplicationType;
+import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.context.ConfigurableApplicationContext;
 
 import com.example.demo.DemoApplication;
 
-/** Démarre l'application complète (profil postgres) sur une base jetable précise. */
+/** Démarre l'application complète (profil postgres + profils/arguments optionnels) sur une base jetable précise. */
 public final class ApplicationOnDatabase {
 
     private ApplicationOnDatabase() {
     }
 
     public static ConfigurableApplicationContext start(IsolatedDatabase database) {
+        return start(database, List.of("postgres"));
+    }
+
+    public static ConfigurableApplicationContext start(
+            IsolatedDatabase database, List<String> profiles, String... extraArgs) {
+        List<String> args = new ArrayList<>();
+        args.add("--server.port=0");
+        args.add("--spring.main.banner-mode=off");
+        args.add("--spring.datasource.url=" + database.url());
+        args.add("--spring.datasource.username=" + database.username());
+        args.add("--spring.datasource.password=" + database.password());
+        args.addAll(List.of(extraArgs));
+
         // Les arguments de ligne de commande ont la priorité sur application.properties (URL H2 par défaut).
         return new SpringApplicationBuilder(DemoApplication.class)
                 .web(WebApplicationType.SERVLET)
-                .profiles("postgres")
-                .run("--server.port=0",
-                        "--spring.main.banner-mode=off",
-                        "--spring.datasource.url=" + database.url(),
-                        "--spring.datasource.username=" + database.username(),
-                        "--spring.datasource.password=" + database.password());
+                .profiles(profiles.toArray(String[]::new))
+                .run(args.toArray(String[]::new));
     }
 }
