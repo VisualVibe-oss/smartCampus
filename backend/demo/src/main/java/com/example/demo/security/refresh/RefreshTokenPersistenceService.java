@@ -162,12 +162,13 @@ public class RefreshTokenPersistenceService {
 
         String tokenHash = refreshTokenGenerator.hash(rawRefreshToken.trim());
 
-        // Lecture non verrouillée des identifiants immuables pour acquérir les verrous dans l'ordre canonique.
-        RefreshToken tokenRef = refreshTokenRepository.findByTokenHash(tokenHash)
-                .orElseThrow(() -> new UnauthorizedException(INVALID_REFRESH_TOKEN));
-        UUID sessionId = tokenRef.getSessionId();
-        UUID familyId = tokenRef.getFamily().getId();
-        UUID tokenId = tokenRef.getId();
+        // Projection scalaire (aucune entité chargée en cache L1 Hibernate) pour acquérir les verrous dans l'ordre canonique.
+        RefreshTokenRepository.RefreshTokenCoordinates coordinates =
+                refreshTokenRepository.findCoordinatesByTokenHash(tokenHash)
+                        .orElseThrow(() -> new UnauthorizedException(INVALID_REFRESH_TOKEN));
+        UUID sessionId = coordinates.getSessionId();
+        UUID familyId = coordinates.getFamilyId();
+        UUID tokenId = coordinates.getId();
 
         // Verrou niveau 2 : auth_sessions
         AuthSession session = authSessionRepository.findBySessionIdForUpdate(sessionId)
@@ -252,7 +253,6 @@ public class RefreshTokenPersistenceService {
     @Transactional
     public void revokeSession(UUID sessionId) {
         Objects.requireNonNull(sessionId, "sessionId is required");
-        Instant now = Instant.now(clock);
 
         Optional<AuthSession> lockedSession = authSessionRepository.findBySessionIdForUpdate(sessionId);
         if (lockedSession.isEmpty()) {
@@ -260,6 +260,8 @@ public class RefreshTokenPersistenceService {
         }
         AuthSession session = lockedSession.get();
         Optional<RefreshTokenFamily> lockedFamily = familyRepository.findBySessionIdForUpdate(sessionId);
+        // Mesure l'horloge APRES acquisition des verrous pessimistes pour garantir revoked_at >= created_at.
+        Instant now = Instant.now(clock);
         if (lockedFamily.isPresent()) {
             revokeLockedSessionAndFamily(session, lockedFamily.get(), now);
         } else {
@@ -279,11 +281,12 @@ public class RefreshTokenPersistenceService {
             return false;
         }
         String tokenHash = refreshTokenGenerator.hash(rawRefreshToken.trim());
-        Optional<RefreshToken> tokenRef = refreshTokenRepository.findByTokenHash(tokenHash);
-        if (tokenRef.isEmpty()) {
+        Optional<RefreshTokenRepository.RefreshTokenCoordinates> coordinates =
+                refreshTokenRepository.findCoordinatesByTokenHash(tokenHash);
+        if (coordinates.isEmpty()) {
             return false;
         }
-        revokeSession(tokenRef.get().getSessionId());
+        revokeSession(coordinates.get().getSessionId());
         return true;
     }
 
@@ -295,10 +298,15 @@ public class RefreshTokenPersistenceService {
     @Transactional
     public void revokeAllForUser(UUID userId) {
         Objects.requireNonNull(userId, "userId is required");
-        Instant now = Instant.now(clock);
 
         // Verrou niveau 2 : auth_sessions actives triées par id ASC
         List<AuthSession> activeSessions = authSessionRepository.findActiveByUserIdForUpdateOrdered(userId);
+        // Verrou niveau 3 : refresh_token_families actives triées par id ASC
+        List<RefreshTokenFamily> activeFamilies = familyRepository.findActiveByUserIdForUpdateOrdered(userId);
+
+        // Mesure l'horloge APRES acquisition des verrous niveaux 2 et 3 pour garantir revoked_at >= created_at.
+        Instant now = Instant.now(clock);
+
         for (AuthSession session : activeSessions) {
             session.revoke(now);
         }
@@ -306,8 +314,6 @@ public class RefreshTokenPersistenceService {
             authSessionRepository.saveAllAndFlush(activeSessions);
         }
 
-        // Verrou niveau 3 : refresh_token_families actives triées par id ASC
-        List<RefreshTokenFamily> activeFamilies = familyRepository.findActiveByUserIdForUpdateOrdered(userId);
         for (RefreshTokenFamily family : activeFamilies) {
             family.revoke(now);
         }

@@ -14,7 +14,26 @@ import org.springframework.data.repository.query.Param;
 
 public interface RefreshTokenRepository extends JpaRepository<RefreshToken, UUID> {
 
+    /**
+     * Projection scalaire utilisée avant acquisition des verrous pessimistes afin de ne charger
+     * aucune entité dans le cache L1 Hibernate (évite tout conflit de version lors du {@code FOR UPDATE}).
+     */
+    interface RefreshTokenCoordinates {
+        UUID getId();
+
+        UUID getSessionId();
+
+        UUID getFamilyId();
+    }
+
     Optional<RefreshToken> findByTokenHash(String tokenHash);
+
+    @Query("""
+            SELECT token.id AS id, token.sessionId AS sessionId, token.family.id AS familyId
+            FROM RefreshToken token
+            WHERE token.tokenHash = :tokenHash
+            """)
+    Optional<RefreshTokenCoordinates> findCoordinatesByTokenHash(@Param("tokenHash") String tokenHash);
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("""
