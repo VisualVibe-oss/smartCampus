@@ -75,9 +75,8 @@ public class ReservationService {
     @Transactional
     public ReservationResponse create(ReservationCreateRequest request, User currentUser) {
         User principal = requirePrincipal(currentUser);
-        Instant now = Instant.now(clock);
         Instant startAt = request.startAt();
-        if (startAt.isBefore(now)) {
+        if (startAt.isBefore(Instant.now(clock))) {
             throw new InvalidRequestException("La date de début ne peut pas être dans le passé.");
         }
         Instant endAt = startAt.plus(RESERVATION_DURATION);
@@ -92,6 +91,12 @@ public class ReservationService {
                 .orElseThrow(() -> new ResourceNotFoundException("Salle introuvable : " + request.roomId()));
         if (!room.isActive()) {
             throw new InvalidRequestException("Cette salle est désactivée et n'accepte plus de réservation.");
+        }
+
+        // Réévalue l'horloge après acquisition du verrou pessimiste pour éviter toute validation sur un instant périmé.
+        Instant now = Instant.now(clock);
+        if (startAt.isBefore(now)) {
+            throw new InvalidRequestException("La date de début ne peut pas être dans le passé.");
         }
 
         if (reservationRepository.existsOverlap(room.getId(), ReservationStatus.CONFIRMED, startAt, endAt, null)) {
@@ -111,7 +116,6 @@ public class ReservationService {
     @Transactional
     public ReservationResponse cancel(UUID id, User currentUser) {
         User principal = requirePrincipal(currentUser);
-        Instant now = Instant.now(clock);
         Reservation reservation = reservationRepository.findByIdForUpdate(id)
                 .orElseThrow(() -> new ResourceNotFoundException("Réservation introuvable : " + id));
         if (!reservation.getUser().getId().equals(principal.getId())) {
@@ -123,6 +127,8 @@ public class ReservationService {
         if (reservation.getStatus() == ReservationStatus.REVOKED) {
             throw new ConflictException("Cette réservation a déjà été révoquée et ne peut plus être annulée.");
         }
+        // Mesure l'horloge après acquisition du verrou pessimiste : une réservation échue pendant l'attente reste non annulable.
+        Instant now = Instant.now(clock);
         if (!now.isBefore(reservation.getEndAt())) {
             throw new ConflictException("Une réservation terminée ne peut plus être annulée.");
         }
@@ -138,7 +144,6 @@ public class ReservationService {
         if (principal.getRole() != Role.ADMIN) {
             throw new ForbiddenException("Accès refusé : seul un administrateur peut révoquer une réservation.");
         }
-        Instant now = Instant.now(clock);
         User admin = userRepository.findById(principal.getId())
                 .orElseThrow(() -> new UnauthorizedException("Administrateur authentifié introuvable."));
         if (!admin.isActive()) {
@@ -153,6 +158,8 @@ public class ReservationService {
         if (reservation.getStatus() == ReservationStatus.CANCELLED) {
             throw new ConflictException("Une réservation annulée ne peut plus être révoquée.");
         }
+        // Mesure l'horloge après acquisition du verrou pessimiste : une réservation échue pendant l'attente reste non révocable.
+        Instant now = Instant.now(clock);
         if (!now.isBefore(reservation.getEndAt())) {
             throw new ConflictException("Une réservation terminée ne peut plus être révoquée.");
         }
