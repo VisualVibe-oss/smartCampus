@@ -2,6 +2,7 @@ package com.example.demo.controller;
 
 import com.example.demo.dto.ReservationResponse;
 import com.example.demo.dto.ReservationRevokeRequest;
+import com.example.demo.dto.RoomPatchRequest;
 import com.example.demo.dto.RoomRequest;
 import com.example.demo.dto.RoomResponse;
 import com.example.demo.dto.UserResponse;
@@ -47,6 +48,11 @@ public class AdminController {
     public ResponseEntity<RoomResponse> createRoom(@Valid @RequestBody RoomRequest request) {
         RoomResponse response = roomService.create(request);
         return ResponseEntity.created(URI.create("/api/rooms/" + response.id())).body(response);
+    }
+
+    @PatchMapping("/rooms/{id}")
+    public RoomResponse patchRoom(@PathVariable UUID id, @Valid @RequestBody RoomPatchRequest request) {
+        return roomService.patch(id, request);
     }
 
     @PatchMapping("/reservations/{id}/revoke")

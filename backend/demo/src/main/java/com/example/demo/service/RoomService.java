@@ -2,12 +2,14 @@ package com.example.demo.service;
 
 import com.example.demo.dto.EquipmentSummary;
 import com.example.demo.dto.RoomCatalogueResponse;
+import com.example.demo.dto.RoomPatchRequest;
 import com.example.demo.dto.RoomRequest;
 import com.example.demo.dto.RoomResponse;
 import com.example.demo.dto.RoomSearchCriteria;
 import com.example.demo.entity.Equipment;
 import com.example.demo.entity.Room;
 import com.example.demo.exception.ConflictException;
+import com.example.demo.exception.InvalidRequestException;
 import com.example.demo.exception.ResourceNotFoundException;
 import com.example.demo.repository.EquipmentRepository;
 import com.example.demo.repository.ReservationRepository;
@@ -71,14 +73,57 @@ public class RoomService {
 
     @Transactional
     public RoomResponse update(UUID id, RoomRequest request) {
-        Room room = findRoom(id);
+        Room room = findRoomForUpdate(id);
         applyRequest(room, request, id);
         return toResponse(roomRepository.saveAndFlush(room));
     }
 
     @Transactional
+    public RoomResponse patch(UUID id, RoomPatchRequest request) {
+        if (request == null || !request.hasAnyField()) {
+            throw new InvalidRequestException("Au moins un champ à modifier doit être fourni.");
+        }
+        // Verrou pessimiste sur la ligne rooms : sérialise la modification/désactivation avec
+        // ReservationService.create et prévient les pertes de mises à jour concurrentes.
+        Room room = findRoomForUpdate(id);
+
+        String targetCode = request.isCodePresent() ? request.getCode().trim() : room.getCode();
+        String targetBuilding = request.isBuildingPresent() ? request.getBuilding().trim() : room.getBuilding();
+        boolean identityChanged = !targetCode.equals(room.getCode()) || !targetBuilding.equals(room.getBuilding());
+        if (identityChanged && roomRepository.existsByBuildingAndCodeAndIdNot(targetBuilding, targetCode, id)) {
+            throw new ConflictException("Une salle utilise déjà ce code dans ce bâtiment.");
+        }
+
+        Set<Equipment> resolvedEquipment = request.isEquipmentIdsPresent()
+                ? resolveEquipment(request.getEquipmentIds())
+                : null;
+
+        if (request.isCodePresent()) {
+            room.setCode(targetCode);
+        }
+        if (request.isNamePresent()) {
+            room.setName(request.getName().trim());
+        }
+        if (request.isBuildingPresent()) {
+            room.setBuilding(targetBuilding);
+        }
+        if (request.isCapacityPresent()) {
+            room.setCapacity(request.getCapacity());
+        }
+        if (request.isActivePresent()) {
+            room.setActive(request.getActive());
+        }
+        if (resolvedEquipment != null) {
+            room.getEquipment().clear();
+            room.getEquipment().addAll(resolvedEquipment);
+        }
+
+        return toResponse(roomRepository.saveAndFlush(room));
+    }
+
+    @Transactional
     public void delete(UUID id) {
-        Room room = findRoom(id);
+        Room room = findRoomForUpdate(id);
         if (reservationRepository.existsByRoom_Id(id)) {
             throw new ConflictException("Cette salle est encore référencée par une réservation.");
         }
@@ -86,8 +131,8 @@ public class RoomService {
         roomRepository.flush();
     }
 
-    private Room findRoom(UUID id) {
-        return roomRepository.findById(id)
+    private Room findRoomForUpdate(UUID id) {
+        return roomRepository.findByIdForUpdate(id)
                 .orElseThrow(() -> new ResourceNotFoundException("Salle introuvable : " + id));
     }
 
@@ -100,11 +145,7 @@ public class RoomService {
         if (codeTaken) {
             throw new ConflictException("Une salle utilise déjà ce code dans ce bâtiment.");
         }
-        Set<Equipment> equipment = new HashSet<>();
-        for (UUID equipmentId : request.equipmentIds()) {
-            equipment.add(equipmentRepository.findById(equipmentId)
-                    .orElseThrow(() -> new ResourceNotFoundException("Équipement introuvable : " + equipmentId)));
-        }
+        Set<Equipment> equipment = resolveEquipment(request.equipmentIds());
         room.setCode(code);
         room.setName(request.name().trim());
         room.setBuilding(building);
@@ -114,6 +155,15 @@ public class RoomService {
         }
         room.getEquipment().clear();
         room.getEquipment().addAll(equipment);
+    }
+
+    private Set<Equipment> resolveEquipment(Collection<UUID> equipmentIds) {
+        Set<Equipment> equipment = new HashSet<>();
+        for (UUID equipmentId : equipmentIds) {
+            equipment.add(equipmentRepository.findById(equipmentId)
+                    .orElseThrow(() -> new ResourceNotFoundException("Équipement introuvable : " + equipmentId)));
+        }
+        return equipment;
     }
 
     private RoomCatalogueResponse toCatalogueResponse(Room room) {
