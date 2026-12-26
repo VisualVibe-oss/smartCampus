@@ -13,6 +13,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
@@ -40,47 +41,55 @@ public class AuthService {
     private final UserRepository userRepository;
     private final AuthSessionRepository sessionRepository;
     private final PasswordEncoder passwordEncoder;
+    private final LoginAttemptService loginAttemptService;
+    private final Clock clock;
     private final Duration sessionTtl;
     private final Set<String> institutionalDomains;
     private final SecureRandom secureRandom = new SecureRandom();
 
     public AuthService(UserRepository userRepository, AuthSessionRepository sessionRepository,
-            PasswordEncoder passwordEncoder,
+            PasswordEncoder passwordEncoder, LoginAttemptService loginAttemptService, Clock clock,
             @Value("${smartcampus.auth.session-ttl:PT8H}") Duration sessionTtl,
             @Value("${smartcampus.auth.institutional-domains:}") String institutionalDomains) {
         this.userRepository = userRepository;
         this.sessionRepository = sessionRepository;
         this.passwordEncoder = passwordEncoder;
+        this.loginAttemptService = loginAttemptService;
+        this.clock = clock;
         this.sessionTtl = sessionTtl;
         this.institutionalDomains = parseDomains(institutionalDomains);
     }
 
     @Transactional
     public LoginResponse login(LoginRequest request) {
-        String email = request.email().trim();
-        checkInstitutionalDomain(email);
+        String normalizedEmail = loginAttemptService.normalizeIdentifier(request.email());
+        checkInstitutionalDomain(normalizedEmail);
 
-        User user = userRepository.findByEmailIgnoreCase(email)
-                .orElseThrow(() -> new UnauthorizedException(INVALID_CREDENTIALS));
-
-        if (request.password().getBytes(StandardCharsets.UTF_8).length > 72
+        User user = userRepository.findByEmailIgnoreCase(normalizedEmail).orElse(null);
+        if (user == null
+                || request.password().getBytes(StandardCharsets.UTF_8).length > 72
                 || !passwordEncoder.matches(request.password(), user.getPasswordHash())) {
+            loginAttemptService.recordFailure(normalizedEmail, LoginAttemptService.FailureReason.INVALID_CREDENTIALS);
             throw new UnauthorizedException(INVALID_CREDENTIALS);
         }
 
         if (!user.isActive()) {
+            loginAttemptService.recordFailure(normalizedEmail, LoginAttemptService.FailureReason.ACCOUNT_DISABLED);
             throw new ForbiddenException(DISABLED_ACCOUNT);
         }
 
-        Instant now = Instant.now();
+        Instant now = Instant.now(clock);
         sessionRepository.deleteByExpiresAtBefore(now);
 
         String token = generateToken();
         AuthSession session = new AuthSession();
         session.setTokenHash(hashToken(token));
         session.setUser(user);
+        session.setCreatedAt(now);
         session.setExpiresAt(now.plus(sessionTtl));
         sessionRepository.saveAndFlush(session);
+
+        loginAttemptService.recordSuccess(normalizedEmail);
 
         return new LoginResponse(token, "Bearer", session.getExpiresAt(), toResponse(user));
     }
@@ -106,7 +115,7 @@ public class AuthService {
             throw new UnauthorizedException(SESSION_REQUIRED);
         }
         AuthSession session = sessionRepository
-                .findByTokenHashAndExpiresAtAfter(hashToken(bearerToken.trim()), Instant.now())
+                .findByTokenHashAndExpiresAtAfter(hashToken(bearerToken.trim()), Instant.now(clock))
                 .orElseThrow(() -> new UnauthorizedException(INVALID_SESSION));
         if (!session.getUser().isActive()) {
             throw new ForbiddenException(DISABLED_ACCOUNT);
@@ -121,6 +130,7 @@ public class AuthService {
         int at = email.lastIndexOf('@');
         String domain = at >= 0 ? email.substring(at + 1).toLowerCase(Locale.ROOT) : "";
         if (!institutionalDomains.contains(domain)) {
+            loginAttemptService.recordFailure(email, LoginAttemptService.FailureReason.DISALLOWED_DOMAIN);
             throw new UnauthorizedException(
                     "Seules les adresses e-mail institutionnelles sont autorisées.");
         }

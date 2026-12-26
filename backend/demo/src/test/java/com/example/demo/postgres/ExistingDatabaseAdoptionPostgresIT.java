@@ -63,7 +63,7 @@ class ExistingDatabaseAdoptionPostgresIT {
             assertThat(FlywayMigrationPostgresIT.indexes(jdbc)).doesNotContain("uq_users_email_ci");
 
             assertThat(runPrecheck(database)).as("données compatibles").isEmpty();
-            adopt(database, 5);
+            adopt(database, FlywayMigrationPostgresIT.EXPECTED_VERSIONS.size() - 1);
 
             assertAdopted(database, before, seed);
             assertThat(countRows(jdbc, "auth_sessions")).as("sessions conservées").isEqualTo(1);
@@ -88,7 +88,7 @@ class ExistingDatabaseAdoptionPostgresIT {
             assertThat(FlywayMigrationPostgresIT.tables(jdbc)).doesNotContain("auth_sessions");
 
             assertThat(runPrecheck(database)).as("données compatibles").isEmpty();
-            adopt(database, 5);
+            adopt(database, FlywayMigrationPostgresIT.EXPECTED_VERSIONS.size() - 1);
 
             assertAdopted(database, before, seed);
             assertThat(FlywayMigrationPostgresIT.tables(jdbc)).contains("auth_sessions");

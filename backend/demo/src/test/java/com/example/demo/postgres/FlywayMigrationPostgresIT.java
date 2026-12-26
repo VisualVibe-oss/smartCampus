@@ -16,7 +16,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Cycle de vie Flyway sur une base VIDE : création, validation Hibernate, objets, redémarrage. */
 class FlywayMigrationPostgresIT {
 
-    static final List<String> EXPECTED_VERSIONS = List.of("1", "2", "3", "4", "5", "6");
+    static final List<String> EXPECTED_VERSIONS = List.of("1", "2", "3", "4", "5", "6", "7");
 
     static Flyway flyway(IsolatedDatabase database) {
         return Flyway.configure()
@@ -46,7 +46,7 @@ class FlywayMigrationPostgresIT {
             assertThat(jdbc.queryForList("SELECT DISTINCT success FROM flyway_schema_history", Boolean.class))
                     .containsExactly(true);
             assertThat(tables(jdbc)).containsExactlyInAnyOrder("users", "rooms", "equipments", "room_equipments",
-                    "reservations", "auth_sessions", "flyway_schema_history");
+                    "reservations", "auth_sessions", "login_attempts", "flyway_schema_history");
             assertThat(extensions(jdbc)).contains("btree_gist");
         }
     }
@@ -114,10 +114,13 @@ class FlywayMigrationPostgresIT {
                     "ck_reservations_confirmed_state", "ck_reservations_cancelled_state",
                     "ck_reservations_revoked_state", "no_overlapping_reservations",
                     "auth_sessions_pkey", "auth_sessions_user_id_fkey", "uq_auth_sessions_token_hash",
-                    "ck_auth_sessions_token_hash_sha256", "ck_auth_sessions_expiry_after_creation");
+                    "ck_auth_sessions_token_hash_sha256", "ck_auth_sessions_expiry_after_creation",
+                    "login_attempts_pkey", "ck_login_attempts_hash_sha256",
+                    "ck_login_attempts_failures_non_negative", "ck_login_attempts_expiry_after_update");
             assertThat(indexes(jdbc)).contains("uq_users_email_ci", "idx_reservations_user",
                     "idx_reservations_room_start", "idx_reservations_revoked_by", "idx_room_equipments_equipment",
-                    "idx_auth_sessions_user", "idx_auth_sessions_expires_at");
+                    "idx_auth_sessions_user", "idx_auth_sessions_expires_at",
+                    "idx_login_attempts_expires_at", "idx_login_attempts_updated_at");
 
             // La contrainte d'exclusion est bien un index GiST partiel sur les réservations CONFIRMED.
             String exclusion = jdbc.queryForObject(

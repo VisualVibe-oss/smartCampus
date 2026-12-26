@@ -2,6 +2,7 @@ package com.example.demo;
 
 import com.example.demo.entity.Role;
 import com.example.demo.repository.AuthSessionRepository;
+import com.example.demo.repository.LoginAttemptRepository;
 import com.example.demo.repository.UserRepository;
 import com.jayway.jsonpath.JsonPath;
 import java.util.UUID;
@@ -36,6 +37,7 @@ class AuthControllerTests {
     @Autowired MockMvc mvc;
     @Autowired UserRepository userRepository;
     @Autowired AuthSessionRepository authSessionRepository;
+    @Autowired LoginAttemptRepository loginAttemptRepository;
     @Autowired PasswordEncoder passwordEncoder;
 
     private SecurityTestSupport security;
@@ -43,6 +45,7 @@ class AuthControllerTests {
     @BeforeEach
     void resetDatabase() {
         security = new SecurityTestSupport(mvc, userRepository, passwordEncoder);
+        loginAttemptRepository.deleteAll();
         authSessionRepository.deleteAll();
         userRepository.deleteAll();
     }
