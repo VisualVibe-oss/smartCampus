@@ -130,6 +130,13 @@
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-maven-plugin</artifactId>
             </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <excludedGroups>ci-failure-drill</excludedGroups>
+                </configuration>
+            </plugin>
         </plugins>
     </build>
 
@@ -160,6 +167,26 @@
                                 </goals>
                             </execution>
                         </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
+        <!--
+            Scénario contrôlé d'échec CI (SC-28 / SC-142).
+            Jamais exécuté par défaut ni en build normal (exclu via @Tag("ci-failure-drill")).
+            Exécution explicite uniquement : ./mvnw -B clean verify -Pci-failure-drill -Dsmartcampus.ci.injectFailure=true
+        -->
+        <profile>
+            <id>ci-failure-drill</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration combine.self="override">
+                            <groups>ci-failure-drill</groups>
+                        </configuration>
                     </plugin>
                 </plugins>
             </build>
