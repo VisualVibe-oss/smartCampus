@@ -265,5 +265,15 @@ class BrowserSecurityTests {
                         .cookie(csrfCookie, new Cookie(REFRESH_COOKIE, rawRefresh))
                         .header(CSRF_HEADER, validCsrf))
                 .andExpect(status().isOk());
+
+        // 7. Une requête Bearer authentifiée (GET /api/auth/me) ne doit PAS écraser/régénérer XSRF-TOKEN
+        String jwt = JsonPath.read(loginRes.getResponse().getContentAsString(), "$.token");
+        MvcResult meRes = mvc.perform(get("/api/auth/me")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + jwt)
+                        .cookie(csrfCookie))
+                .andExpect(status().isOk())
+                .andReturn();
+        assertThat(meRes.getResponse().getHeaders(HttpHeaders.SET_COOKIE))
+                .noneMatch(header -> header.startsWith(CSRF_COOKIE + "="));
     }
 }
