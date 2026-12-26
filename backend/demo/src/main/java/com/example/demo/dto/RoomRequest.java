@@ -19,4 +19,10 @@ public record RoomRequest(
         Boolean active,
         @NotNull(message = "equipmentIds est obligatoire ; utilisez [] pour aucun équipement.")
         Set<@NotNull(message = "Un identifiant d'équipement ne peut pas être null.") UUID> equipmentIds) {
+
+    public RoomRequest {
+        code = code == null ? null : code.trim();
+        name = name == null ? null : name.trim();
+        building = building == null ? null : building.trim();
+    }
 }
