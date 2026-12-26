@@ -139,7 +139,7 @@ Toutes les règles ci-dessous sont appliquées côté serveur dans `SecurityConf
 | `/api/users` | `POST` | `ROLE_ADMIN` | `401` | `403` | `201` / `400` / `409` |
 | `/api/users/{id}` | `PUT` | `ROLE_ADMIN` | `401` | `403` | `200` / `400` / `404` / `409` |
 | `/api/users/{id}` | `DELETE` | `ROLE_ADMIN` | `401` | `403` | `204` / `404` / `409` |
-| `/api/rooms`, `/api/rooms/{id}` | `GET`, `HEAD` | Authentifié | `401` | `200` / `404` | `200` / `404` |
+| `/api/rooms`, `/api/rooms/{id}`, `/api/rooms/{id}/availability` | `GET`, `HEAD` | Authentifié | `401` | `200` / `400` / `404` | `200` / `400` / `404` |
 | `/api/rooms` | `POST` | `ROLE_ADMIN` | `401` | `403` | `201` / `400` / `404` / `409` |
 | `/api/rooms/{id}` | `PUT` | `ROLE_ADMIN` | `401` | `403` | `200` / `400` / `404` / `409` |
 | `/api/rooms/{id}` | `DELETE` | `ROLE_ADMIN` | `401` | `403` | `204` / `404` / `409` |
@@ -173,9 +173,102 @@ Les refus de sécurité retournent le format JSON standard (`timestamp`, `status
 
 Le contrôle de propriété côté serveur, la déduction exclusive du titulaire (`userId`) et du révocateur (`revokedBy`) depuis le principal authentifié, le statut dérivé `COMPLETED`, la conservation de l'historique (suppression de `PUT` et `DELETE` sur `/api/reservations/{id}`) et le verrouillage pessimiste transactionnel sont détaillés dans [`docs/reservations-security.md`](docs/reservations-security.md).
 
-### Catalogue des salles (`SC-22`)
+### Catalogue, recherche avancée, fiche détaillée et disponibilité des salles (`SC-22`, `SC-24`, `SC-25`)
 
-`GET /api/rooms` (**DTO de liste**, catalogue) retourne uniquement les salles actives, triées par bâtiment puis code, avec `id`, `code`, `name`, `building`, `capacity` et `equipment` (liste triée de `{id, name}`, `[]` si la salle n'a aucun équipement). Il n'expose ni `active` ni `equipmentIds`. `GET /api/rooms/{id}` (**DTO de détail**) conserve `active` et `equipmentIds` (identifiants seulement) et reste disponible pour une salle désactivée ; une liste d'administration des salles inactives sera traitée dans une mission ultérieure. Un catalogue vide est un tableau JSON `[]`.
+#### Catalogue et recherche filtrée (`GET /api/rooms` — `SC-22`, `SC-24`)
+
+`GET /api/rooms` (**DTO de liste**, `RoomCatalogueResponse`) retourne uniquement les salles **actives**, triées de façon déterministe par bâtiment puis code (`building ASC, code ASC`), avec `id`, `code`, `name`, `building`, `capacity` et `equipment` (liste triée de `{id, name}`, `[]` si la salle n'a aucun équipement). Il n'expose ni `active` ni `equipmentIds`. Un résultat vide retourne HTTP `200` avec `[]`.
+
+Paramètres de requête optionnels, combinables en logique **AND** et évalués directement en base (JPA `Specification` + sous-requête `EXISTS` pour l'équipement + `@EntityGraph` en une seule requête SQL, sans doublon ni N+1) :
+
+| Paramètre | Type | Règle d'évaluation | Validation |
+| --- | --- | --- | --- |
+| `name` | `String` | Recherche partielle insensible à la casse sur `room.name` (`LIKE ... ESCAPE '\'`, jokers `%`/`_`/`\` échappés). | `trim()`, vide/blanc ignoré, max 120 car. (`400` au-delà). |
+| `building` | `String` | Correspondance exacte insensible à la casse sur `room.building`. | `trim()`, vide/blanc ignoré, max 120 car. (`400` au-delà). |
+| `minCapacity` | `Integer` | Capacité minimale inclusive (`capacity >= minCapacity`). | Entier strictement positif (`>= 1`, `400` sinon). |
+| `equipmentId` | `UUID` | Présence de l'équipement via `EXISTS` ; **tous** les équipements de chaque salle retenue restent retournés. | UUID valide (`400` si mal formé ; UUID inconnu → `200 []`). |
+
+Exemple de requête combinée :
+
+```http
+GET /api/rooms?name=lab&building=A&minCapacity=30&equipmentId=6d2b6c20-8a5c-4c0f-9a21-6c8f3c6a7d10
+Authorization: Bearer <jeton>
+```
+
+Exemple de réponse (`200 OK`) :
+
+```json
+[
+  {
+    "id": "a07d627e-b812-4d24-868a-974d8ee6dbbf",
+    "code": "A101",
+    "name": "Labo IA",
+    "building": "A",
+    "capacity": 30,
+    "equipment": [
+      { "id": "6d2b6c20-8a5c-4c0f-9a21-6c8f3c6a7d10", "name": "HDMI" },
+      { "id": "2c8d1f45-1a11-4d4a-9b30-881234567890", "name": "Projecteur" }
+    ]
+  }
+]
+```
+
+#### Fiche détaillée d'une salle (`GET /api/rooms/{id}` — `SC-25` / `SC-87`)
+
+`GET /api/rooms/{id}` (**DTO de détail**, `RoomResponse`) reste disponible y compris pour une salle désactivée (`active: false`) et conserve `equipmentIds` (rétro-compatibilité stricte) tout en exposant `equipments` (liste triée de `{id, name}` `EquipmentSummary`, `[]` si aucun équipement) chargée en une seule requête SQL via `@EntityGraph`.
+
+Exemple de réponse (`200 OK`) :
+
+```json
+{
+  "id": "a07d627e-b812-4d24-868a-974d8ee6dbbf",
+  "code": "A101",
+  "name": "Labo IA",
+  "building": "A",
+  "capacity": 30,
+  "active": true,
+  "equipmentIds": [
+    "2c8d1f45-1a11-4d4a-9b30-881234567890",
+    "6d2b6c20-8a5c-4c0f-9a21-6c8f3c6a7d10"
+  ],
+  "equipments": [
+    { "id": "6d2b6c20-8a5c-4c0f-9a21-6c8f3c6a7d10", "name": "HDMI" },
+    { "id": "2c8d1f45-1a11-4d4a-9b30-881234567890", "name": "Projecteur" }
+  ]
+}
+```
+
+#### Consultation de disponibilité sur 168 h (`GET /api/rooms/{id}/availability?startAt={ISO-8601}` — `SC-25` / `SC-88`)
+
+Opération strictement en **lecture seule** (ne crée aucune réservation et ne garantit pas l'acceptation d'une réservation ultérieure en cas de concurrence ; les verrous pessimistes et la contrainte PostgreSQL `no_overlapping_reservations` restent appliqués lors de `POST /api/reservations`).
+
+- Paramètre obligatoire `startAt` : date ISO 8601 avec fuseau horaire (`Z`, `+02:00`, `-05:00`, etc.), normalisée en UTC (`Instant`). Retourne `400 Bad Request` si absent, mal formé, sans fuseau horaire ou strictement antérieur à `Instant.now(clock)`.
+- Fenêtre vérifiée : intervalle semi-ouvert `[startAt, endAt)` avec `endAt = startAt + 168 heures` exactes.
+- Seules les réservations `CONFIRMED` chevauchant `[startAt, endAt)` bloquent la salle ; les réservations `CANCELLED` ou `REVOKED` et les intervalles exactement adjacents (`endAt == nextStartAt`) laissent la salle libre.
+- États retournés (`RoomAvailabilityStatus`) :
+  - `AVAILABLE` (`available: true`) : salle active sans chevauchement `CONFIRMED`.
+  - `OCCUPIED` (`available: false`) : salle active avec au moins une réservation `CONFIRMED` qui chevauche (aucune donnée personnelle ni identifiant de réservation exposé).
+  - `UNAVAILABLE` (`available: false`) : salle désactivée (`active: false`), non réservable.
+- Retourne `404 Not Found` si la salle n'existe pas, `401 Unauthorized` si anonyme.
+
+Exemple de requête :
+
+```http
+GET /api/rooms/a07d627e-b812-4d24-868a-974d8ee6dbbf/availability?startAt=2027-01-10T08:00:00Z
+Authorization: Bearer <jeton>
+```
+
+Exemple de réponse (`200 OK`) :
+
+```json
+{
+  "roomId": "a07d627e-b812-4d24-868a-974d8ee6dbbf",
+  "startAt": "2027-01-10T08:00:00Z",
+  "endAt": "2027-01-17T08:00:00Z",
+  "available": true,
+  "status": "AVAILABLE"
+}
+```
 
 ### Administration sécurisée des utilisateurs et des équipements (`SC-193`, `SC-194`)
 
