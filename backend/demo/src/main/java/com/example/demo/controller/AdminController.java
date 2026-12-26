@@ -2,6 +2,7 @@ package com.example.demo.controller;
 
 import com.example.demo.dto.AdminReservationResponse;
 import com.example.demo.dto.AdminReservationSearchCriteria;
+import com.example.demo.dto.AdminRoomSearchCriteria;
 import com.example.demo.dto.ReservationDisplayStatus;
 import com.example.demo.dto.ReservationResponse;
 import com.example.demo.dto.ReservationRevokeRequest;
@@ -47,6 +48,15 @@ public class AdminController {
     @GetMapping("/users")
     public List<UserResponse> listUsers() {
         return userService.findAll();
+    }
+
+    @GetMapping("/rooms")
+    public List<RoomResponse> listRooms(
+            @RequestParam(required = false) Boolean active,
+            @RequestParam(required = false) String name,
+            @RequestParam(required = false) String building) {
+        AdminRoomSearchCriteria criteria = AdminRoomSearchCriteria.of(active, name, building);
+        return roomService.findAllForAdmin(criteria);
     }
 
     @PostMapping("/rooms")

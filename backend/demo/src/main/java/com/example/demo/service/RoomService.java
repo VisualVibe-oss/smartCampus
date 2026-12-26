@@ -1,5 +1,6 @@
 package com.example.demo.service;
 
+import com.example.demo.dto.AdminRoomSearchCriteria;
 import com.example.demo.dto.EquipmentSummary;
 import com.example.demo.dto.RoomCatalogueResponse;
 import com.example.demo.dto.RoomPatchRequest;
@@ -32,6 +33,10 @@ public class RoomService {
     private static final Sort CATALOGUE_SORT = Sort.by(
             Sort.Order.asc("building"),
             Sort.Order.asc("code"));
+    private static final Sort ADMIN_ROOMS_SORT = Sort.by(
+            Sort.Order.asc("building"),
+            Sort.Order.asc("code"),
+            Sort.Order.asc("id"));
     private static final Comparator<Equipment> EQUIPMENT_ORDER = Comparator
             .comparing(Equipment::getName, String.CASE_INSENSITIVE_ORDER)
             .thenComparing(Equipment::getName)
@@ -55,6 +60,12 @@ public class RoomService {
     public List<RoomCatalogueResponse> findCatalogue(RoomSearchCriteria criteria) {
         return roomRepository.findAll(RoomSpecifications.activeCatalogueMatching(criteria), CATALOGUE_SORT).stream()
                 .map(this::toCatalogueResponse)
+                .toList();
+    }
+
+    public List<RoomResponse> findAllForAdmin(AdminRoomSearchCriteria criteria) {
+        return roomRepository.findAll(RoomSpecifications.adminRoomsMatching(criteria), ADMIN_ROOMS_SORT).stream()
+                .map(this::toResponse)
                 .toList();
     }
 

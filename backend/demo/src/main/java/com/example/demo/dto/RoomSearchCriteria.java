@@ -32,7 +32,7 @@ public record RoomSearchCriteria(String name, String building, Integer minCapaci
         return new RoomSearchCriteria(name, building, minCapacity, equipmentId);
     }
 
-    private static String normalizeOptionalText(String raw, String fieldLabel) {
+    static String normalizeOptionalText(String raw, String fieldLabel) {
         if (raw == null) {
             return null;
         }
