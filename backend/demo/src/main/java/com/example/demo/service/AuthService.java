@@ -31,6 +31,8 @@ import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -47,6 +49,9 @@ public class AuthService {
             "Authentification requise : fournissez un jeton Bearer valide.";
     static final String INVALID_SESSION =
             "Session invalide ou expirée. Veuillez vous reconnecter.";
+
+    private static final Logger SECURITY_LOGGER = LoggerFactory.getLogger(
+            LoginAttemptService.SECURITY_AUDIT_LOGGER_NAME);
 
     public record AuthLoginOutcome(
             LoginResponse response,
@@ -225,11 +230,14 @@ public class AuthService {
         }
         if (validatedAccessToken != null) {
             refreshTokenPersistenceService.revokeSession(validatedAccessToken.sessionId());
+            SECURITY_LOGGER.info("SECURITY_EVENT event=SESSION_LOGOUT mode=ACCESS_TOKEN sessionId={}",
+                    validatedAccessToken.sessionId());
             return;
         }
         if (rawRefreshToken != null && !rawRefreshToken.isBlank()) {
             boolean revoked = refreshTokenPersistenceService.revokeSessionByRefreshToken(rawRefreshToken);
             if (revoked) {
+                SECURITY_LOGGER.info("SECURITY_EVENT event=SESSION_LOGOUT mode=REFRESH_COOKIE");
                 return;
             }
             throw new UnauthorizedException(INVALID_SESSION);
