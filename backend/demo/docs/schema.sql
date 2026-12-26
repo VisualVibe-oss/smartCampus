@@ -37,7 +37,7 @@ CREATE TABLE rooms (
 
 CREATE TABLE equipments (
     id    UUID PRIMARY KEY,
-    name  VARCHAR(100) NOT NULL UNIQUE
+    name  VARCHAR(255) NOT NULL UNIQUE
 );
 
 CREATE TABLE room_equipments (
