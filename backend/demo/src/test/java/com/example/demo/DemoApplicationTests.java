@@ -26,6 +26,7 @@ import org.springframework.test.web.servlet.ResultActions;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
@@ -124,10 +125,22 @@ class DemoApplicationTests {
         putJson("/api/equipment/" + equipmentId, """
                 {"name":"Tableau interactif"}
                 """).andExpect(status().isOk()).andExpect(jsonPath("$.name").value("Tableau interactif"));
-        putJson("/api/reservations/" + reservationId, reservationJson(roomId, userId, FUTURE_START,
-                ",\"status\":\"CANCELLED\""))
-                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("CANCELLED"))
+        mvc.perform(patch("/api/reservations/{id}/cancel", reservationId)
+                        .header(HttpHeaders.AUTHORIZATION, userAuth))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("CANCELLED"))
+                .andExpect(jsonPath("$.displayStatus").value("CANCELLED"))
                 .andExpect(jsonPath("$.cancelledAt").isString());
+        // Les anciennes routes génériques PUT et DELETE sur les réservations sont désactivées
+        putJson("/api/reservations/" + reservationId, reservationCreateJson(roomId, FUTURE_START))
+                .andExpect(status().isForbidden());
+        mvc.perform(delete("/api/reservations/{id}", reservationId)
+                        .header(HttpHeaders.AUTHORIZATION, adminAuthorization()))
+                .andExpect(status().isForbidden());
+        // La réservation annulée est conservée dans l'historique
+        mvc.perform(get("/api/reservations/{id}", reservationId).header(HttpHeaders.AUTHORIZATION, userAuth))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("CANCELLED"));
         putJson("/api/rooms/" + roomId, """
                 {"code":"B202","name":"B202","building":"Sciences","capacity":40,"active":false,"equipmentIds":[]}
                 """).andExpect(status().isOk()).andExpect(jsonPath("$.capacity").value(40))
@@ -139,8 +152,14 @@ class DemoApplicationTests {
                 .andExpect(jsonPath("$.role").value("STAFF"))
                 .andExpect(jsonPath("$.active").value(false)).andExpect(jsonPath("$.passwordHash").doesNotExist());
 
-        for (String path : new String[]{"reservations/" + reservationId, "rooms/" + roomId,
-                "equipment/" + equipmentId, "users/" + userId}) {
+        // Suppression CRUD des ressources non référencées (salle, équipement, utilisateur)
+        String deletableEquipmentId = createdId(postJson("/api/equipment", "{\"name\":\"Micro\"}"), "/api/equipment/");
+        String deletableRoomId = createdId(postJson("/api/rooms", """
+                {"code":"D404","name":"D404","building":"Sciences","capacity":15,"equipmentIds":["%s"]}
+                """.formatted(deletableEquipmentId)), "/api/rooms/");
+        String deletableUserId = createUserOther();
+        for (String path : new String[]{"rooms/" + deletableRoomId,
+                "equipment/" + deletableEquipmentId, "users/" + deletableUserId}) {
             mvc.perform(delete("/api/" + path).header(HttpHeaders.AUTHORIZATION, adminAuthorization()))
                     .andExpect(status().isNoContent())
                     .andExpect(content().string(""));
@@ -190,22 +209,29 @@ class DemoApplicationTests {
     }
 
     @Test
-    void revokeRequiresRevokerAndRecordsRevocation() throws Exception {
+    void revokeRequiresAdminPrincipalAndRecordsRevocation() throws Exception {
         String equipmentId = createEquipment();
-        String userId = createUser();
+        createUser();
         String userAuth = security.bearerHeader("amina@example.test", "secret123");
         String adminId = createAdmin();
+        String secondAdminAuth = security.bearerHeader("admin@example.test", "secret123");
         String roomId = createRoom(equipmentId);
         String reservationId = createReservation(roomId, userAuth);
 
-        putJson("/api/reservations/" + reservationId,
-                reservationJson(roomId, userId, FUTURE_START, ",\"status\":\"REVOKED\""))
+        // Un identifiant de révocateur fourni librement par le client est rejeté (400)
+        mvc.perform(patch("/api/admin/reservations/{id}/revoke", reservationId)
+                        .header(HttpHeaders.AUTHORIZATION, secondAdminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"revokedBy\":\"" + adminId + "\",\"reason\":\"Cours prioritaire\"}"))
                 .andExpect(status().isBadRequest());
 
-        putJson("/api/reservations/" + reservationId, reservationJson(roomId, userId, FUTURE_START,
-                ",\"status\":\"REVOKED\",\"revokedBy\":\"" + adminId + "\",\"revocationReason\":\"Cours prioritaire\""))
+        mvc.perform(patch("/api/admin/reservations/{id}/revoke", reservationId)
+                        .header(HttpHeaders.AUTHORIZATION, secondAdminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\":\"Cours prioritaire\"}"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("REVOKED"))
+                .andExpect(jsonPath("$.displayStatus").value("REVOKED"))
                 .andExpect(jsonPath("$.revokedBy").value(adminId))
                 .andExpect(jsonPath("$.revokedAt").isString())
                 .andExpect(jsonPath("$.revocationReason").value("Cours prioritaire"));
@@ -402,11 +428,5 @@ class DemoApplicationTests {
         return """
                 {"roomId":"%s","startAt":"%s"}
                 """.formatted(roomId, startAt);
-    }
-
-    private String reservationJson(String roomId, String userId, String startAt, String extra) {
-        return """
-                {"roomId":"%s","userId":"%s","startAt":"%s"%s}
-                """.formatted(roomId, userId, startAt, extra);
     }
 }

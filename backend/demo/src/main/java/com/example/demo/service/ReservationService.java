@@ -2,8 +2,8 @@ package com.example.demo.service;
 
 import com.example.demo.dto.ReservationCreateRequest;
 import com.example.demo.dto.ReservationDisplayStatus;
-import com.example.demo.dto.ReservationRequest;
 import com.example.demo.dto.ReservationResponse;
+import com.example.demo.dto.ReservationRevokeRequest;
 import com.example.demo.entity.Reservation;
 import com.example.demo.entity.ReservationStatus;
 import com.example.demo.entity.Role;
@@ -109,23 +109,62 @@ public class ReservationService {
     }
 
     @Transactional
-    public ReservationResponse update(UUID id, ReservationRequest request) {
-        Reservation reservation = findReservation(id);
+    public ReservationResponse cancel(UUID id, User currentUser) {
+        User principal = requirePrincipal(currentUser);
         Instant now = Instant.now(clock);
-        applyLegacyUpdate(reservation, request, id, now);
+        Reservation reservation = reservationRepository.findByIdForUpdate(id)
+                .orElseThrow(() -> new ResourceNotFoundException("Réservation introuvable : " + id));
+        if (!reservation.getUser().getId().equals(principal.getId())) {
+            throw new ForbiddenException("Accès refusé : seul le titulaire peut annuler sa réservation.");
+        }
+        if (reservation.getStatus() == ReservationStatus.CANCELLED) {
+            throw new ConflictException("Cette réservation est déjà annulée.");
+        }
+        if (reservation.getStatus() == ReservationStatus.REVOKED) {
+            throw new ConflictException("Cette réservation a déjà été révoquée et ne peut plus être annulée.");
+        }
+        if (!now.isBefore(reservation.getEndAt())) {
+            throw new ConflictException("Une réservation terminée ne peut plus être annulée.");
+        }
+
+        reservation.setStatus(ReservationStatus.CANCELLED);
+        reservation.setCancelledAt(now);
         return toResponse(reservationRepository.saveAndFlush(reservation), now);
     }
 
     @Transactional
-    public void delete(UUID id) {
-        Reservation reservation = findReservation(id);
-        reservationRepository.delete(reservation);
-        reservationRepository.flush();
-    }
+    public ReservationResponse revoke(UUID id, ReservationRevokeRequest request, User currentUser) {
+        User principal = requirePrincipal(currentUser);
+        if (principal.getRole() != Role.ADMIN) {
+            throw new ForbiddenException("Accès refusé : seul un administrateur peut révoquer une réservation.");
+        }
+        Instant now = Instant.now(clock);
+        User admin = userRepository.findById(principal.getId())
+                .orElseThrow(() -> new UnauthorizedException("Administrateur authentifié introuvable."));
+        if (!admin.isActive()) {
+            throw new ForbiddenException("Ce compte administrateur est désactivé.");
+        }
 
-    private Reservation findReservation(UUID id) {
-        return reservationRepository.findByIdWithRoom(id)
+        Reservation reservation = reservationRepository.findByIdForUpdate(id)
                 .orElseThrow(() -> new ResourceNotFoundException("Réservation introuvable : " + id));
+        if (reservation.getStatus() == ReservationStatus.REVOKED) {
+            throw new ConflictException("Cette réservation est déjà révoquée.");
+        }
+        if (reservation.getStatus() == ReservationStatus.CANCELLED) {
+            throw new ConflictException("Une réservation annulée ne peut plus être révoquée.");
+        }
+        if (!now.isBefore(reservation.getEndAt())) {
+            throw new ConflictException("Une réservation terminée ne peut plus être révoquée.");
+        }
+
+        String normalizedReason = (request == null || request.reason() == null || request.reason().isBlank())
+                ? null
+                : request.reason().trim();
+        reservation.setStatus(ReservationStatus.REVOKED);
+        reservation.setRevokedBy(admin);
+        reservation.setRevokedAt(now);
+        reservation.setRevocationReason(normalizedReason);
+        return toResponse(reservationRepository.saveAndFlush(reservation), now);
     }
 
     private User requirePrincipal(User currentUser) {
@@ -133,64 +172,6 @@ public class ReservationService {
             throw new UnauthorizedException("Authentification requise : fournissez un jeton Bearer valide.");
         }
         return currentUser;
-    }
-
-    private void applyLegacyUpdate(Reservation reservation, ReservationRequest request, UUID currentId, Instant now) {
-        Instant startAt = request.startAt();
-        if (startAt.isBefore(now)) {
-            throw new InvalidRequestException("La date de début ne peut pas être dans le passé.");
-        }
-        Instant endAt = startAt.plus(RESERVATION_DURATION);
-
-        Room room = roomRepository.findById(request.roomId())
-                .orElseThrow(() -> new ResourceNotFoundException("Salle introuvable : " + request.roomId()));
-        if (!room.isActive()) {
-            throw new InvalidRequestException("Cette salle est désactivée et n'accepte plus de réservation.");
-        }
-        User user = userRepository.findById(request.userId())
-                .orElseThrow(() -> new ResourceNotFoundException("Utilisateur introuvable : " + request.userId()));
-        if (!user.isActive()) {
-            throw new InvalidRequestException("Ce compte est désactivé et ne peut pas réserver.");
-        }
-
-        ReservationStatus status = request.status() == null ? ReservationStatus.CONFIRMED : request.status();
-        if (status == ReservationStatus.CONFIRMED
-                && reservationRepository.existsOverlap(room.getId(), ReservationStatus.CONFIRMED,
-                        startAt, endAt, currentId)) {
-            throw new ConflictException("Cette salle est déjà réservée sur une période qui se chevauche.");
-        }
-
-        reservation.setRoom(room);
-        reservation.setUser(user);
-        reservation.setStartAt(startAt);
-        reservation.setEndAt(endAt);
-        reservation.setStatus(status);
-        switch (status) {
-            case CONFIRMED -> {
-                reservation.setCancelledAt(null);
-                reservation.setRevokedBy(null);
-                reservation.setRevokedAt(null);
-                reservation.setRevocationReason(null);
-            }
-            case CANCELLED -> {
-                reservation.setCancelledAt(now);
-                reservation.setRevokedBy(null);
-                reservation.setRevokedAt(null);
-                reservation.setRevocationReason(null);
-            }
-            case REVOKED -> {
-                if (request.revokedBy() == null) {
-                    throw new InvalidRequestException("revokedBy est obligatoire pour une révocation.");
-                }
-                User admin = userRepository.findById(request.revokedBy())
-                        .orElseThrow(() -> new ResourceNotFoundException(
-                                "Administrateur introuvable : " + request.revokedBy()));
-                reservation.setRevokedBy(admin);
-                reservation.setRevokedAt(now);
-                reservation.setRevocationReason(
-                        request.revocationReason() == null ? null : request.revocationReason().trim());
-            }
-        }
     }
 
     private ReservationResponse toResponse(Reservation reservation, Instant now) {

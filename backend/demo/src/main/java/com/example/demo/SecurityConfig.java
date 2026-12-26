@@ -99,14 +99,14 @@ public class SecurityConfig {
                 .requestMatchers(HttpMethod.PUT, "/api/equipment/{id}").hasRole("ADMIN")
                 .requestMatchers(HttpMethod.DELETE, "/api/equipment/{id}").hasRole("ADMIN")
 
-                // Réservations : authentification requise et isolation de propriété côté service/repository
+                // Réservations : authentification requise, propriété et transitions contrôlées côté service ;
+                // les anciennes routes génériques PUT et DELETE sont supprimées (refusées par denyAll)
                 .requestMatchers(HttpMethod.GET, "/api/reservations", "/api/reservations/me", "/api/reservations/{id}")
                         .authenticated()
                 .requestMatchers(HttpMethod.HEAD, "/api/reservations", "/api/reservations/me", "/api/reservations/{id}")
                         .authenticated()
                 .requestMatchers(HttpMethod.POST, "/api/reservations").authenticated()
-                .requestMatchers(HttpMethod.PUT, "/api/reservations/{id}").authenticated()
-                .requestMatchers(HttpMethod.DELETE, "/api/reservations/{id}").hasRole("ADMIN")
+                .requestMatchers(HttpMethod.PATCH, "/api/reservations/{id}/cancel").authenticated()
 
                 // Politique denyAll par défaut
                 .anyRequest().denyAll()

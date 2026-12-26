@@ -456,10 +456,15 @@ class CrudRbacSecurityTests {
         mvc.perform(put("/api/reservations/{id}", reservationId)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"roomId":"%s","userId":"%s","startAt":"%s","status":"CANCELLED"}
-                                """.formatted(roomId, studentUser.getId(), FUTURE_START)))
+                                {"roomId":"%s","startAt":"%s"}
+                                """.formatted(roomId, FUTURE_START)))
                 .andExpect(status().isUnauthorized());
         mvc.perform(delete("/api/reservations/{id}", reservationId)).andExpect(status().isUnauthorized());
+        mvc.perform(patch("/api/reservations/{id}/cancel", reservationId)).andExpect(status().isUnauthorized());
+        mvc.perform(patch("/api/admin/reservations/{id}/revoke", reservationId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\":\"Motif\"}"))
+                .andExpect(status().isUnauthorized());
 
         assertThat(reservationRepository.count()).isEqualTo(countBefore);
         assertThat(reservationRepository.findById(UUID.fromString(reservationId)).orElseThrow().getStatus())
@@ -507,11 +512,18 @@ class CrudRbacSecurityTests {
     }
 
     @Test
-    void adminCanPhysicallyDeleteReservation() throws Exception {
+    void legacyPutAndDeleteOnReservationsAreDisabledEvenForAdmin() throws Exception {
+        mvc.perform(put("/api/reservations/{id}", reservationId)
+                        .header(HttpHeaders.AUTHORIZATION, adminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"roomId":"%s","startAt":"%s"}
+                                """.formatted(roomId, FUTURE_START)))
+                .andExpect(status().isForbidden());
         mvc.perform(delete("/api/reservations/{id}", reservationId).header(HttpHeaders.AUTHORIZATION, adminAuth))
-                .andExpect(status().isNoContent());
+                .andExpect(status().isForbidden());
 
-        assertThat(reservationRepository.existsById(UUID.fromString(reservationId))).isFalse();
+        assertThat(reservationRepository.existsById(UUID.fromString(reservationId))).isTrue();
     }
 
     @Test
