@@ -17,6 +17,11 @@ public record UserCreateRequest(
         @NotNull(message = "Le rôle est obligatoire.") Role role,
         Boolean active) {
 
+    public UserCreateRequest {
+        email = email == null ? null : email.trim();
+        fullName = fullName == null ? null : fullName.trim();
+    }
+
     @Override
     public String toString() {
         return "UserCreateRequest[email=" + email

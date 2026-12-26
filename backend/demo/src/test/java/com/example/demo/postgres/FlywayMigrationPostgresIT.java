@@ -16,7 +16,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Cycle de vie Flyway sur une base VIDE : création, validation Hibernate, objets, redémarrage. */
 class FlywayMigrationPostgresIT {
 
-    static final List<String> EXPECTED_VERSIONS = List.of("1", "2", "3", "4", "5", "6", "7", "8", "9");
+    static final List<String> EXPECTED_VERSIONS = List.of("1", "2", "3", "4", "5", "6", "7", "8", "9", "10");
 
     static Flyway flyway(IsolatedDatabase database) {
         return Flyway.configure()
@@ -169,6 +169,13 @@ class FlywayMigrationPostgresIT {
                     .containsEntry("refresh_tokens.id", "uuid")
                     .containsEntry("refresh_tokens.replaced_by", "uuid")
                     .containsEntry("rooms.capacity", "integer");
+
+            Integer equipmentNameMaxLength = jdbc.queryForObject("""
+                    SELECT character_maximum_length
+                    FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'equipments' AND column_name = 'name'
+                    """, Integer.class);
+            assertThat(equipmentNameMaxLength).isEqualTo(255);
         }
     }
 

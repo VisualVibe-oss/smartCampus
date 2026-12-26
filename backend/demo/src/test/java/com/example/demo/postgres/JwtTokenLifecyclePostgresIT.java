@@ -12,6 +12,7 @@ import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MvcResult;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.options;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -139,6 +140,21 @@ class JwtTokenLifecyclePostgresIT extends AbstractJwtPostgresIT {
         mvc.perform(get("/api/auth/me").header(HttpHeaders.AUTHORIZATION, "Bearer " + targetTokens.accessToken()))
                 .andExpect(status().isUnauthorized());
 
+        // Nouvelle connexion refusée en 403 et Refresh Token rejeté en 401 après désactivation
+        CsrfTokens csrf = fetchCsrf();
+        mvc.perform(post("/api/auth/login")
+                        .header(HttpHeaders.ORIGIN, ALLOWED_ORIGIN)
+                        .cookie(csrf.cookie())
+                        .header(CSRF_HEADER, csrf.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"email\":\"target.rev.pg@univ.test\",\"password\":\"" + PASSWORD + "\"}"))
+                .andExpect(status().isForbidden());
+        mvc.perform(post("/api/auth/refresh")
+                        .header(HttpHeaders.ORIGIN, ALLOWED_ORIGIN)
+                        .cookie(csrf.cookie(), new Cookie(REFRESH_COOKIE, targetTokens.refreshToken()))
+                        .header(CSRF_HEADER, csrf.token()))
+                .andExpect(status().isUnauthorized());
+
         // Réactivation -> les anciens jetons restent définitivement révoqués
         mvc.perform(put("/api/users/{id}", targetId)
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminTokens.accessToken())
@@ -149,6 +165,17 @@ class JwtTokenLifecyclePostgresIT extends AbstractJwtPostgresIT {
                 .andExpect(status().isOk());
         mvc.perform(get("/api/auth/me").header(HttpHeaders.AUTHORIZATION, "Bearer " + targetTokens.accessToken()))
                 .andExpect(status().isUnauthorized());
+
+        // Suppression d'un utilisateur disposant de Refresh Tokens ayant subi une rotation (replaced_by NOT NULL)
+        JwtSessionTokens rotatedTargetGen1 = jwtLogin("target.rev.pg@univ.test", PASSWORD);
+        JwtSessionTokens rotatedTargetGen2 = jwtRefresh(rotatedTargetGen1.refreshToken());
+        mvc.perform(delete("/api/users/{id}", targetId)
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminTokens.accessToken()))
+                .andExpect(status().isNoContent());
+        mvc.perform(get("/api/auth/me").header(HttpHeaders.AUTHORIZATION, "Bearer " + rotatedTargetGen2.accessToken()))
+                .andExpect(status().isUnauthorized());
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM refresh_tokens WHERE user_id = ?",
+                Integer.class, targetId)).isZero();
 
         // Les autres comptes ne sont pas affectés
         mvc.perform(get("/api/auth/me").header(HttpHeaders.AUTHORIZATION, "Bearer " + otherTokens.accessToken()))

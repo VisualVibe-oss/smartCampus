@@ -34,6 +34,10 @@ Emplacement : `src/main/resources/db/migration/`.
 | V4 | `V4__add_integrity_constraints.sql` | Unicités, `CHECK` de domaine et de cohérence des états (idempotent). |
 | V5 | `V5__prevent_overlapping_confirmed_reservations.sql` | `EXCLUDE USING gist` anti double-réservation (idempotent). |
 | V6 | `V6__add_supporting_indexes.sql` | Index de clés étrangères et de requêtes (`IF NOT EXISTS`). |
+| V7 | `V7__create_login_attempts.sql` | Table `login_attempts` : suivi persistant des échecs consécutifs de connexion (SC-4/SC-8/SC-9). |
+| V8 | `V8__evolve_auth_sessions_for_jwt_sessions.sql` | Évolution additive de `auth_sessions` (`session_id`, `session_type`, `revoked_at`) pour JWT RS256 et révocation immédiate (SC-187). |
+| V9 | `V9__create_refresh_tokens.sql` | Tables `refresh_token_families` et `refresh_tokens` avec contraintes anti-rejeu et clés étrangères composées (SC-187). |
+| V10 | `V10__widen_equipment_name_to_255.sql` | Élargissement additif de `equipments.name` de `VARCHAR(100)` à `VARCHAR(255)` pour alignement sur le contrat API `EquipmentRequest` (SC-194). |
 
 ### Contraintes garanties par PostgreSQL
 
@@ -44,7 +48,7 @@ Emplacement : `src/main/resources/db/migration/`.
 | Rôles | `users_role_check` : `STUDENT`, `STAFF`, `ADMIN` |
 | Capacité d'une salle | `rooms_capacity_check` : `capacity > 0` |
 | Un code par bâtiment | `uq_rooms_building_code` sur `(building, code)` (même code autorisé dans deux bâtiments) |
-| Nom d'équipement unique (sensible à la casse) | `uq_equipments_name` |
+| Nom d'équipement unique (sensible à la casse, ≤ 255 car.) | `uq_equipments_name`, `VARCHAR(255)` (V10) |
 | Champs texte non vides | `ck_users_*_not_blank`, `ck_rooms_*_not_blank`, `ck_equipments_name_not_blank` |
 | Statuts | `reservations_status_check` : `CONFIRMED`, `CANCELLED`, `REVOKED` |
 | Durée de 168 h exactement | `ck_reservations_duration_168h` : `EXTRACT(EPOCH FROM end_at - start_at) = 604800` |

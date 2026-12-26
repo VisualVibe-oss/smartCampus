@@ -19,7 +19,7 @@ public class Equipment {
     @GeneratedValue(strategy = GenerationType.UUID)
     private UUID id;
 
-    @Column(nullable = false, length = 100, unique = true)
+    @Column(nullable = false, length = 255, unique = true)
     private String name;
 
     @ManyToMany(mappedBy = "equipment")

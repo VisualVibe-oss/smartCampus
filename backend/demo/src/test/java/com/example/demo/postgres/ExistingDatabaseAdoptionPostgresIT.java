@@ -247,12 +247,18 @@ class ExistingDatabaseAdoptionPostgresIT {
             fixtures.session(student, hash1, Instant.now().plus(8, ChronoUnit.HOURS));
             fixtures.session(admin, hash2, Instant.now().plus(8, ChronoUnit.HOURS));
 
-            // 2. Exécute les migrations suivantes (V7, V8, V9).
+            // 2. Exécute les migrations suivantes (V7, V8, V9, V10).
             MigrateResult upgradeResult = FlywayMigrationPostgresIT.flyway(database).migrate();
             assertThat(upgradeResult.success).isTrue();
-            assertThat(upgradeResult.migrationsExecuted).isEqualTo(3);
+            assertThat(upgradeResult.migrationsExecuted).isEqualTo(4);
             assertThat(FlywayMigrationPostgresIT.appliedVersions(jdbc))
                     .isEqualTo(FlywayMigrationPostgresIT.EXPECTED_VERSIONS);
+            Integer equipmentNameMaxLength = jdbc.queryForObject("""
+                    SELECT character_maximum_length
+                    FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'equipments' AND column_name = 'name'
+                    """, Integer.class);
+            assertThat(equipmentNameMaxLength).isEqualTo(255);
 
             // 3. Vérifie que les utilisateurs et sessions opaques existants sont intacts et enrichis.
             assertThat(countRows(jdbc, "users")).isEqualTo(2);
