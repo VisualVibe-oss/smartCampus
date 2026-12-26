@@ -6,7 +6,6 @@ import com.example.demo.exception.UnauthorizedException;
 import com.example.demo.repository.UserRepository;
 import java.util.List;
 import java.util.Objects;
-import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.Authentication;
@@ -19,8 +18,9 @@ import org.springframework.transaction.annotation.Transactional;
  * préservant exactement le contrat RBAC ({@code ROLE_*}) et le principal {@link User}
  * attendus par {@code ReservationController}, {@code AdminController} et {@code ReservationService}.
  *
- * <p>Prépare également l'intégration de {@link SessionStatusChecker} (vérification de {@code sid})
- * pour la mission 13 (SC-189).
+ * <p>En mode JWT, la vérification de l'état de la session ({@code sid}) via
+ * {@link SessionStatusChecker} est strictement obligatoire : l'application refuse de démarrer
+ * sans ce composant et aucune authentification ne peut réussir sans contrôle de session.
  */
 @Service
 @ConditionalOnProperty(prefix = "smartcampus.security.jwt", name = "enabled", havingValue = "true")
@@ -33,35 +33,35 @@ public class JwtAuthenticationResolver {
 
     private final JwtTokenService jwtTokenService;
     private final UserRepository userRepository;
-    private final ObjectProvider<SessionStatusChecker> sessionStatusCheckerProvider;
+    private final SessionStatusChecker sessionStatusChecker;
 
     public JwtAuthenticationResolver(
             JwtTokenService jwtTokenService,
             UserRepository userRepository,
-            ObjectProvider<SessionStatusChecker> sessionStatusCheckerProvider) {
+            SessionStatusChecker sessionStatusChecker) {
         this.jwtTokenService = Objects.requireNonNull(jwtTokenService, "jwtTokenService is required");
         this.userRepository = Objects.requireNonNull(userRepository, "userRepository is required");
-        this.sessionStatusCheckerProvider = Objects.requireNonNull(
-                sessionStatusCheckerProvider, "sessionStatusCheckerProvider is required");
+        this.sessionStatusChecker = Objects.requireNonNull(
+                sessionStatusChecker, "sessionStatusChecker is mandatory when JWT mode is enabled");
     }
 
     @Transactional(readOnly = true)
     public Authentication authenticate(String rawAccessToken) {
         ValidatedAccessToken validated = jwtTokenService.validateAccessToken(rawAccessToken);
-        return authenticateValidated(validated, sessionStatusCheckerProvider.getIfAvailable());
+        return authenticateValidated(validated, sessionStatusChecker);
     }
 
     @Transactional(readOnly = true)
-    public Authentication authenticate(String rawAccessToken, SessionStatusChecker sessionStatusChecker) {
+    public Authentication authenticate(String rawAccessToken, SessionStatusChecker overrideChecker) {
+        Objects.requireNonNull(overrideChecker, "sessionStatusChecker is required");
         ValidatedAccessToken validated = jwtTokenService.validateAccessToken(rawAccessToken);
-        return authenticateValidated(validated, sessionStatusChecker);
+        return authenticateValidated(validated, overrideChecker);
     }
 
     private Authentication authenticateValidated(
             ValidatedAccessToken validated,
-            SessionStatusChecker sessionStatusChecker) {
-        if (sessionStatusChecker != null
-                && !sessionStatusChecker.isSessionActive(validated.sessionId(), validated.userId())) {
+            SessionStatusChecker checker) {
+        if (!checker.isSessionActive(validated.sessionId(), validated.userId())) {
             throw new UnauthorizedException(INVALID_ACCESS_TOKEN);
         }
 

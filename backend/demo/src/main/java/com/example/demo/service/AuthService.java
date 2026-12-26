@@ -1,5 +1,6 @@
 package com.example.demo.service;
 
+import com.example.demo.config.JwtProperties;
 import com.example.demo.dto.LoginRequest;
 import com.example.demo.dto.LoginResponse;
 import com.example.demo.dto.UserResponse;
@@ -7,9 +8,16 @@ import com.example.demo.entity.AuthSession;
 import com.example.demo.entity.AuthSessionType;
 import com.example.demo.entity.User;
 import com.example.demo.exception.ForbiddenException;
+import com.example.demo.exception.RefreshTokenReuseException;
 import com.example.demo.exception.UnauthorizedException;
 import com.example.demo.repository.AuthSessionRepository;
 import com.example.demo.repository.UserRepository;
+import com.example.demo.security.jwt.IssuedAccessToken;
+import com.example.demo.security.jwt.JwtTokenService;
+import com.example.demo.security.jwt.ValidatedAccessToken;
+import com.example.demo.security.refresh.IssuedRefreshTokenSession;
+import com.example.demo.security.refresh.RefreshTokenPersistenceService;
+import com.example.demo.security.refresh.RefreshTokenPersistenceService.RotatedRefreshToken;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -21,7 +29,9 @@ import java.util.Base64;
 import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.Set;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
@@ -38,28 +48,66 @@ public class AuthService {
     static final String INVALID_SESSION =
             "Session invalide ou expirée. Veuillez vous reconnecter.";
 
+    public record AuthLoginOutcome(
+            LoginResponse response,
+            String rawRefreshToken,
+            Instant refreshExpiresAt,
+            Instant issuedAt) {
+
+        public boolean hasRefreshCookie() {
+            return rawRefreshToken != null && !rawRefreshToken.isBlank() && refreshExpiresAt != null;
+        }
+
+        @Override
+        public String toString() {
+            return "AuthLoginOutcome[hasRefreshCookie=" + hasRefreshCookie()
+                    + ", refreshExpiresAt=" + refreshExpiresAt + "]";
+        }
+    }
+
     private final UserRepository userRepository;
     private final AuthSessionRepository sessionRepository;
     private final PasswordEncoder passwordEncoder;
     private final LoginAttemptService loginAttemptService;
+    private final RefreshTokenPersistenceService refreshTokenPersistenceService;
+    private final JwtProperties jwtProperties;
+    private final JwtTokenService jwtTokenService;
     private final Duration sessionTtl;
     private final Set<String> institutionalDomains;
     private final SecureRandom secureRandom = new SecureRandom();
 
-    public AuthService(UserRepository userRepository, AuthSessionRepository sessionRepository,
-            PasswordEncoder passwordEncoder, LoginAttemptService loginAttemptService,
+    public AuthService(
+            UserRepository userRepository,
+            AuthSessionRepository sessionRepository,
+            PasswordEncoder passwordEncoder,
+            LoginAttemptService loginAttemptService,
+            RefreshTokenPersistenceService refreshTokenPersistenceService,
+            JwtProperties jwtProperties,
+            ObjectProvider<JwtTokenService> jwtTokenServiceProvider,
             @Value("${smartcampus.auth.session-ttl:PT8H}") Duration sessionTtl,
             @Value("${smartcampus.auth.institutional-domains:}") String institutionalDomains) {
         this.userRepository = userRepository;
         this.sessionRepository = sessionRepository;
         this.passwordEncoder = passwordEncoder;
         this.loginAttemptService = loginAttemptService;
+        this.refreshTokenPersistenceService = refreshTokenPersistenceService;
+        this.jwtProperties = Objects.requireNonNull(jwtProperties, "jwtProperties is required");
+        this.jwtTokenService = jwtTokenServiceProvider.getIfAvailable();
         this.sessionTtl = sessionTtl;
         this.institutionalDomains = parseDomains(institutionalDomains);
+        if (this.jwtProperties.enabled() && this.jwtTokenService == null) {
+            throw new IllegalStateException(
+                    "JWT mode is enabled (smartcampus.security.jwt.enabled=true) but JwtTokenService is missing.");
+        }
     }
 
     @Transactional
     public LoginResponse login(LoginRequest request) {
+        return loginWithSession(request).response();
+    }
+
+    @Transactional
+    public AuthLoginOutcome loginWithSession(LoginRequest request) {
         String normalizedEmail = loginAttemptService.normalizeIdentifier(request.email());
         checkInstitutionalDomain(normalizedEmail);
 
@@ -76,6 +124,24 @@ public class AuthService {
             throw new ForbiddenException(DISABLED_ACCOUNT);
         }
 
+        if (jwtProperties.enabled()) {
+            // Persistance de la session JWT, famille, Refresh Token initial et émission du JWT dans une même transaction.
+            IssuedRefreshTokenSession refreshSession = refreshTokenPersistenceService.issueSessionAndFamily(user);
+            IssuedAccessToken accessToken = jwtTokenService.issueAccessToken(user, refreshSession.sessionId());
+            loginAttemptService.recordSuccess(normalizedEmail);
+
+            LoginResponse response = new LoginResponse(
+                    accessToken.tokenValue(),
+                    "Bearer",
+                    accessToken.expiresAt(),
+                    toResponse(user));
+            return new AuthLoginOutcome(
+                    response,
+                    refreshSession.rawRefreshToken(),
+                    refreshSession.expiresAt(),
+                    refreshSession.createdAt());
+        }
+
         Instant now = Instant.now();
         sessionRepository.deleteBySessionTypeAndExpiresAtBefore(AuthSessionType.OPAQUE, now);
 
@@ -90,12 +156,50 @@ public class AuthService {
 
         loginAttemptService.recordSuccess(normalizedEmail);
 
-        return new LoginResponse(token, "Bearer", session.getExpiresAt(), toResponse(user));
+        LoginResponse response = new LoginResponse(token, "Bearer", session.getExpiresAt(), toResponse(user));
+        return new AuthLoginOutcome(response, null, null, now);
+    }
+
+    /**
+     * Renouvellement atomique d'une session JWT via son Refresh Token opaque (SC-188).
+     * Si l'émission du nouveau JWT échoue, la rotation est intégralement annulée (rollback).
+     * En cas de réutilisation d'un Refresh Token consommé ou révoqué, la révocation de toute
+     * la famille est persistée ({@code noRollbackFor = RefreshTokenReuseException.class}).
+     */
+    @Transactional(noRollbackFor = RefreshTokenReuseException.class)
+    public AuthLoginOutcome refreshJwtSession(String rawRefreshToken) {
+        if (!jwtProperties.enabled()) {
+            throw new UnauthorizedException(INVALID_SESSION);
+        }
+        RotatedRefreshToken rotated = refreshTokenPersistenceService.rotateWithUser(
+                rawRefreshToken,
+                refreshTokenPersistenceService.properties().ttl());
+        IssuedAccessToken newAccessToken = jwtTokenService.issueAccessToken(
+                rotated.user(),
+                rotated.session().sessionId());
+
+        LoginResponse response = new LoginResponse(
+                newAccessToken.tokenValue(),
+                "Bearer",
+                newAccessToken.expiresAt(),
+                toResponse(rotated.user()));
+        return new AuthLoginOutcome(
+                response,
+                rotated.session().rawRefreshToken(),
+                rotated.session().expiresAt(),
+                rotated.session().createdAt());
     }
 
     public UserResponse currentUser(String bearerToken) {
         AuthSession session = findActiveSession(bearerToken);
         return toResponse(session.getUser());
+    }
+
+    public UserResponse currentUserFromPrincipal(User user) {
+        if (user == null || user.getId() == null) {
+            throw new UnauthorizedException(SESSION_REQUIRED);
+        }
+        return toResponse(user);
     }
 
     public User authenticateBearerToken(String bearerToken) {
@@ -107,6 +211,34 @@ public class AuthService {
         AuthSession session = findActiveSession(bearerToken);
         sessionRepository.delete(session);
         sessionRepository.flush();
+    }
+
+    /**
+     * Déconnexion immédiate en mode JWT (SC-189) :
+     * révoque la session courante et sa famille de Refresh Tokens, que le client fournisse
+     * un Access Token JWT valide ou (si l'Access Token est expiré) un cookie Refresh Token valide.
+     */
+    @Transactional
+    public void logoutJwtSession(ValidatedAccessToken validatedAccessToken, String rawRefreshToken) {
+        if (!jwtProperties.enabled()) {
+            throw new UnauthorizedException(INVALID_SESSION);
+        }
+        if (validatedAccessToken != null) {
+            refreshTokenPersistenceService.revokeSession(validatedAccessToken.sessionId());
+            return;
+        }
+        if (rawRefreshToken != null && !rawRefreshToken.isBlank()) {
+            boolean revoked = refreshTokenPersistenceService.revokeSessionByRefreshToken(rawRefreshToken);
+            if (revoked) {
+                return;
+            }
+            throw new UnauthorizedException(INVALID_SESSION);
+        }
+        throw new UnauthorizedException(SESSION_REQUIRED);
+    }
+
+    public boolean isJwtModeEnabled() {
+        return jwtProperties.enabled();
     }
 
     private AuthSession findActiveSession(String bearerToken) {

@@ -22,6 +22,16 @@ public interface RefreshTokenRepository extends JpaRepository<RefreshToken, UUID
             FROM RefreshToken token
             JOIN FETCH token.user
             JOIN FETCH token.family
+            WHERE token.id = :id
+            """)
+    Optional<RefreshToken> findByIdForUpdate(@Param("id") UUID id);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("""
+            SELECT token
+            FROM RefreshToken token
+            JOIN FETCH token.user
+            JOIN FETCH token.family
             WHERE token.tokenHash = :tokenHash
             """)
     Optional<RefreshToken> findByTokenHashForUpdate(@Param("tokenHash") String tokenHash);
@@ -53,6 +63,12 @@ public interface RefreshTokenRepository extends JpaRepository<RefreshToken, UUID
     @Modifying(flushAutomatically = true, clearAutomatically = true)
     @Query("UPDATE RefreshToken token SET token.replacedBy = NULL WHERE token.user.id = :userId")
     int clearReplacedByForUser(@Param("userId") UUID userId);
+
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("UPDATE RefreshToken token SET token.replacedBy = NULL WHERE token.family.id = :familyId")
+    int clearReplacedByForFamily(@Param("familyId") UUID familyId);
+
+    long deleteByFamily_Id(UUID familyId);
 
     long deleteByUser_Id(UUID userId);
 }

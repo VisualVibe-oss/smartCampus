@@ -3,11 +3,22 @@ package com.example.demo.controller;
 import com.example.demo.dto.LoginRequest;
 import com.example.demo.dto.LoginResponse;
 import com.example.demo.dto.UserResponse;
+import com.example.demo.entity.User;
 import com.example.demo.exception.UnauthorizedException;
+import com.example.demo.security.cookie.RefreshTokenCookieService;
+import com.example.demo.security.jwt.ValidatedAccessToken;
 import com.example.demo.service.AuthService;
+import com.example.demo.service.AuthService.AuthLoginOutcome;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
+import java.util.Map;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.ResponseCookie;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.security.web.csrf.CsrfToken;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -22,27 +33,89 @@ public class AuthController {
     private static final String BEARER_PREFIX = "Bearer ";
 
     private final AuthService service;
+    private final RefreshTokenCookieService cookieService;
 
-    public AuthController(AuthService service) {
+    public AuthController(AuthService service, RefreshTokenCookieService cookieService) {
         this.service = service;
+        this.cookieService = cookieService;
     }
 
     @PostMapping("/login")
-    public LoginResponse login(@Valid @RequestBody LoginRequest request) {
-        return service.login(request);
+    public ResponseEntity<LoginResponse> login(
+            @Valid @RequestBody LoginRequest request,
+            HttpServletResponse response) {
+        AuthLoginOutcome outcome = service.loginWithSession(request);
+        if (outcome.hasRefreshCookie()) {
+            ResponseCookie cookie = cookieService.createRefreshCookie(
+                    outcome.rawRefreshToken(),
+                    outcome.refreshExpiresAt(),
+                    outcome.issuedAt());
+            response.addHeader(HttpHeaders.SET_COOKIE, cookie.toString());
+        }
+        return ResponseEntity.ok(outcome.response());
     }
 
     @GetMapping("/me")
     public UserResponse me(
+            @AuthenticationPrincipal User currentUser,
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorization) {
+        if (service.isJwtModeEnabled()) {
+            return service.currentUserFromPrincipal(currentUser);
+        }
         return service.currentUser(extractBearerToken(authorization));
+    }
+
+    @PostMapping("/refresh")
+    public ResponseEntity<LoginResponse> refresh(
+            HttpServletRequest request,
+            HttpServletResponse response) {
+        String rawRefreshToken = cookieService.extractRefreshToken(request).orElse(null);
+        try {
+            AuthLoginOutcome outcome = service.refreshJwtSession(rawRefreshToken);
+            ResponseCookie rotatedCookie = cookieService.createRefreshCookie(
+                    outcome.rawRefreshToken(),
+                    outcome.refreshExpiresAt(),
+                    outcome.issuedAt());
+            response.addHeader(HttpHeaders.SET_COOKIE, rotatedCookie.toString());
+            return ResponseEntity.ok(outcome.response());
+        } catch (UnauthorizedException exception) {
+            response.addHeader(HttpHeaders.SET_COOKIE, cookieService.clearRefreshCookie().toString());
+            throw exception;
+        }
     }
 
     @PostMapping("/logout")
     public ResponseEntity<Void> logout(
-            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorization) {
-        service.logout(extractBearerToken(authorization));
+            Authentication authentication,
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorization,
+            HttpServletRequest request,
+            HttpServletResponse response) {
+        if (!service.isJwtModeEnabled()) {
+            service.logout(extractBearerToken(authorization));
+            return ResponseEntity.noContent().build();
+        }
+
+        // Efface systématiquement le cookie Refresh Token avec les mêmes paramètres Path/Domain/SameSite/Secure.
+        response.addHeader(HttpHeaders.SET_COOKIE, cookieService.clearRefreshCookie().toString());
+        ValidatedAccessToken validatedAccessToken =
+                (authentication != null && authentication.getDetails() instanceof ValidatedAccessToken validated)
+                        ? validated
+                        : null;
+        String rawRefreshToken = cookieService.extractRefreshToken(request).orElse(null);
+        service.logoutJwtSession(validatedAccessToken, rawRefreshToken);
         return ResponseEntity.noContent().build();
+    }
+
+    @GetMapping("/csrf")
+    public Map<String, String> csrf(CsrfToken csrfToken) {
+        if (!service.isJwtModeEnabled() || csrfToken == null) {
+            throw new UnauthorizedException("Endpoint CSRF disponible uniquement en mode JWT.");
+        }
+        // Force la matérialisation du jeton différé afin que le cookie XSRF-TOKEN soit émis.
+        return Map.of(
+                "headerName", csrfToken.getHeaderName(),
+                "parameterName", csrfToken.getParameterName(),
+                "token", csrfToken.getToken());
     }
 
     private String extractBearerToken(String authorization) {

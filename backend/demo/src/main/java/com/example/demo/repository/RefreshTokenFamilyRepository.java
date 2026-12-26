@@ -24,6 +24,16 @@ public interface RefreshTokenFamilyRepository extends JpaRepository<RefreshToken
     @Query("SELECT f FROM RefreshTokenFamily f WHERE f.sessionId = :sessionId")
     Optional<RefreshTokenFamily> findBySessionIdForUpdate(@Param("sessionId") UUID sessionId);
 
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("""
+            SELECT f
+            FROM RefreshTokenFamily f
+            WHERE f.user.id = :userId
+              AND f.revokedAt IS NULL
+            ORDER BY f.id ASC
+            """)
+    List<RefreshTokenFamily> findActiveByUserIdForUpdateOrdered(@Param("userId") UUID userId);
+
     List<RefreshTokenFamily> findByUser_Id(UUID userId);
 
     @Modifying(flushAutomatically = true, clearAutomatically = true)

@@ -1,11 +1,15 @@
 package com.example.demo;
 
+import com.example.demo.entity.AuthSession;
+import com.example.demo.entity.AuthSessionType;
 import com.example.demo.entity.Role;
 import com.example.demo.entity.User;
 import com.example.demo.exception.ForbiddenException;
 import com.example.demo.exception.UnauthorizedException;
 import com.example.demo.repository.AuthSessionRepository;
 import com.example.demo.repository.LoginAttemptRepository;
+import com.example.demo.repository.RefreshTokenFamilyRepository;
+import com.example.demo.repository.RefreshTokenRepository;
 import com.example.demo.repository.ReservationRepository;
 import com.example.demo.repository.RoomRepository;
 import com.example.demo.repository.UserRepository;
@@ -13,12 +17,15 @@ import com.example.demo.security.jwt.IssuedAccessToken;
 import com.example.demo.security.jwt.JwtAuthenticationResolver;
 import com.example.demo.security.jwt.JwtTokenService;
 import com.example.demo.security.jwt.ValidatedAccessToken;
+import com.example.demo.security.refresh.IssuedRefreshTokenSession;
+import com.example.demo.security.refresh.RefreshTokenPersistenceService;
 import com.example.demo.service.ReservationService;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyPair;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.UUID;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -38,15 +45,16 @@ import org.springframework.test.web.servlet.MockMvc;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
- * Test d'intégration Spring vérifiant :
+ * Test d'intégration Spring en mode JWT activé vérifiant :
  * - le chargement des clés RSA depuis des fichiers externes temporaires ;
  * - la réutilisation du bean {@link Clock} unique de {@code TimeConfig} ;
+ * - la vérification obligatoire de l'état de session ({@code sid}) en mode JWT ;
  * - la préservation du contrat RBAC et du principal {@link User} utilisé par {@link ReservationService} ;
- * - le hook de vérification d'état de session par {@code sid} (mission 13) ;
- * - l'absence de fallback ambigu entre JWT et sessions opaques sur les endpoints actuels.
+ * - le rejet strict d'une session opaque présentée sur les endpoints en mode JWT (aucun fallback ambigu).
  */
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:smartcampus-jwt-context-test;DB_CLOSE_DELAY=-1",
@@ -100,9 +108,12 @@ class JwtSpringContextIntegrationTests {
     @Autowired MockMvc mvc;
     @Autowired JwtTokenService jwtTokenService;
     @Autowired JwtAuthenticationResolver jwtAuthenticationResolver;
+    @Autowired RefreshTokenPersistenceService refreshTokenPersistenceService;
     @Autowired ReservationService reservationService;
     @Autowired ReservationRepository reservationRepository;
     @Autowired RoomRepository roomRepository;
+    @Autowired RefreshTokenRepository refreshTokenRepository;
+    @Autowired RefreshTokenFamilyRepository refreshTokenFamilyRepository;
     @Autowired AuthSessionRepository authSessionRepository;
     @Autowired LoginAttemptRepository loginAttemptRepository;
     @Autowired UserRepository userRepository;
@@ -115,6 +126,8 @@ class JwtSpringContextIntegrationTests {
         security = new SecurityTestSupport(mvc, userRepository, passwordEncoder);
         reservationRepository.deleteAll();
         roomRepository.deleteAll();
+        refreshTokenRepository.deleteAll();
+        refreshTokenFamilyRepository.deleteAll();
         loginAttemptRepository.deleteAll();
         authSessionRepository.deleteAll();
         userRepository.deleteAll();
@@ -127,16 +140,19 @@ class JwtSpringContextIntegrationTests {
     }
 
     @Test
-    void jwtPrincipalPreservesRbacAndReservationServiceContractAndSupportsSidCheck() {
+    void jwtPrincipalEnforcesMandatorySessionCheckPreservesRbacAndReservationContract() throws Exception {
         User student = security.seedUser("jwt.student@univ.test", "ValidPass123!", "Student Jwt", Role.STUDENT, true);
-        UUID sessionId = UUID.randomUUID();
-        IssuedAccessToken issued = jwtTokenService.issueAccessToken(student, sessionId);
 
-        // Session active via SessionStatusChecker (préparation mission 13)
-        Authentication auth = jwtAuthenticationResolver.authenticate(
-                issued.tokenValue(),
-                (sid, uid) -> sid.equals(sessionId) && uid.equals(student.getId()));
+        // Un JWT dont le sid n'existe pas en base est obligatoirement rejeté en mode JWT.
+        IssuedAccessToken orphanJwt = jwtTokenService.issueAccessToken(student, UUID.randomUUID());
+        assertThatThrownBy(() -> jwtAuthenticationResolver.authenticate(orphanJwt.tokenValue()))
+                .isInstanceOf(UnauthorizedException.class);
 
+        // Avec une session JWT persistée active : authentification et /api/auth/me réussissent.
+        IssuedRefreshTokenSession session = refreshTokenPersistenceService.issueSessionAndFamily(student);
+        IssuedAccessToken issued = jwtTokenService.issueAccessToken(student, session.sessionId());
+
+        Authentication auth = jwtAuthenticationResolver.authenticate(issued.tokenValue());
         assertThat(auth.getPrincipal()).isInstanceOf(User.class);
         User principal = (User) auth.getPrincipal();
         assertThat(principal.getId()).isEqualTo(student.getId());
@@ -145,38 +161,57 @@ class JwtSpringContextIntegrationTests {
                 .extracting("authority")
                 .containsExactly("ROLE_STUDENT");
         assertThat(auth.getDetails()).isInstanceOf(ValidatedAccessToken.class);
-        assertThat(((ValidatedAccessToken) auth.getDetails()).sessionId()).isEqualTo(sessionId);
+        assertThat(((ValidatedAccessToken) auth.getDetails()).sessionId()).isEqualTo(session.sessionId());
 
-        // Contrat ReservationService préservé avec le principal résolu depuis le JWT
+        mvc.perform(get("/api/auth/me").header(HttpHeaders.AUTHORIZATION, "Bearer " + issued.tokenValue()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.email").value("jwt.student@univ.test"))
+                .andExpect(jsonPath("$.role").value("STUDENT"));
+
+        // Contrat ReservationService préservé avec le principal résolu depuis le JWT.
         assertThat(reservationService.findMine(principal)).isEmpty();
 
-        // Session révoquée par sid -> rejetée immédiatement même si JWT non expiré
-        assertThatThrownBy(() -> jwtAuthenticationResolver.authenticate(
-                issued.tokenValue(),
-                (sid, uid) -> false))
-                .isInstanceOf(UnauthorizedException.class);
-
-        // Rôle modifié en base -> rejeté (pas d'escalade ou de rôle périmé)
+        // Rôle modifié en base -> rejeté (pas d'escalade ou de rôle périmé).
         student.setRole(Role.STAFF);
         userRepository.saveAndFlush(student);
         assertThatThrownBy(() -> jwtAuthenticationResolver.authenticate(issued.tokenValue()))
                 .isInstanceOf(UnauthorizedException.class);
 
-        // Compte désactivé -> 403 Forbidden
+        // Compte désactivé -> 403 Forbidden.
         student.setRole(Role.STUDENT);
         student.setActive(false);
         userRepository.saveAndFlush(student);
         assertThatThrownBy(() -> jwtAuthenticationResolver.authenticate(issued.tokenValue()))
                 .isInstanceOf(ForbiddenException.class);
+
+        // Session révoquée par sid -> rejetée immédiatement même si JWT non expiré et compte réactivé.
+        student.setActive(true);
+        userRepository.saveAndFlush(student);
+        refreshTokenPersistenceService.revokeSession(session.sessionId());
+        assertThatThrownBy(() -> jwtAuthenticationResolver.authenticate(issued.tokenValue()))
+                .isInstanceOf(UnauthorizedException.class);
     }
 
     @Test
-    void currentOpaqueEndpointsDoNotAcceptJwtThroughAmbiguousFallback() throws Exception {
-        User student = security.seedUser("opaque.only@univ.test", "ValidPass123!", "Opaque Only", Role.STUDENT, true);
-        IssuedAccessToken jwt = jwtTokenService.issueAccessToken(student, UUID.randomUUID());
+    void jwtModeRejectsOpaqueSessionTokenWithoutAmbiguousFallback() throws Exception {
+        User student = security.seedUser("opaque.rejected@univ.test", "ValidPass123!", "Opaque Rejected",
+                Role.STUDENT, true);
 
-        // Le filtre actuel n'accepte que les sessions opaques : aucun fallback ambigu vers JWT.
-        mvc.perform(get("/api/auth/me").header(HttpHeaders.AUTHORIZATION, "Bearer " + jwt.tokenValue()))
+        AuthSession opaqueSession = new AuthSession();
+        opaqueSession.setSessionType(AuthSessionType.OPAQUE);
+        opaqueSession.setTokenHash("a".repeat(64));
+        opaqueSession.setUser(student);
+        opaqueSession.setCreatedAt(Instant.now());
+        opaqueSession.setExpiresAt(Instant.now().plusSeconds(3600));
+        authSessionRepository.saveAndFlush(opaqueSession);
+
+        // Même si une session opaque existe en base, un JWT forgé sur son sid est refusé (type OPAQUE != JWT)
+        IssuedAccessToken jwtOnOpaqueSid = jwtTokenService.issueAccessToken(student, opaqueSession.getSessionId());
+        mvc.perform(get("/api/auth/me").header(HttpHeaders.AUTHORIZATION, "Bearer " + jwtOnOpaqueSid.tokenValue()))
+                .andExpect(status().isUnauthorized());
+
+        // Et un jeton opaque brut est également refusé en mode JWT (aucun fallback silencieux).
+        mvc.perform(get("/api/auth/me").header(HttpHeaders.AUTHORIZATION, "Bearer some-opaque-token"))
                 .andExpect(status().isUnauthorized());
     }
 }

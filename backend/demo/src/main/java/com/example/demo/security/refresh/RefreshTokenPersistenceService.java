@@ -2,26 +2,45 @@ package com.example.demo.security.refresh;
 
 import com.example.demo.config.RefreshTokenProperties;
 import com.example.demo.entity.AuthSession;
+import com.example.demo.entity.AuthSessionType;
 import com.example.demo.entity.RefreshToken;
 import com.example.demo.entity.RefreshTokenFamily;
 import com.example.demo.entity.User;
+import com.example.demo.exception.RefreshTokenReuseException;
 import com.example.demo.exception.UnauthorizedException;
 import com.example.demo.repository.AuthSessionRepository;
 import com.example.demo.repository.RefreshTokenFamilyRepository;
 import com.example.demo.repository.RefreshTokenRepository;
+import com.example.demo.repository.UserRepository;
+import com.example.demo.service.LoginAttemptService;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 /**
  * Persistance transactionnelle des sessions JWT ({@code sid}), des familles de Refresh Tokens
- * et des générations successives (SC-187), préparant la rotation atomique (SC-188) et la
- * révocation immédiate (SC-189) sans exposer encore d'endpoint HTTP.
+ * et des générations successives (SC-187, SC-188, SC-189).
+ *
+ * <h3>Ordre canonique d'acquisition des verrous (anti-deadlock PostgreSQL)</h3>
+ * Toutes les opérations concurrentes acquièrent systématiquement les verrous pessimistes
+ * ({@code SELECT ... FOR UPDATE}) dans l'ordre descendant strict :
+ * <ol>
+ *   <li>{@code users} (par {@code id ASC}, uniquement lors des mutations utilisateur dans {@code UserService}) ;</li>
+ *   <li>{@code auth_sessions} (par {@code session_id} ou par {@code user_id ORDER BY id ASC}) ;</li>
+ *   <li>{@code refresh_token_families} (par {@code id} ou par {@code user_id ORDER BY id ASC}) ;</li>
+ *   <li>{@code refresh_tokens} (par {@code id} ou par {@code family_id}).</li>
+ * </ol>
+ * Les vérifications d'état (session, famille, token, utilisateur) sont toujours effectuées
+ * <strong>après</strong> l'acquisition des verrous.
  */
 @Service
 @EnableConfigurationProperties(RefreshTokenProperties.class)
@@ -30,9 +49,20 @@ public class RefreshTokenPersistenceService {
     static final String INVALID_REFRESH_TOKEN =
             "Jeton de rafraîchissement invalide, expiré ou révoqué. Veuillez vous reconnecter.";
 
+    private static final Logger SECURITY_LOGGER = LoggerFactory.getLogger(
+            LoginAttemptService.SECURITY_AUDIT_LOGGER_NAME);
+
+    public record RotatedRefreshToken(IssuedRefreshTokenSession session, User user) {
+        public RotatedRefreshToken {
+            Objects.requireNonNull(session, "session is required");
+            Objects.requireNonNull(user, "user is required");
+        }
+    }
+
     private final AuthSessionRepository authSessionRepository;
     private final RefreshTokenFamilyRepository familyRepository;
     private final RefreshTokenRepository refreshTokenRepository;
+    private final UserRepository userRepository;
     private final RefreshTokenGenerator refreshTokenGenerator;
     private final RefreshTokenProperties properties;
     private final Clock clock;
@@ -41,12 +71,14 @@ public class RefreshTokenPersistenceService {
             AuthSessionRepository authSessionRepository,
             RefreshTokenFamilyRepository familyRepository,
             RefreshTokenRepository refreshTokenRepository,
+            UserRepository userRepository,
             RefreshTokenGenerator refreshTokenGenerator,
             RefreshTokenProperties properties,
             Clock clock) {
         this.authSessionRepository = authSessionRepository;
         this.familyRepository = familyRepository;
         this.refreshTokenRepository = refreshTokenRepository;
+        this.userRepository = userRepository;
         this.refreshTokenGenerator = refreshTokenGenerator;
         this.properties = properties;
         this.clock = clock;
@@ -100,19 +132,27 @@ public class RefreshTokenPersistenceService {
                 familyExpiresAt);
     }
 
-    /**
-     * Mécanisme transactionnel préparé pour la rotation atomique (mission 12 / SC-188).
-     * Conserve l'ancien token consommé ({@code consumed_at}, {@code replaced_by}) pour permettre
-     * la détection de réutilisation ; en cas de rejeu, révoque toute la famille et la session
-     * sans rollback de la révocation.
-     */
-    @Transactional(noRollbackFor = UnauthorizedException.class)
+    @Transactional(noRollbackFor = RefreshTokenReuseException.class)
     public IssuedRefreshTokenSession rotate(String rawRefreshToken) {
-        return rotate(rawRefreshToken, properties.ttl());
+        return rotateWithUser(rawRefreshToken, properties.ttl()).session();
     }
 
-    @Transactional(noRollbackFor = UnauthorizedException.class)
+    @Transactional(noRollbackFor = RefreshTokenReuseException.class)
     public IssuedRefreshTokenSession rotate(String rawRefreshToken, Duration refreshTokenTtl) {
+        return rotateWithUser(rawRefreshToken, refreshTokenTtl).session();
+    }
+
+    /**
+     * Rotation atomique à usage unique respectant l'ordre canonique des verrous
+     * ({@code auth_sessions -> refresh_token_families -> refresh_tokens}).
+     *
+     * <p>Toute présentation d'un token déjà consommé ou révoqué déclenche la révocation
+     * persistante de toute la famille et de la session associée (sans affecter les autres
+     * sessions indépendantes du compte), journalise un événement de sécurité sans secret
+     * et lève {@link RefreshTokenReuseException} (marquée {@code noRollbackFor}).
+     */
+    @Transactional(noRollbackFor = RefreshTokenReuseException.class)
+    public RotatedRefreshToken rotateWithUser(String rawRefreshToken, Duration refreshTokenTtl) {
         if (rawRefreshToken == null || rawRefreshToken.isBlank()) {
             throw new UnauthorizedException(INVALID_REFRESH_TOKEN);
         }
@@ -121,31 +161,55 @@ public class RefreshTokenPersistenceService {
         }
 
         String tokenHash = refreshTokenGenerator.hash(rawRefreshToken.trim());
-        RefreshToken currentToken = refreshTokenRepository.findByTokenHashForUpdate(tokenHash)
-                .orElseThrow(() -> new UnauthorizedException(INVALID_REFRESH_TOKEN));
 
-        RefreshTokenFamily family = familyRepository.findByIdForUpdate(currentToken.getFamily().getId())
+        // Lecture non verrouillée des identifiants immuables pour acquérir les verrous dans l'ordre canonique.
+        RefreshToken tokenRef = refreshTokenRepository.findByTokenHash(tokenHash)
+                .orElseThrow(() -> new UnauthorizedException(INVALID_REFRESH_TOKEN));
+        UUID sessionId = tokenRef.getSessionId();
+        UUID familyId = tokenRef.getFamily().getId();
+        UUID tokenId = tokenRef.getId();
+
+        // Verrou niveau 2 : auth_sessions
+        AuthSession session = authSessionRepository.findBySessionIdForUpdate(sessionId)
+                .orElseThrow(() -> new UnauthorizedException(INVALID_REFRESH_TOKEN));
+        // Verrou niveau 3 : refresh_token_families
+        RefreshTokenFamily family = familyRepository.findByIdForUpdate(familyId)
+                .orElseThrow(() -> new UnauthorizedException(INVALID_REFRESH_TOKEN));
+        // Verrou niveau 4 : refresh_tokens
+        RefreshToken currentToken = refreshTokenRepository.findByIdForUpdate(tokenId)
                 .orElseThrow(() -> new UnauthorizedException(INVALID_REFRESH_TOKEN));
 
         Instant now = Instant.now(clock);
 
-        // Détection de réutilisation : un jeton déjà consommé entraîne la révocation immédiate de toute la famille.
-        if (currentToken.isConsumed()) {
-            revokeFamilyAndSessionInternal(family.getId(), currentToken.getSessionId(), now);
-            throw new UnauthorizedException(INVALID_REFRESH_TOKEN);
+        // Rejeu / réutilisation d'un token déjà consommé ou révoqué -> révocation persistante de toute la famille.
+        if (currentToken.isConsumed() || currentToken.isRevoked()) {
+            String reason = currentToken.isConsumed() ? "CONSUMED_TOKEN_REUSE" : "REVOKED_TOKEN_REUSE";
+            revokeLockedSessionAndFamily(session, family, now);
+            SECURITY_LOGGER.warn(
+                    "SECURITY_EVENT event=REFRESH_TOKEN_REUSE_DETECTED reason={} sessionId={} familyId={} "
+                            + "tokenId={} generation={} occurredAt={}",
+                    reason,
+                    session.getSessionId(),
+                    family.getId(),
+                    currentToken.getId(),
+                    currentToken.getGeneration(),
+                    now);
+            throw new RefreshTokenReuseException(INVALID_REFRESH_TOKEN);
         }
 
-        if (currentToken.isRevoked()
+        if (session.getSessionType() != AuthSessionType.JWT
+                || !session.isActiveAt(now)
                 || family.isRevoked()
-                || currentToken.isExpiredAt(now)
-                || family.isExpiredAt(now)) {
+                || family.isExpiredAt(now)
+                || currentToken.isExpiredAt(now)) {
             throw new UnauthorizedException(INVALID_REFRESH_TOKEN);
         }
 
-        User user = currentToken.getUser();
+        User user = userRepository.findById(currentToken.getUser().getId())
+                .orElseThrow(() -> new UnauthorizedException(INVALID_REFRESH_TOKEN));
         if (!user.isActive()) {
-            revokeFamilyAndSessionInternal(family.getId(), currentToken.getSessionId(), now);
-            throw new UnauthorizedException(INVALID_REFRESH_TOKEN);
+            revokeLockedSessionAndFamily(session, family, now);
+            throw new RefreshTokenReuseException(INVALID_REFRESH_TOKEN);
         }
 
         Instant familyExpiresAt = family.getExpiresAt();
@@ -157,7 +221,7 @@ public class RefreshTokenPersistenceService {
         GeneratedRefreshToken generated = refreshTokenGenerator.generate();
         RefreshToken replacement = RefreshToken.issue(
                 user,
-                currentToken.getSessionId(),
+                session.getSessionId(),
                 family,
                 currentToken.getGeneration() + 1,
                 generated.tokenHash(),
@@ -169,8 +233,8 @@ public class RefreshTokenPersistenceService {
         currentToken.consume(now, replacement.getId());
         refreshTokenRepository.saveAndFlush(currentToken);
 
-        return new IssuedRefreshTokenSession(
-                currentToken.getSessionId(),
+        IssuedRefreshTokenSession issued = new IssuedRefreshTokenSession(
+                session.getSessionId(),
                 family.getId(),
                 replacement.getId(),
                 replacement.getGeneration(),
@@ -178,40 +242,103 @@ public class RefreshTokenPersistenceService {
                 now,
                 replacementExpiresAt,
                 familyExpiresAt);
+        return new RotatedRefreshToken(issued, user);
     }
 
+    /**
+     * Révoque immédiatement une session ({@code sid}), sa famille et toutes ses générations actives
+     * en respectant l'ordre canonique des verrous ({@code auth_sessions -> refresh_token_families -> refresh_tokens}).
+     */
     @Transactional
     public void revokeSession(UUID sessionId) {
         Objects.requireNonNull(sessionId, "sessionId is required");
         Instant now = Instant.now(clock);
-        familyRepository.findBySessionIdForUpdate(sessionId).ifPresent(family -> {
-            refreshTokenRepository.revokeActiveFamily(family.getId(), now);
-            familyRepository.revokeFamily(family.getId(), now);
-        });
-        authSessionRepository.revokeBySessionId(sessionId, now);
+
+        Optional<AuthSession> lockedSession = authSessionRepository.findBySessionIdForUpdate(sessionId);
+        if (lockedSession.isEmpty()) {
+            return;
+        }
+        AuthSession session = lockedSession.get();
+        Optional<RefreshTokenFamily> lockedFamily = familyRepository.findBySessionIdForUpdate(sessionId);
+        if (lockedFamily.isPresent()) {
+            revokeLockedSessionAndFamily(session, lockedFamily.get(), now);
+        } else {
+            session.revoke(now);
+            authSessionRepository.saveAndFlush(session);
+        }
     }
 
+    /**
+     * Révoque la session identifiée par un Refresh Token brut (ex. déconnexion alors que
+     * l'Access Token JWT est déjà expiré). Retourne {@code true} si une session correspondante
+     * a été trouvée.
+     */
+    @Transactional
+    public boolean revokeSessionByRefreshToken(String rawRefreshToken) {
+        if (rawRefreshToken == null || rawRefreshToken.isBlank()) {
+            return false;
+        }
+        String tokenHash = refreshTokenGenerator.hash(rawRefreshToken.trim());
+        Optional<RefreshToken> tokenRef = refreshTokenRepository.findByTokenHash(tokenHash);
+        if (tokenRef.isEmpty()) {
+            return false;
+        }
+        revokeSession(tokenRef.get().getSessionId());
+        return true;
+    }
+
+    /**
+     * Révoque toutes les sessions actives (JWT et opaques), familles et Refresh Tokens d'un utilisateur
+     * dans l'ordre canonique des verrous ({@code auth_sessions -> refresh_token_families -> refresh_tokens}).
+     * Lorsqu'appelée depuis {@code UserService.update}, le verrou niveau 1 ({@code users}) est déjà détenu.
+     */
     @Transactional
     public void revokeAllForUser(UUID userId) {
         Objects.requireNonNull(userId, "userId is required");
         Instant now = Instant.now(clock);
+
+        // Verrou niveau 2 : auth_sessions actives triées par id ASC
+        List<AuthSession> activeSessions = authSessionRepository.findActiveByUserIdForUpdateOrdered(userId);
+        for (AuthSession session : activeSessions) {
+            session.revoke(now);
+        }
+        if (!activeSessions.isEmpty()) {
+            authSessionRepository.saveAllAndFlush(activeSessions);
+        }
+
+        // Verrou niveau 3 : refresh_token_families actives triées par id ASC
+        List<RefreshTokenFamily> activeFamilies = familyRepository.findActiveByUserIdForUpdateOrdered(userId);
+        for (RefreshTokenFamily family : activeFamilies) {
+            family.revoke(now);
+        }
+        if (!activeFamilies.isEmpty()) {
+            familyRepository.saveAllAndFlush(activeFamilies);
+        }
+
+        // Verrou niveau 4 : refresh_tokens actifs de l'utilisateur
         refreshTokenRepository.revokeAllActiveForUser(userId, now);
-        familyRepository.revokeAllActiveForUser(userId, now);
-        authSessionRepository.revokeAllActiveForUser(userId, now);
     }
 
     @Transactional(readOnly = true)
     public boolean isSessionActive(UUID sessionId, UUID userId) {
         Objects.requireNonNull(sessionId, "sessionId is required");
         Objects.requireNonNull(userId, "userId is required");
-        return authSessionRepository.existsBySessionIdAndUser_IdAndRevokedAtIsNullAndExpiresAtAfter(
-                sessionId, userId, Instant.now(clock));
+        return authSessionRepository.existsBySessionIdAndUser_IdAndSessionTypeAndRevokedAtIsNullAndExpiresAtAfter(
+                sessionId, userId, AuthSessionType.JWT, Instant.now(clock));
     }
 
-    private void revokeFamilyAndSessionInternal(UUID familyId, UUID sessionId, Instant now) {
-        refreshTokenRepository.revokeActiveFamily(familyId, now);
-        familyRepository.revokeFamily(familyId, now);
-        authSessionRepository.revokeBySessionId(sessionId, now);
+    public RefreshTokenProperties properties() {
+        return properties;
+    }
+
+    private void revokeLockedSessionAndFamily(AuthSession session, RefreshTokenFamily family, Instant now) {
+        session.revoke(now);
+        authSessionRepository.saveAndFlush(session);
+
+        family.revoke(now);
+        familyRepository.saveAndFlush(family);
+
+        refreshTokenRepository.revokeActiveFamily(family.getId(), now);
     }
 
     private static Instant clampExpiry(Instant candidate, Instant familyExpiresAt) {
