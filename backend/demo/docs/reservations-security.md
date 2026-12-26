@@ -13,6 +13,7 @@ Toutes les routes ci-dessous exigent une authentification par session opaque (`A
 | `/api/reservations/me` | `GET`, `HEAD` | `401` | `200` (propres réservations) | `200` (propres réservations uniquement) | Retourne exclusivement les réservations du compte connecté, **y compris pour `ADMIN`** (`SC-35`). |
 | `/api/reservations/{id}` | `GET`, `HEAD` | `401` | `200` si titulaire, `403` sinon, `404` si inexistante | `200` ou `404` | Contrôle de propriété côté service (`ReservationService.findById`). |
 | `/api/reservations/{id}/cancel` | `PATCH` | `401` | `200` si titulaire et annulable, `403` si non-titulaire, `409` si état/échéance invalide, `404` si inexistante | `200` **uniquement si titulaire**, `403` si réservation d'autrui | Passage `CONFIRMED` → `CANCELLED`, horodatage `cancelledAt` serveur, libération immédiate du créneau (`SC-36`). |
+| `/api/admin/reservations` | `GET`, `HEAD` | `401` | `403` | `200`, `400` (paramètres invalides) | Vue administrative globale (`AdminReservationResponse` avec `userFullName`/`userEmail`), toutes les réservations y compris anciennes, filtres combinables `roomId`, `userId`, `status`, `displayStatus`, `from`/`to` sur `[from, to)` (`SC-42`, `SC-126`, `SC-128`). |
 | `/api/admin/reservations/{id}/revoke` | `PATCH` | `401` | `403` | `200`, `400` (payload invalide), `404`, `409` | Passage `CONFIRMED` → `REVOKED`, `revokedBy` déduit du principal `ADMIN`, `revokedAt` serveur, motif facultatif ≤ 1000 car., libération immédiate du créneau (`SC-43`). |
 | `/api/reservations/{id}` *(supprimé)* | `PUT` | `401` | `403` | `403` | Route générique supprimée pour empêcher toute modification arbitraire de statut, propriétaire ou dates. |
 | `/api/reservations/{id}` *(supprimé)* | `DELETE` | `401` | `403` | `403` | Suppression physique retirée des opérations métier afin de préserver l'historique (`SC-37`). |
@@ -68,6 +69,12 @@ L'application active `spring.jackson.deserialization.fail-on-unknown-properties=
 }
 ```
 - Réponse plate sans graphe JPA imbriqué (`room` et `user` absents) et sans données personnelles inutiles (`email`, `fullName`, `passwordHash` jamais exposés).
+
+### Réponse administrative (`GET /api/admin/reservations`) — `AdminReservationResponse` (`SC-42`)
+- Réservée exclusivement au rôle `ADMIN` (protection Spring Security sur `/api/admin/**` + contrôle de défense en profondeur dans `ReservationService.findAllForAdmin`).
+- Ajoute uniquement les informations du titulaire nécessaires à l'administration (`userFullName`, `userEmail`) sans jamais exposer `password`, `passwordHash`, jetons ni secrets de session.
+- Chargement par `@EntityGraph(attributePaths = {"room", "user", "revokedBy"})` et filtrage SQL via `ReservationSpecifications.adminMatching` (logique AND, chevauchement semi-ouvert `[from, to)` avec `endAt > from` et `startAt < to`, rejet `400` si `from >= to`, tri déterministe `startAt DESC, createdAt DESC, id ASC`, zéro requête N+1).
+- Une seule capture `Instant.now(clock)` par requête garantit la cohérence exacte entre le filtre SQL `displayStatus` (`COMPLETED` ⇔ `status = CONFIRMED AND endAt <= now`) et le champ `displayStatus` calculé par `ReservationDisplayStatus.from`.
 
 ## 3. Cycle de vie, statut dérivé et historique (`SC-37`)
 

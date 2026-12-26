@@ -135,8 +135,10 @@ Toutes les règles ci-dessous sont appliquées côté serveur dans `SecurityConf
 | `/api/auth/me` | `GET` | Authentifié | `401` | `200` | `200` |
 | `/api/auth/logout` | `POST` | Authentifié *(ou cookie refresh + CSRF en mode JWT)* | `401` / `204` | `204` | `204` |
 | `/api/admin/**` (dont `/api/admin/users`) | Toutes | `ROLE_ADMIN` | `401` | `403` | `200` |
+| `/api/admin/rooms` | `GET`, `HEAD` | `ROLE_ADMIN` | `401` | `403` | `200` / `400` |
 | `/api/admin/rooms` | `POST` | `ROLE_ADMIN` | `401` *(ou `403` sans CSRF en mode JWT)* | `403` | `201` / `400` / `404` / `409` |
 | `/api/admin/rooms/{id}` | `PATCH` | `ROLE_ADMIN` | `401` *(ou `403` sans CSRF en mode JWT)* | `403` | `200` / `400` / `404` / `409` |
+| `/api/admin/reservations` | `GET`, `HEAD` | `ROLE_ADMIN` | `401` | `403` | `200` / `400` |
 | `/api/users`, `/api/users/{id}` | `GET`, `HEAD` | `ROLE_ADMIN` | `401` | `403` | `200` / `404` |
 | `/api/users` | `POST` | `ROLE_ADMIN` | `401` | `403` | `201` / `400` / `409` |
 | `/api/users/{id}` | `PUT` | `ROLE_ADMIN` | `401` | `403` | `200` / `400` / `404` / `409` |
@@ -272,9 +274,56 @@ Exemple de réponse (`200 OK`) :
 }
 ```
 
-### Administration sécurisée des salles (`SC-40`, `SC-41`)
+### Administration sécurisée des salles (`SC-40`, `SC-41`, `SC-197`)
 
 Les routes d'administration dédiées des salles sont exposées sous `/api/admin/rooms` (protégées exclusivement pour `ROLE_ADMIN` par `/api/admin/**`) et réutilisent la logique métier transactionnelle de `RoomService` sans duplication. Les routes historiques `/api/rooms` (`POST`), `/api/rooms/{id}` (`PUT`, `DELETE`) restent conservées et strictement rétro-compatibles (avec le même verrouillage pessimiste sur `PUT` et `DELETE`).
+
+#### Consultation administrative de toutes les salles (`GET /api/admin/rooms` — `SC-197`)
+
+Permet aux administrateurs de lister et filtrer **toutes** les salles (actives **et** désactivées) afin de retrouver, modifier ou réactiver une salle, sans jamais modifier le catalogue utilisateur (`GET /api/rooms` retourne toujours exclusivement les salles actives et ignore tout paramètre `active`).
+
+- **Accès** : `ADMIN` uniquement (`401 Unauthorized` si anonyme, `403 Forbidden` pour `STUDENT` et `STAFF`, `200 OK` pour `ADMIN` ; `HEAD` autorisé pour `ADMIN`).
+- **Paramètres optionnels combinables en logique AND** (évalués directement en base via `RoomSpecifications.adminRoomsMatching` + `@EntityGraph(attributePaths = "equipment")`, sans N+1 ni doublon) :
+
+| Paramètre | Type | Règle d'évaluation | Validation |
+| --- | --- | --- | --- |
+| `active` | `Boolean` | Absent : actives et inactives ; `true` : actives uniquement ; `false` : désactivées uniquement. | Booléen valide (`true`/`false`), `400` sinon. |
+| `name` | `String` | Recherche partielle insensible à la casse sur `room.name` (`LIKE ... ESCAPE '\'`, jokers `%`/`_`/`\` échappés). | `trim()`, vide/blanc ignoré, max 120 car. (`400` au-delà). |
+| `building` | `String` | Correspondance exacte insensible à la casse sur `room.building`. | `trim()`, vide/blanc ignoré, max 120 car. (`400` au-delà). |
+
+- **Tri déterministe** : `building ASC, code ASC, id ASC`.
+- **Réponse (`List<RoomResponse>`)** : inclut `active`, `equipmentIds` et `equipments` triés de façon déterministe (`[]` si la salle n'a aucun équipement ou si aucun résultat ne correspond).
+
+Exemples de requêtes :
+
+```http
+GET /api/admin/rooms
+GET /api/admin/rooms?active=false
+GET /api/admin/rooms?active=false&building=A
+GET /api/admin/rooms?name=lab
+Authorization: Bearer <jeton-admin>
+```
+
+Exemple de réponse (`200 OK`) :
+
+```json
+[
+  {
+    "id": "a07d627e-b812-4d24-868a-974d8ee6dbbf",
+    "code": "A999",
+    "name": "Labo IA Inactif",
+    "building": "A",
+    "capacity": 50,
+    "active": false,
+    "equipmentIds": [
+      "6d2b6c20-8a5c-4c0f-9a21-6c8f3c6a7d10"
+    ],
+    "equipments": [
+      { "id": "6d2b6c20-8a5c-4c0f-9a21-6c8f3c6a7d10", "name": "HDMI" }
+    ]
+  }
+]
+```
 
 #### Création administrative (`POST /api/admin/rooms` — `SC-40`)
 
@@ -345,6 +394,62 @@ Exemple de requête (`POST /api/admin/rooms`) :
   - `RoomService.patch`, `RoomService.update` et `RoomService.delete` acquièrent le même verrou pessimiste de ligne PostgreSQL (`RoomRepository.findByIdForUpdate`) que `ReservationService.create`.
   - Deux `PATCH` concurrents sur des champs distincts sont sérialisés sans perte de mise à jour (lost update).
   - Une désactivation et une création de réservation simultanées sont strictement ordonnées : si la réservation valide avant la désactivation, elle est conservée (`201` + `200`) ; si la désactivation valide avant la réservation, la réservation relit `is_active = false` et est refusée (`200` + `400`).
+
+### Consultation administrative des réservations (`SC-42`, `SC-126`, `SC-128`)
+
+`GET /api/admin/reservations` offre aux administrateurs une vue globale, filtrable et déterministe de toutes les réservations de tous les utilisateurs, y compris les réservations anciennes (`COMPLETED`), annulées (`CANCELLED`) et révoquées (`REVOKED`). Les endpoints historiques `GET /api/reservations`, `GET /api/reservations/me` et `GET /api/reservations/{id}` conservent strictement leurs contrats `ReservationResponse` existants.
+
+- **Accès** : `ADMIN` uniquement (`401 Unauthorized` si anonyme, `403 Forbidden` pour `STUDENT` et `STAFF`, `200 OK` pour `ADMIN` ; `HEAD` autorisé pour `ADMIN`). Compatibilité complète avec les sessions opaques et JWT RS256.
+- **DTO dédié (`AdminReservationResponse`)** : limite les informations personnelles du titulaire aux données nécessaires à l'administration (`userId`, `userFullName`, `userEmail`) et n'expose jamais de mot de passe, `passwordHash`, jetons, secrets de session ni entités JPA sérialisées.
+- **Paramètres optionnels combinables en logique AND** (filtrage exécuté directement en SQL via `ReservationSpecifications.adminMatching` avec `@EntityGraph(attributePaths = {"room", "user", "revokedBy"})` en une seule requête SQL constante sans N+1 ni doublon) :
+
+| Paramètre | Type | Règle d'évaluation | Validation |
+| --- | --- | --- | --- |
+| `roomId` | `UUID` | Réservations de la salle donnée (`room.id = roomId`). | UUID valide (`400` sinon ; inconnu → `200 []`). |
+| `userId` | `UUID` | Réservations du titulaire donné (`user.id = userId`). | UUID valide (`400` sinon ; inconnu → `200 []`). |
+| `status` | `ReservationStatus` | Statut persisté en base (`CONFIRMED`, `CANCELLED`, `REVOKED`). | Valeur d'énumération valide (`COMPLETED` rejeté en `400`). |
+| `displayStatus` | `ReservationDisplayStatus` | Statut dérivé (`CONFIRMED`, `COMPLETED`, `CANCELLED`, `REVOKED`) calculé avec une unique capture `Instant.now(clock)` par requête. | Valeur d'énumération valide (`400` sinon). |
+| `from` | `String` (ISO 8601 UTC/offset) | Borne inférieure incluse de la fenêtre semi-ouverte `[from, to)` : chevauchement `endAt > from`. | Date ISO 8601 avec fuseau horaire (`400` sinon). |
+| `to` | `String` (ISO 8601 UTC/offset) | Borne supérieure exclue de la fenêtre semi-ouverte `[from, to)` : chevauchement `startAt < to`. | Date ISO 8601 avec fuseau horaire ; si `from` et `to` sont fournis, exige `from < to` (`400` si `from >= to`). |
+
+- **Règles des statuts dérivés** : `COMPLETED` n'est jamais persisté en base ; une réservation `CONFIRMED` avec `endAt <= now` a `status: "CONFIRMED"` et `displayStatus: "COMPLETED"`, tandis qu'une réservation `CONFIRMED` avec `endAt > now` a `displayStatus: "CONFIRMED"`. `CANCELLED` et `REVOKED` conservent leur statut.
+- **Tri déterministe** : `startAt DESC, createdAt DESC, id ASC`. Un ensemble vide retourne HTTP `200` avec `[]`.
+
+Exemples de requêtes :
+
+```http
+GET /api/admin/reservations
+GET /api/admin/reservations?status=CONFIRMED
+GET /api/admin/reservations?displayStatus=COMPLETED
+GET /api/admin/reservations?roomId=a07d627e-b812-4d24-868a-974d8ee6dbbf&from=2027-01-01T00:00:00Z&to=2027-02-01T00:00:00Z
+Authorization: Bearer <jeton-admin>
+```
+
+Exemple de réponse (`200 OK`) :
+
+```json
+[
+  {
+    "id": "e1b9c8d2-3f4a-4b5c-8d6e-7f8a9b0c1d2e",
+    "roomId": "a07d627e-b812-4d24-868a-974d8ee6dbbf",
+    "roomCode": "A101",
+    "roomName": "Labo IA",
+    "roomBuilding": "Sciences",
+    "userId": "11111111-2222-3333-4444-555555555555",
+    "userFullName": "Alice Martin",
+    "userEmail": "alice.martin@univ.test",
+    "startAt": "2027-01-10T09:00:00Z",
+    "endAt": "2027-01-17T09:00:00Z",
+    "status": "CONFIRMED",
+    "displayStatus": "COMPLETED",
+    "createdAt": "2027-01-05T08:00:00Z",
+    "cancelledAt": null,
+    "revokedAt": null,
+    "revokedBy": null,
+    "revocationReason": null
+  }
+]
+```
 
 ### Administration sécurisée des utilisateurs et des équipements (`SC-193`, `SC-194`)
 
