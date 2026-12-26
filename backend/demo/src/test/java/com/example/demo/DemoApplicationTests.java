@@ -204,8 +204,9 @@ class DemoApplicationTests {
         putJson("/api/users/" + userId, """
                 {"email":"amina@example.test","fullName":"Amina Benali","role":"STUDENT","active":false}
                 """).andExpect(status().isOk());
+        // SC-189 / SC-193 : la désactivation via UserService.update révoque immédiatement les sessions actives (401).
         postJsonAs("/api/reservations", userAuth, reservationCreateJson(roomId, FUTURE_START))
-                .andExpect(status().isForbidden());
+                .andExpect(status().isUnauthorized());
     }
 
     @Test
