@@ -80,7 +80,7 @@ Le schéma PostgreSQL complet, avec la contrainte d'exclusion `no_overlapping_re
 
 ### PostgreSQL : migrations Flyway (SC-196, SC-4, SC-187)
 
-Avec le profil Spring `postgres`, le schéma est piloté **uniquement par Flyway** (`src/main/resources/db/migration/`, **V1 à V9**) et Hibernate passe en `ddl-auto=validate`. Flyway est désactivé par défaut, donc H2 et les tests rapides ne changent pas. Les migrations couvrent les tables métier, `auth_sessions` (évoluée en V8 avec `session_id`, `session_type`, `revoked_at`), `login_attempts` (V7), `refresh_token_families` et `refresh_tokens` (V9), ainsi que les contraintes d'unicité, de rôles, de capacité, de durée exacte de 168 h et la contrainte d'exclusion `no_overlapping_reservations` (`btree_gist`, intervalles semi-ouverts `[début, fin[`, uniquement pour les réservations `CONFIRMED`).
+Avec le profil Spring `postgres`, le schéma est piloté **uniquement par Flyway** (`src/main/resources/db/migration/`, **V1 à V10**) et Hibernate passe en `ddl-auto=validate`. Flyway est désactivé par défaut, donc H2 et les tests rapides ne changent pas. Les migrations couvrent les tables métier, `auth_sessions` (évoluée en V8 avec `session_id`, `session_type`, `revoked_at`), `login_attempts` (V7), `refresh_token_families` et `refresh_tokens` (V9), l'alignement de `equipments.name` à `VARCHAR(255)` (V10), ainsi que les contraintes d'unicité, de rôles, de capacité, de durée exacte de 168 h et la contrainte d'exclusion `no_overlapping_reservations` (`btree_gist`, intervalles semi-ouverts `[début, fin[`, uniquement pour les réservations `CONFIRMED`).
 
 ```bash
 SPRING_PROFILES_ACTIVE=postgres
@@ -177,6 +177,26 @@ Le contrôle de propriété côté serveur, la déduction exclusive du titulaire
 
 `GET /api/rooms` (**DTO de liste**, catalogue) retourne uniquement les salles actives, triées par bâtiment puis code, avec `id`, `code`, `name`, `building`, `capacity` et `equipment` (liste triée de `{id, name}`, `[]` si la salle n'a aucun équipement). Il n'expose ni `active` ni `equipmentIds`. `GET /api/rooms/{id}` (**DTO de détail**) conserve `active` et `equipmentIds` (identifiants seulement) et reste disponible pour une salle désactivée ; une liste d'administration des salles inactives sera traitée dans une mission ultérieure. Un catalogue vide est un tableau JSON `[]`.
 
+### Administration sécurisée des utilisateurs et des équipements (`SC-193`, `SC-194`)
+
+#### Utilisateurs (`/api/users`, `/api/users/{id}`, `/api/admin/users` — `SC-193`)
+
+- **Autorisations** : accès réservé exclusivement au rôle `ADMIN` (`401` si anonyme, `403` pour `STUDENT` et `STAFF`, y compris pour lire, modifier ou supprimer leur propre compte via `/api/users/{id}`). La consultation du profil personnel reste disponible via `GET /api/auth/me`.
+- **DTO** :
+  - Entrée création (`UserCreateRequest`) : `email`, `password`, `fullName`, `role`, `active` (optionnel, défaut `true`).
+  - Entrée mise à jour (`UserUpdateRequest`) : `email`, `password` (optionnel ; omis ou `null` conserve le mot de passe courant), `fullName`, `role`, `active` (optionnel).
+  - Sortie (`UserResponse`) : `id`, `email`, `fullName`, `role`, `active`, `createdAt`. `passwordHash` et `password` ne sont jamais exposés dans les réponses JSON et sont masqués dans `toString()`.
+- **Validation & unicité** : `email` et `fullName` sont normalisés par suppression des espaces en bordure (`trim`) avant validation (`email` valide ≤ 255 car., `fullName` non vide ≤ 150 car., `role` ∈ `{STUDENT, STAFF, ADMIN}`, `password` non blanc de 8 caractères à 72 octets UTF-8). L'unicité de l'e-mail est **insensible à la casse** (`409 Conflict` sur doublon en création ou mise à jour, garanti en base par `uq_users_email_ci`).
+- **Révocation immédiate et désactivation** : la désactivation (`active: false`), le changement de mot de passe ou le changement de rôle via `PUT /api/users/{id}` révoquent immédiatement et définitivement toutes les sessions actives du compte (mode sessions opaques **et** mode JWT RS256 + familles/Refresh Tokens) sans affecter les sessions des autres utilisateurs (détail dans [`docs/authentication-security.md`](docs/authentication-security.md)). Après désactivation, toute nouvelle connexion est refusée en `403 Forbidden` et une réactivation ultérieure ne ressuscite pas les jetons révoqués.
+- **Intégrité de suppression** : `DELETE /api/users/{id}` retourne `409 Conflict` sans altérer la base ni les sessions si l'utilisateur est référencé par au moins une réservation comme titulaire (`user_id`) ou comme administrateur révocateur (`revoked_by`). Dans le cas contraire, ses sessions et Refresh Tokens sont révoqués puis purgés avant la suppression (`204 No Content`).
+
+#### Équipements (`/api/equipment`, `/api/equipment/{id}` — `SC-194`)
+
+- **Autorisations** : lecture (`GET`, `HEAD`) ouverte à tout utilisateur authentifié (`STUDENT`, `STAFF`, `ADMIN`) ; mutations (`POST`, `PUT`, `DELETE`) réservées au rôle `ADMIN` (`401` si anonyme, `403` pour `STUDENT`/`STAFF`).
+- **DTO** : `EquipmentRequest` (`name`) en entrée, `EquipmentResponse` (`id`, `name`) en sortie — aligné avec `EquipmentSummary` (`id`, `name`) du catalogue `SC-22` et son tri déterministe `SC-83` (tri insensible à la casse puis sensible à la casse puis UUID : `HDMI` précède toujours `hdmi`).
+- **Validation & unicité** : `name` est normalisé par suppression des espaces en bordure (`trim`) avant validation ; il est obligatoire (non vide) et limité à **255 caractères** (`400 Bad Request` si vide ou > 255 car., aligné en base PostgreSQL via la migration `V10`). L'unicité s'applique **après normalisation des espaces** et est **sensible à la casse** (`uq_equipments_name`) : `HDMI` et `hdmi` coexistent, tandis que `"  HDMI  "` et `"HDMI"` déclenchent `409 Conflict` sans modification en base.
+- **Intégrité de suppression** : `DELETE /api/equipment/{id}` retourne `409 Conflict` sans modification en base lorsqu'un équipement est encore associé à au moins une salle (`room_equipments` / `existsByEquipment_Id`), et `204 No Content` sinon.
+
 | Statut HTTP | Signification |
 | --- | --- |
 | `200` | Lecture, connexion ou modification réussie |
@@ -203,9 +223,9 @@ Les identifiants et `createdAt` sont gérés par le serveur. Les entrées ne con
 
 Champs obligatoires :
 
-- Équipement : `name`, non vide et unique.
+- Équipement : `name`, non vide, normalisé (espaces en bordure retirés), borné à 255 caractères et unique (sensible à la casse : `HDMI` ≠ `hdmi`).
 - Salle : `code`, `name`, `building`, `capacity` strictement positive et `equipmentIds` (tableau, éventuellement vide). Le `code` est unique par bâtiment.
-- Utilisateur : `email` valide et unique (insensible à la casse), `fullName`, `role` et, à la création, `password` (≥ 8 caractères).
+- Utilisateur : `email` valide (≤ 255 car., normalisé) et unique (insensible à la casse), `fullName` (≤ 150 car., normalisé), `role` et, à la création, `password` (non blanc, 8 caractères à 72 octets UTF-8 ; optionnel en mise à jour).
 - Réservation : `roomId` et `startAt` uniquement (`userId` est déduit du jeton Bearer et rejeté en `400` s'il est envoyé par le client). `endAt` est calculé par le serveur (+168 h).
 
 Valeurs de `role` : `STUDENT`, `STAFF`, `ADMIN`. Valeurs de `status` : `CONFIRMED`, `CANCELLED`, `REVOKED` (`displayStatus` ajoute `COMPLETED` à la lecture uniquement lorsque `CONFIRMED` et `endAt <= maintenant`).
