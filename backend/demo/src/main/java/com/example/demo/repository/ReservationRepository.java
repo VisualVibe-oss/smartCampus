@@ -17,6 +17,8 @@ public interface ReservationRepository extends JpaRepository<Reservation, UUID> 
 
     boolean existsByUser_Id(UUID userId);
 
+    boolean existsByRevokedBy_Id(UUID revokedById);
+
     @Query("""
             select r from Reservation r
             join fetch r.room

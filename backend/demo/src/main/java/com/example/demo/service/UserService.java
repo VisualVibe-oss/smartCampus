@@ -145,7 +145,7 @@ public class UserService {
     public void delete(UUID id) {
         User user = userRepository.findByIdForUpdate(id)
                 .orElseThrow(() -> new ResourceNotFoundException("Utilisateur introuvable : " + id));
-        if (reservationRepository.existsByUser_Id(id)) {
+        if (reservationRepository.existsByUser_Id(id) || reservationRepository.existsByRevokedBy_Id(id)) {
             throw new ConflictException("Cet utilisateur est encore référencé par une réservation.");
         }
         refreshTokenPersistenceService.revokeAllForUser(id);
