@@ -5,7 +5,7 @@ import { useSearchParams } from "next/navigation";
 import { Ban, CheckCircle2, Eye } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
 import { ModalDialog } from "@/components/ModalDialog";
-import { EmptyState, LoadingPageSkeleton } from "@/components/StateView";
+import { ApiUnavailableState, EmptyState, LoadingPageSkeleton } from "@/components/StateView";
 import { ReservationStatusBadge } from "@/components/StatusBadge";
 import { useSmartCampus } from "@/context/SmartCampusContext";
 import { ApiBoundaryError } from "@/lib/api-boundary";
@@ -22,7 +22,7 @@ type StatusFilter = "ALL" | ReservationDisplayStatus;
 
 function MyReservationsContent() {
   const searchParams = useSearchParams();
-  const { currentUser, myReservations, now, cancelMyReservation } = useSmartCampus();
+  const { appMode, currentUser, myReservations, now, cancelMyReservation } = useSmartCampus();
 
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("ALL");
   const [detailTarget, setDetailTarget] = useState<ReservationResponse | null>(null);
@@ -34,6 +34,9 @@ function MyReservationsContent() {
   const filterSelectId = useId();
 
   useEffect(() => {
+    if (appMode !== "demo") {
+      return;
+    }
     const selectedId = searchParams.get("selected");
     if (!selectedId) {
       return;
@@ -42,7 +45,7 @@ function MyReservationsContent() {
     if (found) {
       setDetailTarget(found);
     }
-  }, [searchParams, myReservations]);
+  }, [appMode, searchParams, myReservations]);
 
   const filteredReservations = useMemo(() => {
     if (statusFilter === "ALL") {
@@ -85,70 +88,153 @@ function MyReservationsContent() {
         </p>
       </div>
 
-      {feedback ? (
-        <div
-          className={`alert ${feedback.type === "success" ? "alert-success" : "alert-error"}`}
-          role={feedback.type === "error" ? "alert" : "status"}
-          aria-live="polite"
-        >
-          <CheckCircle2 size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: 1 }} />
-          <span>{feedback.text}</span>
-        </div>
-      ) : null}
-
-      <section className="card" aria-label="Liste de mes réservations">
-        <div className="toolbar">
-          <div style={{ fontWeight: 600, fontSize: 14, color: "var(--sc-ink)" }}>
-            {filteredReservations.length} réservation{filteredReservations.length > 1 ? "s" : ""}
-          </div>
-
-          <div className="toolbar-filters">
-            <label htmlFor={filterSelectId} className="sr-only">
-              Filtrer par statut
-            </label>
-            <select
-              id={filterSelectId}
-              className="select"
-              style={{ minWidth: 190 }}
-              value={statusFilter}
-              onChange={(event) => setStatusFilter(event.target.value as StatusFilter)}
-              aria-label="Filtrer par statut"
+      {appMode === "api" ? (
+        <ApiUnavailableState
+          title="Réservations personnelles indisponibles en mode API"
+          description="Le chargement de tes réservations et l'annulation côté Spring Boot (SC-112) seront branchés dans une mission ultérieure. Aucune donnée de démonstration n'est affichée."
+          endpointHint="GET /api/reservations/me · PATCH /api/reservations/{id}/cancel"
+        />
+      ) : (
+        <>
+          {feedback ? (
+            <div
+              className={`alert ${feedback.type === "success" ? "alert-success" : "alert-error"}`}
+              role={feedback.type === "error" ? "alert" : "status"}
+              aria-live="polite"
             >
-              <option value="ALL">Tous les statuts</option>
-              <option value="CONFIRMED">Confirmée</option>
-              <option value="COMPLETED">Terminée</option>
-              <option value="CANCELLED">Annulée</option>
-              <option value="REVOKED">Révoquée</option>
-            </select>
-          </div>
-        </div>
+              <CheckCircle2
+                size={18}
+                aria-hidden="true"
+                style={{ flexShrink: 0, marginTop: 1 }}
+              />
+              <span>{feedback.text}</span>
+            </div>
+          ) : null}
 
-        {filteredReservations.length === 0 ? (
-          <EmptyState
-            title="Aucune réservation à afficher"
-            description={
-              statusFilter === "ALL"
-                ? "Tu n'as encore aucune réservation enregistrée pour ce profil."
-                : "Aucune réservation ne correspond au statut sélectionné."
-            }
-            actionLabel={statusFilter === "ALL" ? "Trouver une salle" : "Afficher tous les statuts"}
-            actionHref={statusFilter === "ALL" ? "/rooms" : undefined}
-            onAction={statusFilter === "ALL" ? undefined : () => setStatusFilter("ALL")}
-          />
-        ) : (
-          <>
-            <div className="data-table-wrap">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th scope="col">Salle</th>
-                    <th scope="col">Début</th>
-                    <th scope="col">Fin (168 h)</th>
-                    <th scope="col">Statut</th>
-                    <th scope="col">Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
+          <section className="card" aria-label="Liste de mes réservations">
+            <div className="toolbar">
+              <div style={{ fontWeight: 600, fontSize: 14, color: "var(--sc-ink)" }}>
+                {filteredReservations.length} réservation
+                {filteredReservations.length > 1 ? "s" : ""}
+              </div>
+
+              <div className="toolbar-filters">
+                <label htmlFor={filterSelectId} className="sr-only">
+                  Filtrer par statut
+                </label>
+                <select
+                  id={filterSelectId}
+                  className="select"
+                  style={{ minWidth: 190 }}
+                  value={statusFilter}
+                  onChange={(event) => setStatusFilter(event.target.value as StatusFilter)}
+                  aria-label="Filtrer par statut"
+                >
+                  <option value="ALL">Tous les statuts</option>
+                  <option value="CONFIRMED">Confirmée</option>
+                  <option value="COMPLETED">Terminée</option>
+                  <option value="CANCELLED">Annulée</option>
+                  <option value="REVOKED">Révoquée</option>
+                </select>
+              </div>
+            </div>
+
+            {filteredReservations.length === 0 ? (
+              <EmptyState
+                title="Aucune réservation à afficher"
+                description={
+                  statusFilter === "ALL"
+                    ? "Tu n'as encore aucune réservation enregistrée pour ce profil."
+                    : "Aucune réservation ne correspond au statut sélectionné."
+                }
+                actionLabel={
+                  statusFilter === "ALL" ? "Trouver une salle" : "Afficher tous les statuts"
+                }
+                actionHref={statusFilter === "ALL" ? "/rooms" : undefined}
+                onAction={statusFilter === "ALL" ? undefined : () => setStatusFilter("ALL")}
+              />
+            ) : (
+              <>
+                <div className="data-table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Salle</th>
+                        <th scope="col">Début</th>
+                        <th scope="col">Fin (168 h)</th>
+                        <th scope="col">Statut</th>
+                        <th scope="col">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredReservations.map((reservation) => {
+                        const resolvedEnd = resolveReservationEndAt(
+                          reservation.startAt,
+                          reservation.endAt
+                        );
+                        const cancellable =
+                          currentUser !== null &&
+                          canCancelReservation(reservation, currentUser.id, now);
+                        return (
+                          <tr key={reservation.id} data-testid={`my-res-row-${reservation.id}`}>
+                            <td>
+                              <p className="cell-primary">
+                                {reservation.roomCode} · {reservation.roomName}
+                              </p>
+                              <p className="cell-secondary">
+                                Bâtiment {reservation.roomBuilding}
+                              </p>
+                            </td>
+                            <td className="cell-nowrap">
+                              <p className="cell-primary">
+                                {formatShortDate(reservation.startAt)}
+                              </p>
+                              <p className="cell-secondary">{formatTime(reservation.startAt)}</p>
+                            </td>
+                            <td className="cell-nowrap">
+                              <p className="cell-primary">{formatShortDate(resolvedEnd)}</p>
+                              <p className="cell-secondary">{formatTime(resolvedEnd)}</p>
+                            </td>
+                            <td>
+                              <ReservationStatusBadge status={reservation.displayStatus} />
+                            </td>
+                            <td>
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: 6,
+                                  flexWrap: "wrap",
+                                }}
+                              >
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  onClick={() => setDetailTarget(reservation)}
+                                >
+                                  <Eye size={14} aria-hidden="true" />
+                                  <span>Détails</span>
+                                </button>
+                                {cancellable ? (
+                                  <button
+                                    type="button"
+                                    className="btn btn-danger-outline btn-sm"
+                                    onClick={() => setCancelTarget(reservation)}
+                                  >
+                                    <Ban size={14} aria-hidden="true" />
+                                    <span>Annuler</span>
+                                  </button>
+                                ) : null}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="mobile-cards-list">
                   {filteredReservations.map((reservation) => {
                     const resolvedEnd = resolveReservationEndAt(
                       reservation.startAt,
@@ -158,248 +244,194 @@ function MyReservationsContent() {
                       currentUser !== null &&
                       canCancelReservation(reservation, currentUser.id, now);
                     return (
-                      <tr key={reservation.id} data-testid={`my-res-row-${reservation.id}`}>
-                        <td>
-                          <p className="cell-primary">
-                            {reservation.roomCode} · {reservation.roomName}
-                          </p>
-                          <p className="cell-secondary">Bâtiment {reservation.roomBuilding}</p>
-                        </td>
-                        <td className="cell-nowrap">
-                          <p className="cell-primary">{formatShortDate(reservation.startAt)}</p>
-                          <p className="cell-secondary">{formatTime(reservation.startAt)}</p>
-                        </td>
-                        <td className="cell-nowrap">
-                          <p className="cell-primary">{formatShortDate(resolvedEnd)}</p>
-                          <p className="cell-secondary">{formatTime(resolvedEnd)}</p>
-                        </td>
-                        <td>
+                      <article key={reservation.id} className="mobile-record-card">
+                        <div className="mobile-record-head">
+                          <div style={{ minWidth: 0 }}>
+                            <p className="cell-primary">
+                              {reservation.roomCode} · {reservation.roomName}
+                            </p>
+                            <p className="cell-secondary">Bâtiment {reservation.roomBuilding}</p>
+                          </div>
                           <ReservationStatusBadge status={reservation.displayStatus} />
-                        </td>
-                        <td>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        </div>
+
+                        <div className="mobile-record-meta">
+                          <div>
+                            <p className="timeline-label">Début</p>
+                            <p className="cell-primary">{formatDateTime(reservation.startAt)}</p>
+                          </div>
+                          <div>
+                            <p className="timeline-label">Fin (168 h)</p>
+                            <p className="cell-primary">{formatDateTime(resolvedEnd)}</p>
+                          </div>
+                        </div>
+
+                        <div className="mobile-record-actions">
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            onClick={() => setDetailTarget(reservation)}
+                          >
+                            <Eye size={14} aria-hidden="true" />
+                            <span>Détails</span>
+                          </button>
+                          {cancellable ? (
                             <button
                               type="button"
-                              className="btn btn-secondary btn-sm"
-                              onClick={() => setDetailTarget(reservation)}
+                              className="btn btn-danger-outline btn-sm"
+                              onClick={() => setCancelTarget(reservation)}
                             >
-                              <Eye size={14} aria-hidden="true" />
-                              <span>Détails</span>
+                              <Ban size={14} aria-hidden="true" />
+                              <span>Annuler</span>
                             </button>
-                            {cancellable ? (
-                              <button
-                                type="button"
-                                className="btn btn-danger-outline btn-sm"
-                                onClick={() => setCancelTarget(reservation)}
-                              >
-                                <Ban size={14} aria-hidden="true" />
-                                <span>Annuler</span>
-                              </button>
-                            ) : null}
-                          </div>
-                        </td>
-                      </tr>
+                          ) : null}
+                        </div>
+                      </article>
                     );
                   })}
-                </tbody>
-              </table>
-            </div>
-
-            <div className="mobile-cards-list">
-              {filteredReservations.map((reservation) => {
-                const resolvedEnd = resolveReservationEndAt(
-                  reservation.startAt,
-                  reservation.endAt
-                );
-                const cancellable =
-                  currentUser !== null && canCancelReservation(reservation, currentUser.id, now);
-                return (
-                  <article key={reservation.id} className="mobile-record-card">
-                    <div className="mobile-record-head">
-                      <div style={{ minWidth: 0 }}>
-                        <p className="cell-primary">
-                          {reservation.roomCode} · {reservation.roomName}
-                        </p>
-                        <p className="cell-secondary">Bâtiment {reservation.roomBuilding}</p>
-                      </div>
-                      <ReservationStatusBadge status={reservation.displayStatus} />
-                    </div>
-
-                    <div className="mobile-record-meta">
-                      <div>
-                        <p className="timeline-label">Début</p>
-                        <p className="cell-primary">{formatDateTime(reservation.startAt)}</p>
-                      </div>
-                      <div>
-                        <p className="timeline-label">Fin (168 h)</p>
-                        <p className="cell-primary">{formatDateTime(resolvedEnd)}</p>
-                      </div>
-                    </div>
-
-                    <div className="mobile-record-actions">
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        onClick={() => setDetailTarget(reservation)}
-                      >
-                        <Eye size={14} aria-hidden="true" />
-                        <span>Détails</span>
-                      </button>
-                      {cancellable ? (
-                        <button
-                          type="button"
-                          className="btn btn-danger-outline btn-sm"
-                          onClick={() => setCancelTarget(reservation)}
-                        >
-                          <Ban size={14} aria-hidden="true" />
-                          <span>Annuler</span>
-                        </button>
-                      ) : null}
-                    </div>
-                  </article>
-                );
-              })}
-            </div>
-
-            <div className="table-footer">
-              <span>
-                {filteredReservations.length} réservation
-                {filteredReservations.length > 1 ? "s" : ""} affichée
-                {filteredReservations.length > 1 ? "s" : ""}
-              </span>
-              <span>Durée réglementaire : 168 heures écoulées</span>
-            </div>
-          </>
-        )}
-      </section>
-
-      <ModalDialog
-        open={detailTarget !== null}
-        title={detailTarget ? `Salle ${detailTarget.roomCode}` : "Détails de la réservation"}
-        description={
-          detailTarget
-            ? `${detailTarget.roomName} · Bâtiment ${detailTarget.roomBuilding}`
-            : undefined
-        }
-        onClose={() => setDetailTarget(null)}
-      >
-        {detailTarget ? (
-          <>
-            <div className="modal-summary-box">
-              <div className="modal-summary-row">
-                <span className="cell-secondary">Statut</span>
-                <ReservationStatusBadge status={detailTarget.displayStatus} />
-              </div>
-              <div className="modal-summary-row">
-                <span className="cell-secondary">Début</span>
-                <strong>{formatDateTime(detailTarget.startAt)}</strong>
-              </div>
-              <div className="modal-summary-row">
-                <span className="cell-secondary">Fin (+168 h)</span>
-                <strong>
-                  {formatDateTime(
-                    resolveReservationEndAt(detailTarget.startAt, detailTarget.endAt)
-                  )}
-                </strong>
-              </div>
-              <div className="modal-summary-row">
-                <span className="cell-secondary">Créée le</span>
-                <span>{formatDateTime(detailTarget.createdAt)}</span>
-              </div>
-              {detailTarget.cancelledAt ? (
-                <div className="modal-summary-row">
-                  <span className="cell-secondary">Annulée le</span>
-                  <span>{formatDateTime(detailTarget.cancelledAt)}</span>
                 </div>
-              ) : null}
-              {detailTarget.revokedAt ? (
-                <div className="modal-summary-row">
-                  <span className="cell-secondary">Révoquée le</span>
-                  <span>{formatDateTime(detailTarget.revokedAt)}</span>
+
+                <div className="table-footer">
+                  <span>
+                    {filteredReservations.length} réservation
+                    {filteredReservations.length > 1 ? "s" : ""} affichée
+                    {filteredReservations.length > 1 ? "s" : ""}
+                  </span>
+                  <span>Durée réglementaire : 168 heures écoulées</span>
                 </div>
-              ) : null}
-              {detailTarget.revocationReason ? (
-                <div style={{ marginTop: 4 }}>
-                  <p className="cell-secondary">Motif de révocation</p>
-                  <p style={{ marginTop: 2 }}>{detailTarget.revocationReason}</p>
+              </>
+            )}
+          </section>
+
+          <ModalDialog
+            open={detailTarget !== null}
+            title={detailTarget ? `Salle ${detailTarget.roomCode}` : "Détails de la réservation"}
+            description={
+              detailTarget
+                ? `${detailTarget.roomName} · Bâtiment ${detailTarget.roomBuilding}`
+                : undefined
+            }
+            onClose={() => setDetailTarget(null)}
+          >
+            {detailTarget ? (
+              <>
+                <div className="modal-summary-box">
+                  <div className="modal-summary-row">
+                    <span className="cell-secondary">Statut</span>
+                    <ReservationStatusBadge status={detailTarget.displayStatus} />
+                  </div>
+                  <div className="modal-summary-row">
+                    <span className="cell-secondary">Début</span>
+                    <strong>{formatDateTime(detailTarget.startAt)}</strong>
+                  </div>
+                  <div className="modal-summary-row">
+                    <span className="cell-secondary">Fin (+168 h)</span>
+                    <strong>
+                      {formatDateTime(
+                        resolveReservationEndAt(detailTarget.startAt, detailTarget.endAt)
+                      )}
+                    </strong>
+                  </div>
+                  <div className="modal-summary-row">
+                    <span className="cell-secondary">Créée le</span>
+                    <span>{formatDateTime(detailTarget.createdAt)}</span>
+                  </div>
+                  {detailTarget.cancelledAt ? (
+                    <div className="modal-summary-row">
+                      <span className="cell-secondary">Annulée le</span>
+                      <span>{formatDateTime(detailTarget.cancelledAt)}</span>
+                    </div>
+                  ) : null}
+                  {detailTarget.revokedAt ? (
+                    <div className="modal-summary-row">
+                      <span className="cell-secondary">Révoquée le</span>
+                      <span>{formatDateTime(detailTarget.revokedAt)}</span>
+                    </div>
+                  ) : null}
+                  {detailTarget.revocationReason ? (
+                    <div style={{ marginTop: 4 }}>
+                      <p className="cell-secondary">Motif de révocation</p>
+                      <p style={{ marginTop: 2 }}>{detailTarget.revocationReason}</p>
+                    </div>
+                  ) : null}
                 </div>
-              ) : null}
-            </div>
 
-            <div className="modal-actions">
-              {currentUser && canCancelReservation(detailTarget, currentUser.id, now) ? (
-                <button
-                  type="button"
-                  className="btn btn-danger-outline"
-                  onClick={() => {
-                    const target = detailTarget;
-                    setDetailTarget(null);
-                    setCancelTarget(target);
-                  }}
-                >
-                  Annuler cette réservation
-                </button>
-              ) : null}
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => setDetailTarget(null)}
-              >
-                Fermer
-              </button>
-            </div>
-          </>
-        ) : null}
-      </ModalDialog>
+                <div className="modal-actions">
+                  {currentUser && canCancelReservation(detailTarget, currentUser.id, now) ? (
+                    <button
+                      type="button"
+                      className="btn btn-danger-outline"
+                      onClick={() => {
+                        const target = detailTarget;
+                        setDetailTarget(null);
+                        setCancelTarget(target);
+                      }}
+                    >
+                      Annuler cette réservation
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => setDetailTarget(null)}
+                  >
+                    Fermer
+                  </button>
+                </div>
+              </>
+            ) : null}
+          </ModalDialog>
 
-      <ModalDialog
-        open={cancelTarget !== null}
-        title="Confirmer l'annulation"
-        description="Cette action marque la réservation comme annulée. Elle ne pourra plus être rétablie."
-        onClose={() => setCancelTarget(null)}
-      >
-        {cancelTarget ? (
-          <>
-            <div className="modal-summary-box">
-              <div className="modal-summary-row">
-                <span className="cell-secondary">Salle</span>
-                <strong>
-                  {cancelTarget.roomCode} · {cancelTarget.roomName}
-                </strong>
-              </div>
-              <div className="modal-summary-row">
-                <span className="cell-secondary">Début</span>
-                <strong>{formatDateTime(cancelTarget.startAt)}</strong>
-              </div>
-              <div className="modal-summary-row">
-                <span className="cell-secondary">Fin (+168 h)</span>
-                <strong>
-                  {formatDateTime(
-                    resolveReservationEndAt(cancelTarget.startAt, cancelTarget.endAt)
-                  )}
-                </strong>
-              </div>
-            </div>
+          <ModalDialog
+            open={cancelTarget !== null}
+            title="Confirmer l'annulation"
+            description="Cette action marque la réservation comme annulée. Elle ne pourra plus être rétablie."
+            onClose={() => setCancelTarget(null)}
+          >
+            {cancelTarget ? (
+              <>
+                <div className="modal-summary-box">
+                  <div className="modal-summary-row">
+                    <span className="cell-secondary">Salle</span>
+                    <strong>
+                      {cancelTarget.roomCode} · {cancelTarget.roomName}
+                    </strong>
+                  </div>
+                  <div className="modal-summary-row">
+                    <span className="cell-secondary">Début</span>
+                    <strong>{formatDateTime(cancelTarget.startAt)}</strong>
+                  </div>
+                  <div className="modal-summary-row">
+                    <span className="cell-secondary">Fin (+168 h)</span>
+                    <strong>
+                      {formatDateTime(
+                        resolveReservationEndAt(cancelTarget.startAt, cancelTarget.endAt)
+                      )}
+                    </strong>
+                  </div>
+                </div>
 
-            <div className="modal-actions">
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={() => setCancelTarget(null)}
-              >
-                Conserver
-              </button>
-              <button
-                type="button"
-                className="btn btn-danger-solid"
-                onClick={handleConfirmCancel}
-              >
-                Confirmer l&apos;annulation
-              </button>
-            </div>
-          </>
-        ) : null}
-      </ModalDialog>
+                <div className="modal-actions">
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => setCancelTarget(null)}
+                  >
+                    Conserver
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-danger-solid"
+                    onClick={handleConfirmCancel}
+                  >
+                    Confirmer l&apos;annulation
+                  </button>
+                </div>
+              </>
+            ) : null}
+          </ModalDialog>
+        </>
+      )}
     </AppShell>
   );
 }

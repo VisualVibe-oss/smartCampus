@@ -23,12 +23,17 @@ vi.mock("next/navigation", () => ({
 
 const FIXED_NOW = new Date("2027-01-04T08:00:00.000Z");
 
-describe("Parcours composants SmartCampus", () => {
+describe("Parcours composants SmartCampus (mode démo explicite)", () => {
   it("affiche le formulaire de connexion sans sélecteur de rôle et valide les champs", async () => {
     const user = userEvent.setup();
     mockPathname = "/login";
     render(
-      <SmartCampusProvider initialNow={FIXED_NOW} initialProfileKey={null} disableAuthDelay>
+      <SmartCampusProvider
+        mode="demo"
+        initialNow={FIXED_NOW}
+        initialProfileKey={null}
+        disableAuthDelay
+      >
         <LoginPage />
       </SmartCampusProvider>
     );
@@ -50,7 +55,12 @@ describe("Parcours composants SmartCampus", () => {
   it("masque Administration pour STUDENT et affiche Accès refusé (403) sur /admin", () => {
     mockPathname = "/admin";
     render(
-      <SmartCampusProvider initialNow={FIXED_NOW} initialProfileKey="student" disableAuthDelay>
+      <SmartCampusProvider
+        mode="demo"
+        initialNow={FIXED_NOW}
+        initialProfileKey="student"
+        disableAuthDelay
+      >
         <AdminDashboardPage />
       </SmartCampusProvider>
     );
@@ -65,7 +75,12 @@ describe("Parcours composants SmartCampus", () => {
   it("affiche l'accueil adapté pour STAFF sans données étudiantes ni menu admin", () => {
     mockPathname = "/";
     render(
-      <SmartCampusProvider initialNow={FIXED_NOW} initialProfileKey="staff" disableAuthDelay>
+      <SmartCampusProvider
+        mode="demo"
+        initialNow={FIXED_NOW}
+        initialProfileKey="staff"
+        disableAuthDelay
+      >
         <HomePage />
       </SmartCampusProvider>
     );
@@ -81,7 +96,12 @@ describe("Parcours composants SmartCampus", () => {
     const user = userEvent.setup();
     mockPathname = "/reservations";
     render(
-      <SmartCampusProvider initialNow={FIXED_NOW} initialProfileKey="student" disableAuthDelay>
+      <SmartCampusProvider
+        mode="demo"
+        initialNow={FIXED_NOW}
+        initialProfileKey="student"
+        disableAuthDelay
+      >
         <MyReservationsPage />
       </SmartCampusProvider>
     );
@@ -103,7 +123,12 @@ describe("Parcours composants SmartCampus", () => {
     const user = userEvent.setup();
     mockPathname = "/admin";
     render(
-      <SmartCampusProvider initialNow={FIXED_NOW} initialProfileKey="admin" disableAuthDelay>
+      <SmartCampusProvider
+        mode="demo"
+        initialNow={FIXED_NOW}
+        initialProfileKey="admin"
+        disableAuthDelay
+      >
         <AdminDashboardPage />
       </SmartCampusProvider>
     );

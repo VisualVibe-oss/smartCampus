@@ -1,28 +1,29 @@
 "use client";
 
-import React, { Suspense, useEffect, useId, useState } from "react";
+import React, { Suspense, useEffect, useId, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { AlertCircle, ArrowRight, Eye, EyeOff, Lock, Mail } from "lucide-react";
+import { AlertCircle, ArrowRight, Eye, EyeOff, Info, Lock, Mail } from "lucide-react";
 import { BrandLogo } from "@/components/BrandLogo";
 import { LoadingPageSkeleton } from "@/components/StateView";
 import { useSmartCampus } from "@/context/SmartCampusContext";
-import { ApiBoundaryError } from "@/lib/api-boundary";
+import { ApiBoundaryError, getSafeInternalRedirect } from "@/lib/api-boundary";
 import type { DemoProfileKey } from "@/lib/demo-data";
 import { getDemoRoleSummary, getRoleLabel } from "@/lib/format";
 import { validateLoginForm, type LoginValidationErrors } from "@/lib/validation";
 
-function getSafeNextPath(rawNext: string | null): string {
-  if (!rawNext || !rawNext.startsWith("/") || rawNext.startsWith("//") || rawNext === "/login") {
-    return "/";
-  }
-  return rawNext;
-}
-
 function LoginPageContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const { isDemoMode, hydrated, currentUser, demoUsers, loginWithCredentials, loginAsDemoProfile } =
-    useSmartCampus();
+  const {
+    isDemoMode,
+    hydrated,
+    currentUser,
+    sessionExpired,
+    demoUsers,
+    loginWithCredentials,
+    loginAsDemoProfile,
+    clearSessionExpiredNotice,
+  } = useSmartCampus();
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -31,12 +32,16 @@ function LoginPageContent() {
   const [formError, setFormError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
+  // Empêche les doubles soumissions rapprochées avant le prochain cycle de rendu React.
+  const submittingRef = useRef(false);
+
   const emailId = useId();
   const emailErrorId = useId();
   const passwordId = useId();
   const passwordErrorId = useId();
 
-  const nextPath = getSafeNextPath(searchParams.get("next"));
+  const nextPath = getSafeInternalRedirect(searchParams.get("next"));
+  const showExpiredNotice = sessionExpired || searchParams.get("reason") === "expired";
 
   useEffect(() => {
     if (hydrated && currentUser) {
@@ -46,7 +51,12 @@ function LoginPageContent() {
 
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (submittingRef.current) {
+      return;
+    }
+
     setFormError(null);
+    clearSessionExpiredNotice();
 
     const validation = validateLoginForm({ email, password });
     setFieldErrors(validation);
@@ -54,24 +64,38 @@ function LoginPageContent() {
       return;
     }
 
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       await loginWithCredentials(email, password);
       router.replace(nextPath);
     } catch (error) {
       if (error instanceof ApiBoundaryError) {
+        if (error.status === 400 && (error.details.email || error.details.password)) {
+          setFieldErrors({
+            email: error.details.email,
+            password: error.details.password,
+          });
+        }
         setFormError(error.message);
       } else {
         setFormError("Impossible de procéder à la connexion pour le moment.");
       }
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
 
   const handleDemoQuickLogin = async (profileKey: DemoProfileKey) => {
+    if (submittingRef.current) {
+      return;
+    }
     setFormError(null);
     setFieldErrors({});
+    clearSessionExpiredNotice();
+
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       await loginAsDemoProfile(profileKey);
@@ -83,6 +107,7 @@ function LoginPageContent() {
         setFormError("Impossible d'ouvrir le profil de démonstration.");
       }
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -129,9 +154,20 @@ function LoginPageContent() {
               <p className="login-subheading">Utilise les identifiants de ton établissement.</p>
             </div>
 
+            {showExpiredNotice && !formError ? (
+              <div className="alert alert-info" role="status" data-testid="session-expired-banner">
+                <Info size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: 1 }} />
+                <span>Ta session a expiré ou a été révoquée. Reconnecte-toi pour continuer.</span>
+              </div>
+            ) : null}
+
             {formError ? (
               <div className="alert alert-error" role="alert" data-testid="login-error-banner">
-                <AlertCircle size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: 1 }} />
+                <AlertCircle
+                  size={18}
+                  aria-hidden="true"
+                  style={{ flexShrink: 0, marginTop: 1 }}
+                />
                 <span>{formError}</span>
               </div>
             ) : null}
@@ -250,7 +286,7 @@ function LoginPageContent() {
                 </div>
                 <p style={{ fontSize: 12.5, color: "var(--sc-text-secondary)" }}>
                   Hors formulaire principal : ouvre un profil fictif en mémoire sans appel API ni
-                  compte réel (indisponible en build de production).
+                  compte réel (activation explicite, indisponible en build de production).
                 </p>
                 <div className="demo-profile-grid">
                   {(["student", "staff", "admin"] as DemoProfileKey[]).map((key) => {

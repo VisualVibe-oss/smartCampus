@@ -34,8 +34,9 @@ interface NavItem {
 export function AppShell({ pageTitle, requireAdmin = false, children }: AppShellProps) {
   const router = useRouter();
   const pathname = usePathname();
-  const { currentUser, hydrated, isDemoMode, now, logout } = useSmartCampus();
+  const { currentUser, hydrated, isDemoMode, sessionExpired, now, logout } = useSmartCampus();
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
   const explicitLogoutRef = useRef(false);
 
   useEffect(() => {
@@ -44,10 +45,17 @@ export function AppShell({ pageTitle, requireAdmin = false, children }: AppShell
         router.replace("/login");
         return;
       }
-      const nextParam = pathname && pathname !== "/" ? `?next=${encodeURIComponent(pathname)}` : "";
-      router.replace(`/login${nextParam}`);
+      const params = new URLSearchParams();
+      if (pathname && pathname !== "/") {
+        params.set("next", pathname);
+      }
+      if (sessionExpired) {
+        params.set("reason", "expired");
+      }
+      const query = params.toString();
+      router.replace(query ? `/login?${query}` : "/login");
     }
-  }, [hydrated, currentUser, pathname, router]);
+  }, [hydrated, currentUser, pathname, sessionExpired, router]);
 
   useEffect(() => {
     setDrawerOpen(false);
@@ -107,10 +115,17 @@ export function AppShell({ pageTitle, requireAdmin = false, children }: AppShell
   const roleLabel = getRoleLabel(currentUser.role);
   const formattedToday = formatFrenchLongDate(now);
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    if (loggingOut) {
+      return;
+    }
     explicitLogoutRef.current = true;
-    logout();
-    router.replace("/login");
+    setLoggingOut(true);
+    try {
+      await logout();
+    } finally {
+      router.replace("/login");
+    }
   };
 
   const renderNavLinks = (navLabel: string) => (
@@ -144,13 +159,22 @@ export function AppShell({ pageTitle, requireAdmin = false, children }: AppShell
           {getInitials(currentUser.fullName)}
         </span>
         <div className="user-identity">
-          <span className="user-name">{currentUser.fullName}</span>
-          <span className="user-role">{roleLabel}</span>
+          <span className="user-name" data-testid="sidebar-user-name">
+            {currentUser.fullName}
+          </span>
+          <span className="user-role" data-testid="sidebar-user-role">
+            {roleLabel}
+          </span>
         </div>
       </div>
-      <button type="button" className="logout-btn" onClick={handleLogout}>
+      <button
+        type="button"
+        className="logout-btn"
+        onClick={handleLogout}
+        disabled={loggingOut}
+      >
         <LogOut size={17} aria-hidden="true" />
-        <span>Déconnexion</span>
+        <span>{loggingOut ? "Déconnexion…" : "Déconnexion"}</span>
       </button>
     </div>
   );
@@ -224,7 +248,7 @@ export function AppShell({ pageTitle, requireAdmin = false, children }: AppShell
             </div>
 
             <div className="topbar-right">
-              {isDemoMode ? (
+              {process.env.NODE_ENV !== "production" && isDemoMode ? (
                 <span className="badge badge-demo" data-testid="demo-mode-badge">
                   Mode démonstration (dev)
                 </span>
@@ -246,10 +270,10 @@ export function AppShell({ pageTitle, requireAdmin = false, children }: AppShell
 
           <footer className="app-footer">
             <span>SmartCampus · Gestion des salles et réservations (durée fixe 168 h)</span>
-            {isDemoMode ? (
+            {process.env.NODE_ENV !== "production" && isDemoMode ? (
               <span>Données locales en mémoire — aucun appel API réel ni compte de production</span>
             ) : (
-              <span>Interface SmartCampus</span>
+              <span>Authentification raccordée à l&apos;API SmartCampus</span>
             )}
           </footer>
         </div>

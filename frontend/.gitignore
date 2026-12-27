@@ -4,6 +4,8 @@
 # Next.js
 /.next/
 /.next-dev/
+/.next-real/
+/.next-prod/
 /out/
 
 # Testing & Playwright

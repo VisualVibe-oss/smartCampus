@@ -1,4 +1,3 @@
-import { IS_DEMO_MODE } from "@/lib/env";
 import type {
   AdminReservationResponse,
   LoginRequest,
@@ -11,24 +10,51 @@ import type {
   UserResponse,
 } from "@/types/contracts";
 
+export type ApiBoundaryErrorCode =
+  | "UNWIRED_API"
+  | "NETWORK_ERROR"
+  | "SERVER_ERROR"
+  | "UNAUTHORIZED"
+  | "SESSION_EXPIRED"
+  | "FORBIDDEN"
+  | "NOT_FOUND"
+  | "CONFLICT"
+  | "BAD_REQUEST";
+
 export class ApiBoundaryError extends Error {
   readonly status: number;
-  readonly code: "UNWIRED_API" | "UNAUTHORIZED" | "FORBIDDEN" | "NOT_FOUND" | "CONFLICT" | "BAD_REQUEST";
+  readonly code: ApiBoundaryErrorCode;
+  readonly details: Record<string, string>;
 
   constructor(
     message: string,
     status: number,
-    code: ApiBoundaryError["code"]
+    code: ApiBoundaryErrorCode,
+    details: Record<string, string> = {}
   ) {
     super(message);
     this.name = "ApiBoundaryError";
     this.status = status;
     this.code = code;
+    this.details = details;
   }
 }
 
+export interface CsrfTokenResponse {
+  headerName: string;
+  parameterName: string;
+  token: string;
+}
+
+export interface AdminAccessCheckResult {
+  authorized: true;
+  status: number;
+  endpoint: string;
+  checkedAt: string;
+}
+
 export interface SmartCampusApiBoundary {
-  readonly mode: "demo" | "production-unwired";
+  readonly mode: "demo" | "api";
   login(request: LoginRequest): Promise<UserResponse>;
   logout(): Promise<void>;
   listPublicRooms(): Promise<RoomCatalogueResponse[]>;
@@ -37,21 +63,31 @@ export interface SmartCampusApiBoundary {
   listMyReservations(): Promise<ReservationResponse[]>;
   cancelReservation(id: string): Promise<ReservationResponse>;
   listAdminReservations(): Promise<AdminReservationResponse[]>;
-  revokeReservation(id: string, request?: ReservationRevokeRequest): Promise<AdminReservationResponse>;
+  revokeReservation(
+    id: string,
+    request?: ReservationRevokeRequest
+  ): Promise<AdminReservationResponse>;
   listAdminRooms(): Promise<RoomResponse[]>;
   patchAdminRoom(id: string, request: RoomPatchRequest): Promise<RoomResponse>;
 }
 
-export const PRODUCTION_UNWIRED_MESSAGE =
-  "Le service d'authentification Spring Boot n'est pas encore raccordé à cette interface (SC-68). Aucune session n'a été créée.";
-
 /**
- * En build de production (IS_DEMO_MODE === false), toute tentative de connexion
- * ou d'accès protégé sans raccordement API réel est explicitement refusée sans
- * jamais fabriquer de session fictive.
+ * Vérifie strictement qu'une cible de redirection après connexion reste une route
+ * interne relative (bloque toute redirection externe ou ambiguë).
  */
-export function assertDemoModeAllowed(): void {
-  if (!IS_DEMO_MODE) {
-    throw new ApiBoundaryError(PRODUCTION_UNWIRED_MESSAGE, 503, "UNWIRED_API");
+export function getSafeInternalRedirect(rawNext: string | null | undefined): string {
+  if (!rawNext) {
+    return "/";
   }
+  const trimmed = rawNext.trim();
+  if (
+    !trimmed.startsWith("/") ||
+    trimmed.startsWith("//") ||
+    trimmed.includes("\\") ||
+    trimmed.startsWith("/login") ||
+    /[\r\n\0]/.test(trimmed)
+  ) {
+    return "/";
+  }
+  return trimmed;
 }
