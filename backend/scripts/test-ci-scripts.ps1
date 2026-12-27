@@ -24,9 +24,10 @@ $ErrorActionPreference = 'Stop'
 
 $verifyScript  = Join-Path $ScriptsDir "ci-verify-junit.ps1"
 $cleanupScript = Join-Path $ScriptsDir "ci-compose-cleanup.ps1"
+$tfValScript   = Join-Path $ScriptsDir "ci-terraform-validate.ps1"
 $baselineFile  = Join-Path $ScriptsDir "junit-baseline.json"
 
-foreach ($req in @($verifyScript, $cleanupScript, $baselineFile)) {
+foreach ($req in @($verifyScript, $cleanupScript, $tfValScript, $baselineFile)) {
     if (-not (Test-Path -LiteralPath $req)) {
         throw "Fichier requis introuvable : $req"
     }
@@ -285,6 +286,56 @@ exit /b 0
     New-Item -ItemType Directory -Path $emptyWs -Force | Out-Null
     $c5 = Invoke-CleanupWithMockDocker -ProjectName "smartcampus-ci-sim-b4-abc1234" -EnvFilePath $env5 -WorkspaceRoot $emptyWs -MockBinDir $mockBin
     Assert-TestCase "Cleanup-5 compose.yaml absent signale + .env supprime" ($c5.ExitCode -ne 0 -and -not (Test-Path $env5)) "exit=$($c5.ExitCode) envExists=$(Test-Path $env5)"
+
+    Write-Output "=== C. Tests controles Terraform Validation (ci-terraform-validate.ps1 en dossiers isoles) ==="
+    $pwshExeTf = if ($IsLinux -or $IsMacOS) { "pwsh" } else { "powershell.exe" }
+    $repoRoot = (Resolve-Path (Join-Path $ScriptsDir "..\..")).Path
+    $realTfDir = Join-Path $repoRoot "infra\terraform\environments\smartcampus-k8s"
+
+    function Invoke-TfValidateIsolated {
+        param([string]$TargetTfDir)
+        $prev = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $out = & $pwshExeTf -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $tfValScript -TerraformDir $TargetTfDir 2>&1
+            $code = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prev
+        }
+        return [PSCustomObject]@{
+            ExitCode = $code
+            Output   = ((($out | ForEach-Object { "$_" }) -join " ") -replace '\s+', ' ')
+        }
+    }
+
+    # TF-1 : Dossier smartcampus-k8s reel valide (fmt + lockfile + init -backend=false + validate)
+    $t1 = Invoke-TfValidateIsolated -TargetTfDir $realTfDir
+    Assert-TestCase "TF-1 Configuration smartcampus-k8s valide (fmt/lock/init/validate)" ($t1.ExitCode -eq 0) "exit=$($t1.ExitCode)"
+
+    # TF-2 : Absence de .terraform.lock.hcl refusee
+    $tfNoLock = Join-Path $tempRoot "tf-no-lock"
+    New-Item -ItemType Directory -Path $tfNoLock -Force | Out-Null
+    Copy-Item (Join-Path $realTfDir "*.tf") $tfNoLock -Force
+    $t2 = Invoke-TfValidateIsolated -TargetTfDir $tfNoLock
+    Assert-TestCase "TF-2 Lockfile manquant refuse" ($t2.ExitCode -ne 0 -and $t2.Output -match 'lock\.hcl') "exit=$($t2.ExitCode)"
+
+    # TF-3 : Fichier .tf mal formate refuse
+    $tfBadFmt = Join-Path $tempRoot "tf-bad-fmt"
+    New-Item -ItemType Directory -Path $tfBadFmt -Force | Out-Null
+    Copy-Item (Join-Path $realTfDir "*.tf") $tfBadFmt -Force
+    Copy-Item (Join-Path $realTfDir ".terraform.lock.hcl") $tfBadFmt -Force
+    Set-Content -Path (Join-Path $tfBadFmt "bad.tf") -Value 'locals {   a="b"   }' -Encoding UTF8
+    $t3 = Invoke-TfValidateIsolated -TargetTfDir $tfBadFmt
+    Assert-TestCase "TF-3 HCL mal formate refuse par fmt -check" ($t3.ExitCode -ne 0 -and $t3.Output -match 'fmt') "exit=$($t3.ExitCode)"
+
+    # TF-4 : Presence d'un fichier terraform.tfstate interdite et refusee
+    $tfWithState = Join-Path $tempRoot "tf-with-state"
+    New-Item -ItemType Directory -Path $tfWithState -Force | Out-Null
+    Copy-Item (Join-Path $realTfDir "*.tf") $tfWithState -Force
+    Copy-Item (Join-Path $realTfDir ".terraform.lock.hcl") $tfWithState -Force
+    Set-Content -Path (Join-Path $tfWithState "terraform.tfstate") -Value '{}' -Encoding UTF8
+    $t4 = Invoke-TfValidateIsolated -TargetTfDir $tfWithState
+    Assert-TestCase "TF-4 Presence de terraform.tfstate refusee" ($t4.ExitCode -ne 0 -and $t4.Output -match 'terraform\.tfstate') "exit=$($t4.ExitCode)"
 
     Write-Output "=== Bilan tests automatises CI : $passed PASS, $failed FAIL ==="
     if ($failed -gt 0) {
