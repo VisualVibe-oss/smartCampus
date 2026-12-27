@@ -1,0 +1,9 @@
+{
+  "schemaVersion": "1.0",
+  "contractSource": "terraform-outputs-filtered",
+  "namespace_name": "smartcampus-test",
+  "postgres_pvc_name": "postgres-data",
+  "storage_class_name": "hostpath",
+  "environment": "test",
+  "kubernetes_context": "docker-desktop"
+}

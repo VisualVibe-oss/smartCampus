@@ -1,0 +1,6 @@
+{
+  "schemaVersion": "1.0",
+  "description": "Liste positive versionnee des registres prives de test autorises pour SmartCampus-CD (geree hors parametres de build).",
+  "registryModeEnabled": false,
+  "allowedPrivateRegistries": []
+}

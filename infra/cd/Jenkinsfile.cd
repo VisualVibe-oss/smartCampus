@@ -1,0 +1,520 @@
+// ==============================================================================
+// SmartCampus — Pipeline Jenkins de Livraison Continue (CD) Backend sur Kubernetes
+// Job recommande : SmartCampus-CD (distinct de SmartCampus-CI)
+// Script Path    : infra/cd/Jenkinsfile.cd (branche unique : */main)
+// Tickets Jira   : SC-47, SC-139, SC-140, SC-141, SC-142, SC-49 (Mission 30 / 30B)
+//
+// GARANTIES DE SECURITE (Mission 30B) :
+//   - DRY_RUN_ONLY=true par defaut : aucune publication, aucune ecriture cluster
+//     ni aucun rollback lors d'un essai.
+//   - ZERO interpolation Groovy dans les blocs sh/powershell : toutes les donnees
+//     transitent par variables d'environnement lues et validees par cd-invoke-step.ps1
+//     et cd-read-json-field.ps1.
+//   - Contrat cible choisi dans une liste positive fixe (TARGET_ENV=smartcampus-test).
+//   - Registres prives geres hors parametres de build (infra/cd/contracts/registry-allowlist.json)
+//     et bloques AVANT toute demande de credentials tant qu'aucun registre n'est autorise.
+//   - Manifeste cd-release-manifest.json strictement obligatoire (eligibleForCd=true)
+//     et verification de la tete distante refs/heads/main (git ls-remote).
+//   - Re-verification complete apres approbation humaine et juste avant ecriture
+//     (tete distante main, build CI, image, revision/resourceVersion Deployment).
+//   - Rollback autorise UNIQUEMENT sur preuve de mutation confirmee attribuable a ce
+//     build (mutation-receipt.json : APPLIED_CONFIRMED / ROLLOUT_FAILED), jamais sur
+//     erreur pre-application ou etat APPLY_UNCERTAIN.
+// ==============================================================================
+
+pipeline {
+    agent { label 'smartcampus-cd || smartcampus-ci || built-in' }
+
+    options {
+        skipDefaultCheckout(true)
+        timestamps()
+        timeout(time: 30, unit: 'MINUTES')
+        buildDiscarder(logRotator(
+            numToKeepStr: '30',
+            daysToKeepStr: '60',
+            artifactNumToKeepStr: '20',
+            artifactDaysToKeepStr: '30'
+        ))
+        disableConcurrentBuilds(abortPrevious: false)
+    }
+
+    parameters {
+        string(
+            name: 'SOURCE_CI_JOB',
+            defaultValue: 'SmartCampus-CI',
+            description: 'Job CI source autorise (seul SmartCampus-CI est accepte).'
+        )
+        string(
+            name: 'SOURCE_CI_BUILD_NUMBER',
+            defaultValue: '',
+            description: 'Numero exact du dernier build SUCCESS de SmartCampus-CI a livrer.'
+        )
+        string(
+            name: 'EXPECTED_GIT_SHA',
+            defaultValue: '',
+            description: 'SHA Git complet (40 hex) attendu sur origin/main.'
+        )
+        choice(
+            name: 'TARGET_ENV',
+            choices: ['smartcampus-test'],
+            description: 'Cible approuvee issue de la liste positive versionnee (smartcampus-test uniquement).'
+        )
+        choice(
+            name: 'DELIVERY_MODE',
+            choices: ['local-docker-desktop', 'registry'],
+            description: 'Mode image : local-docker-desktop (sans reconstruction) ou registry (bloque tant qu aucun registre prive n est autorise dans infra/cd/contracts/registry-allowlist.json).'
+        )
+        booleanParam(
+            name: 'DRY_RUN_ONLY',
+            defaultValue: true,
+            description: 'True par defaut : execute tous les controles + --dry-run=server sans publication, sans ecriture cluster ni rollback.'
+        )
+        booleanParam(
+            name: 'ALLOW_IDEMPOTENT_REDEPLOY',
+            defaultValue: false,
+            description: 'Autorise explicitement une re-livraison du meme build deja actif (false par defaut).'
+        )
+        booleanParam(
+            name: 'ENABLE_AUTO_ROLLBACK',
+            defaultValue: true,
+            description: 'Declenche un rollback applicatif garde par preuve de mutation et compatibilite Flyway en cas d echec du rollout.'
+        )
+        booleanParam(
+            name: 'RUN_POST_DEPLOY_SMOKE',
+            defaultValue: false,
+            description: 'Execute le controle HTTP fonctionnel via Service smartcampus:80 (requiert credential smartcampus-smoke-test-user).'
+        )
+    }
+
+    environment {
+        CD_ARTIFACTS_DIR    = 'cd-artifacts'
+        TRUSTED_CI_JOB      = 'SmartCampus-CI'
+        TRUSTED_REPO_SLUG   = 'VisualVibe-oss/smartCampus'
+        APPROVED_TARGET_ENV = 'smartcampus-test'
+    }
+
+    stages {
+        stage('1. Checkout Main, Remote Head & CI Provenance Gate') {
+            options {
+                timeout(time: 5, unit: 'MINUTES')
+            }
+            steps {
+                script {
+                    env.CD_LOCK_ACQUIRED      = 'false'
+                    env.CD_LOCK_OWNER         = "${env.JOB_NAME ?: 'SmartCampus-CD'}-b${env.BUILD_NUMBER ?: '0'}"
+                    env.CD_OPERATION_ID       = "cd-b${env.BUILD_NUMBER ?: '0'}-${(params.EXPECTED_GIT_SHA ?: '0000000').take(7)}"
+                    env.CD_TARGET_CONTEXT     = ''
+                    env.CD_TARGET_NAMESPACE   = ''
+                    env.CD_APPROVER           = 'not-approved'
+                    env.CD_OUTCOME            = 'BLOCKED_PREFLIGHT'
+                    env.CD_MUTATION_STATE     = 'NOT_APPLIED'
+                    env.CD_ROLLBACK_ATTEMPTED = 'false'
+                    env.CD_ROLLBACK_EXECUTED  = 'false'
+                    env.CD_ROLLBACK_STATUS    = 'NOT_NEEDED'
+                    env.CD_SMOKE_STATUS       = 'SKIPPED'
+                    env.CD_EXTERNAL_PUBLISHED = 'false'
+
+                    // Garde-fous stricts avant tout checkout ou acces credentials
+                    if ((env.CHANGE_ID != null && env.CHANGE_ID.trim() != '') || (env.CHANGE_FORK != null && env.CHANGE_FORK.trim() != '')) {
+                        error("SECURITE CD : Execution interdite sur une Pull Request ou un fork.")
+                    }
+                    if (params.SOURCE_CI_JOB?.trim() != env.TRUSTED_CI_JOB) {
+                        error("REFUS CD : Seul le job source '${env.TRUSTED_CI_JOB}' est autorise (recu: '${params.SOURCE_CI_JOB}').")
+                    }
+                    if (params.TARGET_ENV?.trim() != env.APPROVED_TARGET_ENV) {
+                        error("REFUS CD : Cible '${params.TARGET_ENV}' absente de la liste positive approuvee.")
+                    }
+                    if (!params.SOURCE_CI_BUILD_NUMBER?.trim() || !(params.SOURCE_CI_BUILD_NUMBER.trim() ==~ /^\d+$/)) {
+                        error("REFUS CD : SOURCE_CI_BUILD_NUMBER obligatoire et numerique.")
+                    }
+                    if (!params.EXPECTED_GIT_SHA?.trim() || !(params.EXPECTED_GIT_SHA.trim() ==~ /^[0-9a-f]{40}$/)) {
+                        error("REFUS CD : EXPECTED_GIT_SHA obligatoire (SHA complet 40 caracteres hex).")
+                    }
+
+                    checkout scm
+
+                    // Initialisation propre de cd-artifacts/ (sans interpolation Groovy)
+                    runCdStep('clean-artifacts', [:])
+
+                    // Bloquer le mode registry AVANT toute demande de credentials si la liste positive est vide/desactivee
+                    runCdStep('check-registry-policy', [
+                        CD_DELIVERY_MODE: params.DELIVERY_MODE
+                    ])
+
+                    // Verifier la tete distante reelle refs/heads/main (ne pas se fier au seul checkout local)
+                    runCdStep('resolve-remote-main', [
+                        CD_EXPECTED_GIT_SHA: params.EXPECTED_GIT_SHA.trim()
+                    ])
+
+                    // Verification serveur cote Jenkins + telechargement obligatoire des 6 artefacts dont cd-release-manifest.json
+                    withCredentials([usernamePassword(
+                        credentialsId: 'smartcampus-jenkins-ci-reader',
+                        usernameVariable: 'JENKINS_CI_READER_USER',
+                        passwordVariable: 'JENKINS_CI_READER_TOKEN'
+                    )]) {
+                        def jenkinsBase = (env.JENKINS_URL ?: 'http://localhost:8090').replaceAll('/+$', '')
+                        runCdStep('fetch-ci', [
+                            CD_JENKINS_BASE_URL      : jenkinsBase,
+                            CD_SOURCE_CI_JOB         : params.SOURCE_CI_JOB.trim(),
+                            CD_SOURCE_CI_BUILD_NUMBER: params.SOURCE_CI_BUILD_NUMBER.trim()
+                        ])
+                    }
+
+                    env.SOURCE_CI_BUILD_URL = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/jenkins-source-meta.json", 'sourceBuildUrl')
+
+                    runCdStep('verify-provenance', [
+                        CD_EXPECTED_GIT_SHA : params.EXPECTED_GIT_SHA.trim(),
+                        CD_TRUSTED_REPO_SLUG: env.TRUSTED_REPO_SLUG
+                    ])
+
+                    env.CD_TARGET_CONTEXT   = readJsonFieldSafe('infra/cd/contracts/smartcampus-test.contract.json', 'kubernetes_context')
+                    env.CD_TARGET_NAMESPACE = readJsonFieldSafe('infra/cd/contracts/smartcampus-test.contract.json', 'namespace_name')
+                }
+            }
+        }
+
+        stage('2. Target Lock & Image Verification (No Publish, No Rebuild)') {
+            options {
+                timeout(time: 5, unit: 'MINUTES')
+            }
+            steps {
+                script {
+                    runCdStep('acquire-lock', [
+                        CD_TARGET_ENV: params.TARGET_ENV.trim(),
+                        CD_LOCK_OWNER: env.CD_LOCK_OWNER
+                    ])
+                    env.CD_LOCK_ACQUIRED = 'true'
+
+                    // Toujours en mode -VerifyOnly ici : JAMAIS de publication avant dry-run et approbation humaine
+                    withCredentials([file(credentialsId: 'smartcampus-k8s-cd-kubeconfig', variable: 'CD_KUBECONFIG')]) {
+                        runCdStep('verify-image-only', [
+                            CD_TARGET_ENV      : params.TARGET_ENV.trim(),
+                            CD_EXPECTED_GIT_SHA: params.EXPECTED_GIT_SHA.trim(),
+                            CD_DELIVERY_MODE   : params.DELIVERY_MODE
+                        ])
+                    }
+
+                    env.CD_DEPLOY_IMAGE_REF    = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/image-traceability-summary.json", 'deployImageRef')
+                    env.CD_EXPECTED_POD_DIGEST = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/image-traceability-summary.json", 'expectedPodDigest')
+                    env.CD_EXTERNAL_PUBLISHED  = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/image-traceability-summary.json", 'externalRegistryPublish')
+                }
+            }
+        }
+
+        stage('3. Target Contract, RBAC & Server-Side Dry-Run') {
+            options {
+                timeout(time: 5, unit: 'MINUTES')
+            }
+            steps {
+                script {
+                    withCredentials([file(credentialsId: 'smartcampus-k8s-cd-kubeconfig', variable: 'CD_KUBECONFIG')]) {
+                        runCdStep('plan-deploy', [
+                            CD_TARGET_ENV               : params.TARGET_ENV.trim(),
+                            CD_EXPECTED_GIT_SHA         : params.EXPECTED_GIT_SHA.trim(),
+                            CD_SOURCE_CI_BUILD_NUMBER   : params.SOURCE_CI_BUILD_NUMBER.trim(),
+                            CD_OPERATION_ID             : env.CD_OPERATION_ID,
+                            CD_ALLOW_IDEMPOTENT_REDEPLOY: (params.ALLOW_IDEMPOTENT_REDEPLOY == true).toString()
+                        ])
+                    }
+                    if (params.DRY_RUN_ONLY == true) {
+                        env.CD_OUTCOME        = 'DRY_RUN_SUCCEEDED'
+                        env.CD_MUTATION_STATE = 'PLAN_ONLY'
+                    }
+                }
+            }
+        }
+
+        stage('4. Human Approval Gate') {
+            when {
+                expression { return params.DRY_RUN_ONLY != true }
+            }
+            options {
+                timeout(time: 15, unit: 'MINUTES')
+            }
+            steps {
+                script {
+                    def planCtx     = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/deploy-plan-summary.json", 'kubernetesContext')
+                    def planNs      = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/deploy-plan-summary.json", 'namespace')
+                    def planPrevImg = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/deploy-plan-summary.json", 'previousImageRef')
+                    def planPrevRev = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/deploy-plan-summary.json", 'previousRevision')
+                    def planPrevRv  = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/deploy-plan-summary.json", 'previousResourceVersion')
+                    env.CD_APPROVER = input(
+                        id: 'cd-approval-gate',
+                        message: """Valider la livraison backend SmartCampus sur ${planCtx} / ${planNs} ?
+- Operation ID      : ${env.CD_OPERATION_ID}
+- Commit SHA        : ${params.EXPECTED_GIT_SHA.trim()}
+- Build CI source   : ${params.SOURCE_CI_JOB} #${params.SOURCE_CI_BUILD_NUMBER} (${env.SOURCE_CI_BUILD_URL})
+- Image cible       : ${env.CD_DEPLOY_IMAGE_REF} (${env.CD_EXPECTED_POD_DIGEST})
+- Etat actuel cible : ${planPrevImg} (rev=${planPrevRev}, rv=${planPrevRv})
+- Validation serveur: --dry-run=server PASS""",
+                        ok: 'Approuver le deploiement',
+                        submitterParameter: 'CD_APPROVER'
+                    )
+                    echo "Livraison approuvee par : ${env.CD_APPROVER}"
+                }
+            }
+        }
+
+        stage('5. Post-Approval Re-Verification & Targeted Deployment') {
+            when {
+                expression { return params.DRY_RUN_ONLY != true }
+            }
+            options {
+                timeout(time: 10, unit: 'MINUTES')
+            }
+            steps {
+                script {
+                    try {
+                        // 5a. Re-verification obligatoire APRES approbation humaine et JUSTE AVANT toute ecriture
+                        runCdStep('resolve-remote-main', [
+                            CD_EXPECTED_GIT_SHA: params.EXPECTED_GIT_SHA.trim()
+                        ])
+
+                        withCredentials([usernamePassword(
+                            credentialsId: 'smartcampus-jenkins-ci-reader',
+                            usernameVariable: 'JENKINS_CI_READER_USER',
+                            passwordVariable: 'JENKINS_CI_READER_TOKEN'
+                        )]) {
+                            def jenkinsBase = (env.JENKINS_URL ?: 'http://localhost:8090').replaceAll('/+$', '')
+                            runCdStep('fetch-ci', [
+                                CD_JENKINS_BASE_URL      : jenkinsBase,
+                                CD_SOURCE_CI_JOB         : params.SOURCE_CI_JOB.trim(),
+                                CD_SOURCE_CI_BUILD_NUMBER: params.SOURCE_CI_BUILD_NUMBER.trim()
+                            ])
+                        }
+
+                        runCdStep('verify-provenance', [
+                            CD_EXPECTED_GIT_SHA : params.EXPECTED_GIT_SHA.trim(),
+                            CD_TRUSTED_REPO_SLUG: env.TRUSTED_REPO_SLUG
+                        ])
+
+                        // 5b. Si mode registre prive autorise dans la liste positive, publication UNIQUEMENT ici (post-approbation)
+                        if (params.DELIVERY_MODE == 'registry') {
+                            runCdStep('check-registry-policy', [
+                                CD_DELIVERY_MODE: 'registry'
+                            ])
+                            withCredentials([usernamePassword(
+                                credentialsId: 'smartcampus-registry-creds',
+                                usernameVariable: 'CD_REG_USER',
+                                passwordVariable: 'CD_REG_PASS'
+                            )]) {
+                                runCdStep('publish-image-approved', [
+                                    CD_TARGET_ENV      : params.TARGET_ENV.trim(),
+                                    CD_EXPECTED_GIT_SHA: params.EXPECTED_GIT_SHA.trim(),
+                                    CD_DRY_RUN_ONLY    : 'false'
+                                ])
+                            }
+                            env.CD_DEPLOY_IMAGE_REF    = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/image-traceability-summary.json", 'deployImageRef')
+                            env.CD_EXPECTED_POD_DIGEST = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/image-traceability-summary.json", 'expectedPodDigest')
+                            env.CD_EXTERNAL_PUBLISHED  = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/image-traceability-summary.json", 'externalRegistryPublish')
+                        } else {
+                            withCredentials([file(credentialsId: 'smartcampus-k8s-cd-kubeconfig', variable: 'CD_KUBECONFIG')]) {
+                                runCdStep('verify-image-only', [
+                                    CD_TARGET_ENV      : params.TARGET_ENV.trim(),
+                                    CD_EXPECTED_GIT_SHA: params.EXPECTED_GIT_SHA.trim(),
+                                    CD_DELIVERY_MODE   : 'local-docker-desktop'
+                                ])
+                            }
+                        }
+
+                        // 5c. Application ciblee (verifie en interne que revision/resourceVersion/image n'ont pas derive)
+                        withCredentials([file(credentialsId: 'smartcampus-k8s-cd-kubeconfig', variable: 'CD_KUBECONFIG')]) {
+                            runCdStep('apply-deploy', [
+                                CD_TARGET_ENV               : params.TARGET_ENV.trim(),
+                                CD_EXPECTED_GIT_SHA         : params.EXPECTED_GIT_SHA.trim(),
+                                CD_SOURCE_CI_BUILD_NUMBER   : params.SOURCE_CI_BUILD_NUMBER.trim(),
+                                CD_OPERATION_ID             : env.CD_OPERATION_ID,
+                                CD_DRY_RUN_ONLY             : 'false',
+                                CD_ALLOW_IDEMPOTENT_REDEPLOY: (params.ALLOW_IDEMPOTENT_REDEPLOY == true).toString()
+                            ])
+                        }
+                        env.CD_MUTATION_STATE = 'DEPLOY_SUCCEEDED'
+                        env.CD_OUTCOME        = 'DEPLOY_SUCCEEDED'
+                    } catch (deployErr) {
+                        echo "[ECHEC DEPLOIEMENT] ${deployErr.message}"
+
+                        // Lire la preuve de mutation avant toute decision de rollback (jamais de rollback sur simple presence du plan)
+                        def mutState = 'NOT_APPLIED'
+                        if (fileExists("${env.CD_ARTIFACTS_DIR}/mutation-receipt.json")) {
+                            mutState = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/mutation-receipt.json", 'mutationState') ?: 'NOT_APPLIED'
+                        }
+                        env.CD_MUTATION_STATE = mutState
+
+                        if (mutState == 'NOT_APPLIED' || mutState == 'PLAN_ONLY') {
+                            env.CD_ROLLBACK_ATTEMPTED = 'false'
+                            env.CD_ROLLBACK_EXECUTED  = 'false'
+                            env.CD_ROLLBACK_STATUS    = 'SKIPPED_NO_MUTATION'
+                            env.CD_OUTCOME            = 'DEPLOY_FAILED_NO_MUTATION'
+                            echo "[ROLLBACK IGNORE] Aucune ecriture cluster effectuee par ce build (mutationState=${mutState})."
+                        } else if (mutState == 'APPLY_UNCERTAIN') {
+                            env.CD_ROLLBACK_ATTEMPTED = 'true'
+                            env.CD_ROLLBACK_EXECUTED  = 'false'
+                            env.CD_ROLLBACK_STATUS    = 'BLOCKED_UNCERTAIN_MUTATION'
+                            env.CD_OUTCOME            = 'DEPLOY_FAILED_MUTATION_UNCERTAIN'
+                            echo "[ROLLBACK BLOQUE] Etat d'application incertain (APPLY_UNCERTAIN) : reconciliation manuelle en lecture seule requise."
+                        } else if (params.ENABLE_AUTO_ROLLBACK == true && (mutState == 'APPLIED_CONFIRMED' || mutState == 'ROLLOUT_FAILED')) {
+                            env.CD_ROLLBACK_ATTEMPTED = 'true'
+                            try {
+                                withCredentials([file(credentialsId: 'smartcampus-k8s-cd-kubeconfig', variable: 'CD_KUBECONFIG')]) {
+                                    runCdStep('rollback', [
+                                        CD_DRY_RUN_ONLY  : 'false',
+                                        CD_FAILURE_REASON: 'Rollout failure after confirmed apply'
+                                    ])
+                                }
+                                env.CD_ROLLBACK_EXECUTED = 'true'
+                                env.CD_ROLLBACK_STATUS   = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/rollback-summary.json", 'rollbackStatus') ?: 'EXECUTED_SUCCEEDED'
+                                env.CD_OUTCOME           = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/rollback-summary.json", 'outcome') ?: 'DEPLOY_FAILED_ROLLBACK_SUCCEEDED'
+                            } catch (rbErr) {
+                                if (fileExists("${env.CD_ARTIFACTS_DIR}/rollback-summary.json")) {
+                                    env.CD_ROLLBACK_STATUS   = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/rollback-summary.json", 'rollbackStatus') ?: 'EXECUTED_FAILED'
+                                    env.CD_OUTCOME           = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/rollback-summary.json", 'outcome') ?: 'DEPLOY_FAILED_ROLLBACK_FAILED'
+                                    env.CD_ROLLBACK_EXECUTED = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/rollback-summary.json", 'rollbackExecuted') ?: 'false'
+                                } else {
+                                    env.CD_ROLLBACK_STATUS   = 'EXECUTED_FAILED'
+                                    env.CD_OUTCOME           = 'DEPLOY_FAILED_ROLLBACK_FAILED'
+                                }
+                                echo "[ROLLBACK BLOQUE OU ECHOUE] status=${env.CD_ROLLBACK_STATUS} : ${rbErr.message}"
+                            }
+                        } else {
+                            env.CD_ROLLBACK_STATUS = 'DISABLED_BY_PARAM'
+                            env.CD_OUTCOME         = 'DEPLOY_FAILED_NO_ROLLBACK'
+                        }
+
+                        // Un deploiement echoue reste TOUJOURS FAILURE meme si le rollback a reussi
+                        error("Livraison echouee (outcome=${env.CD_OUTCOME}, mutationState=${env.CD_MUTATION_STATE}, rollbackStatus=${env.CD_ROLLBACK_STATUS}) : ${deployErr.message}")
+                    }
+                }
+            }
+        }
+
+        stage('6. Optional Post-Deploy HTTP Smoke') {
+            when {
+                expression { return params.DRY_RUN_ONLY != true && params.RUN_POST_DEPLOY_SMOKE == true && env.CD_OUTCOME == 'DEPLOY_SUCCEEDED' }
+            }
+            options {
+                timeout(time: 5, unit: 'MINUTES')
+            }
+            steps {
+                script {
+                    withCredentials([
+                        file(credentialsId: 'smartcampus-k8s-cd-kubeconfig', variable: 'CD_KUBECONFIG'),
+                        usernamePassword(
+                            credentialsId: 'smartcampus-smoke-test-user',
+                            usernameVariable: 'CD_SMOKE_EMAIL',
+                            passwordVariable: 'CD_SMOKE_PASSWORD'
+                        )
+                    ]) {
+                        runCdStep('smoke', [
+                            CD_TARGET_ENV: params.TARGET_ENV.trim()
+                        ])
+                    }
+                    env.CD_SMOKE_STATUS = 'PASSED'
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            script {
+                if (env.CD_LOCK_ACQUIRED == 'true') {
+                    try {
+                        runCdStep('release-lock', [
+                            CD_TARGET_ENV: params.TARGET_ENV.trim(),
+                            CD_LOCK_OWNER: env.CD_LOCK_OWNER
+                        ])
+                    } catch (lockErr) {
+                        echo "[WARN] Erreur liberation verrou CD : ${lockErr.message}"
+                    }
+                }
+
+                def finalResult = currentBuild.currentResult ?: 'SUCCESS'
+                def summaryJson = """{
+  "cdJobName": "${env.JOB_NAME ?: ''}",
+  "cdBuildNumber": "${env.BUILD_NUMBER ?: ''}",
+  "cdBuildUrl": "${env.BUILD_URL ?: ''}",
+  "operationId": "${env.CD_OPERATION_ID ?: ''}",
+  "sourceCiJob": "${params.SOURCE_CI_JOB ?: ''}",
+  "sourceCiBuildNumber": "${params.SOURCE_CI_BUILD_NUMBER ?: ''}",
+  "sourceCiBuildUrl": "${env.SOURCE_CI_BUILD_URL ?: ''}",
+  "gitCommitSha": "${params.EXPECTED_GIT_SHA ?: ''}",
+  "targetEnv": "${params.TARGET_ENV ?: ''}",
+  "deliveryMode": "${params.DELIVERY_MODE ?: ''}",
+  "externalRegistryPublish": ${env.CD_EXTERNAL_PUBLISHED == 'true'},
+  "deployImageRef": "${env.CD_DEPLOY_IMAGE_REF ?: ''}",
+  "expectedPodDigest": "${env.CD_EXPECTED_POD_DIGEST ?: ''}",
+  "targetContext": "${env.CD_TARGET_CONTEXT ?: ''}",
+  "targetNamespace": "${env.CD_TARGET_NAMESPACE ?: ''}",
+  "dryRunOnly": ${params.DRY_RUN_ONLY == true},
+  "approver": "${env.CD_APPROVER ?: 'not-approved'}",
+  "outcome": "${env.CD_OUTCOME ?: 'UNKNOWN'}",
+  "mutationState": "${env.CD_MUTATION_STATE ?: 'UNKNOWN'}",
+  "rollbackAttempted": ${env.CD_ROLLBACK_ATTEMPTED == 'true'},
+  "rollbackExecuted": ${env.CD_ROLLBACK_EXECUTED == 'true'},
+  "rollbackStatus": "${env.CD_ROLLBACK_STATUS ?: 'NOT_NEEDED'}",
+  "httpSmokeStatus": "${env.CD_SMOKE_STATUS ?: 'SKIPPED'}",
+  "jenkinsResult": "${finalResult}"
+}
+"""
+                writeFile file: "${env.CD_ARTIFACTS_DIR}/cd-delivery-summary.json", text: summaryJson, encoding: 'UTF-8'
+
+                archiveArtifacts(
+                    artifacts: "${env.CD_ARTIFACTS_DIR}/*.json",
+                    allowEmptyArchive: true,
+                    fingerprint: false
+                )
+            }
+        }
+    }
+}
+
+def readJsonFieldSafe(String jsonPath, String fieldName) {
+    def envVars = [
+        "CD_WORKSPACE_ROOT=${env.WORKSPACE}",
+        "CD_JSON_PATH=${jsonPath}",
+        "CD_JSON_FIELD=${fieldName}"
+    ]
+    def out = ''
+    withEnv(envVars) {
+        if (isUnix()) {
+            out = sh(
+                script: 'pwsh -NoProfile -NonInteractive -File backend/scripts/cd-read-json-field.ps1',
+                returnStdout: true
+            )
+        } else {
+            out = powershell(
+                script: '''
+                    $ErrorActionPreference = 'Stop'
+                    & .\\backend\\scripts\\cd-read-json-field.ps1
+                    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                ''',
+                returnStdout: true
+            )
+        }
+    }
+    return (out ?: '').trim()
+}
+
+def runCdStep(String stepName, Map extraEnv) {
+    def envVars = [
+        "CD_STEP=${stepName}",
+        "CD_WORKSPACE_ROOT=${env.WORKSPACE}",
+        "CD_ARTIFACTS_DIR=${env.CD_ARTIFACTS_DIR}"
+    ]
+    extraEnv.each { k, v ->
+        envVars.add("${k}=${v ?: ''}")
+    }
+    withEnv(envVars) {
+        if (isUnix()) {
+            sh '''
+                pwsh -NoProfile -NonInteractive -File backend/scripts/cd-invoke-step.ps1
+            '''
+        } else {
+            powershell '''
+                $ErrorActionPreference = 'Stop'
+                & .\\backend\\scripts\\cd-invoke-step.ps1
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            '''
+        }
+    }
+}

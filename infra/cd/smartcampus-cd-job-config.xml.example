@@ -1,0 +1,101 @@
+<?xml version='1.1' encoding='UTF-8'?>
+<!--
+  Modele reproductible de configuration du job Jenkins "SmartCampus-CD" (SC-47 / SC-141 / Mission 30B)
+  - Job strictement separe de SmartCampus-CI et SmartCampus-CI-Validation.
+  - Pointe exclusivement sur */main et infra/cd/Jenkinsfile.cd.
+  - DRY_RUN_ONLY=true par defaut (aucune publication, aucune ecriture cluster ni rollback sur un essai).
+  - Contrat cible fixe (TARGET_ENV=smartcampus-test) et registre prive gere hors parametres
+    via infra/cd/contracts/registry-allowlist.json.
+  - Aucun declencheur Poll SCM ni webhook PR : declenchement manuel ou handoff controle depuis SmartCampus-CI.
+  - Aucun secret ni token dans ce fichier.
+-->
+<flow-definition plugin="workflow-job">
+  <actions/>
+  <description>Livraison continue (CD) du backend SmartCampus sur Kubernetes (docker-desktop / smartcampus-test). DRY_RUN_ONLY=true par defaut. Valide strictement la provenance de SmartCampus-CI sur main (cd-release-manifest.json obligatoire), re-verifie l'etat distant apres approbation humaine et preserve PostgreSQL/PVC/Secrets.</description>
+  <keepDependencies>false</keepDependencies>
+  <properties>
+    <org.jenkinsci.plugins.workflow.job.properties.DisableConcurrentBuildsJobProperty>
+      <abortPrevious>false</abortPrevious>
+    </org.jenkinsci.plugins.workflow.job.properties.DisableConcurrentBuildsJobProperty>
+    <hudson.model.ParametersDefinitionProperty>
+      <parameterDefinitions>
+        <hudson.model.StringParameterDefinition>
+          <name>SOURCE_CI_JOB</name>
+          <defaultValue>SmartCampus-CI</defaultValue>
+          <description>Job CI source autorise (seul SmartCampus-CI est accepte).</description>
+        </hudson.model.StringParameterDefinition>
+        <hudson.model.StringParameterDefinition>
+          <name>SOURCE_CI_BUILD_NUMBER</name>
+          <defaultValue></defaultValue>
+          <description>Numero exact du dernier build SUCCESS de SmartCampus-CI a livrer.</description>
+        </hudson.model.StringParameterDefinition>
+        <hudson.model.StringParameterDefinition>
+          <name>EXPECTED_GIT_SHA</name>
+          <defaultValue></defaultValue>
+          <description>SHA Git complet (40 hex) attendu sur origin/main.</description>
+        </hudson.model.StringParameterDefinition>
+        <hudson.model.ChoiceParameterDefinition>
+          <name>TARGET_ENV</name>
+          <choices class="java.util.Arrays$ArrayList">
+            <a class="string-array">
+              <string>smartcampus-test</string>
+            </a>
+          </choices>
+          <description>Cible approuvee issue de la liste positive versionnee (smartcampus-test uniquement).</description>
+        </hudson.model.ChoiceParameterDefinition>
+        <hudson.model.ChoiceParameterDefinition>
+          <name>DELIVERY_MODE</name>
+          <choices class="java.util.Arrays$ArrayList">
+            <a class="string-array">
+              <string>local-docker-desktop</string>
+              <string>registry</string>
+            </a>
+          </choices>
+          <description>Mode image : local-docker-desktop (defaut) ou registry (bloque tant qu'aucun registre prive n'est autorise dans infra/cd/contracts/registry-allowlist.json).</description>
+        </hudson.model.ChoiceParameterDefinition>
+        <hudson.model.BooleanParameterDefinition>
+          <name>DRY_RUN_ONLY</name>
+          <defaultValue>true</defaultValue>
+          <description>True par defaut : execute tous les controles + --dry-run=server sans publication, sans ecriture cluster ni rollback.</description>
+        </hudson.model.BooleanParameterDefinition>
+        <hudson.model.BooleanParameterDefinition>
+          <name>ALLOW_IDEMPOTENT_REDEPLOY</name>
+          <defaultValue>false</defaultValue>
+          <description>Autorise explicitement une re-livraison du meme build deja actif (false par defaut).</description>
+        </hudson.model.BooleanParameterDefinition>
+        <hudson.model.BooleanParameterDefinition>
+          <name>ENABLE_AUTO_ROLLBACK</name>
+          <defaultValue>true</defaultValue>
+          <description>Declenche un rollback applicatif garde par preuve de mutation et compatibilite Flyway en cas d'echec du rollout.</description>
+        </hudson.model.BooleanParameterDefinition>
+        <hudson.model.BooleanParameterDefinition>
+          <name>RUN_POST_DEPLOY_SMOKE</name>
+          <defaultValue>false</defaultValue>
+          <description>Execute le controle HTTP fonctionnel via Service smartcampus:80 (requiert credential smartcampus-smoke-test-user).</description>
+        </hudson.model.BooleanParameterDefinition>
+      </parameterDefinitions>
+    </hudson.model.ParametersDefinitionProperty>
+  </properties>
+  <definition class="org.jenkinsci.plugins.workflow.cps.CpsScmFlowDefinition" plugin="workflow-cps">
+    <scm class="hudson.plugins.git.GitSCM" plugin="git">
+      <configVersion>2</configVersion>
+      <userRemoteConfigs>
+        <hudson.plugins.git.UserRemoteConfig>
+          <url>https://github.com/VisualVibe-oss/smartCampus.git</url>
+        </hudson.plugins.git.UserRemoteConfig>
+      </userRemoteConfigs>
+      <branches>
+        <hudson.plugins.git.BranchSpec>
+          <name>*/main</name>
+        </hudson.plugins.git.BranchSpec>
+      </branches>
+      <doGenerateSubmoduleConfigurations>false</doGenerateSubmoduleConfigurations>
+      <submoduleCfg class="empty-list"/>
+      <extensions/>
+    </scm>
+    <scriptPath>infra/cd/Jenkinsfile.cd</scriptPath>
+    <lightweight>true</lightweight>
+  </definition>
+  <triggers/>
+  <disabled>false</disabled>
+</flow-definition>

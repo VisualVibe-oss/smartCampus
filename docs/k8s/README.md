@@ -204,9 +204,14 @@ kubectl rollout status deployment/smartcampus
 
 ---
 
-## 8. Intégration future avec Jenkins Credentials
+## 8. Intégration avec Jenkins Credentials et Livraison Continue (`SC-47`, `SC-49`)
 
-Pour le futur pipeline CD Jenkins (Sprint 7 / `SC-47`), le Secret Kubernetes doit être injecté exclusivement depuis le coffre **Jenkins Credentials**, jamais depuis le dépôt Git.
+La phase de livraison continue (CD) du backend sur `smartcampus-test` est implémentée dans le job déclaratif séparé **`SmartCampus-CD`** ([`infra/cd/Jenkinsfile.cd`](../../infra/cd/Jenkinsfile.cd)) et détaillée dans [`docs/ci/cd-pipeline.md`](../ci/cd-pipeline.md) :
+
+- **Moindre privilège** : le déploiement CD utilise un `kubeconfig` dédié au ServiceAccount `smartcampus-cd-deployer` ([`infra/cd/rbac-smartcampus-cd.yaml`](../../infra/cd/rbac-smartcampus-cd.yaml)) stocké dans Jenkins Credentials (`smartcampus-k8s-cd-kubeconfig`), sans aucun accès `cluster-admin` et sans jamais recréer ni modifier `smartcampus-db-secret`, `smartcampus-config`, `postgres` ni le PVC `postgres-data`.
+- **Retour arrière (`SC-49`)** : [`backend/scripts/cd-rollback-backend.ps1`](../../backend/scripts/cd-rollback-backend.ps1) restaure uniquement l'image applicative précédente vérifiée après contrôle de compatibilité Flyway (et bloque le rollback automatique si le schéma a évolué).
+
+Pour le provisionnement initial hors CD (création du Secret PostgreSQL), le Secret Kubernetes doit être injecté exclusivement depuis le coffre **Jenkins Credentials**, jamais depuis le dépôt Git.
 
 ### Option recommandée — Credential de type *Secret file* (`smartcampus-k8s-secret-env`)
 
