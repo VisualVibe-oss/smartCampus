@@ -134,8 +134,16 @@ $kubectlDetail = if ($kubectlRes.ExitCode -eq 0) { $kubectlRes.FirstLine } else 
 Add-CheckResult -Key "kubectl_audit" -Ok ($kubectlRes.ExitCode -eq 0) -Detail $kubectlDetail -Required $false
 
 $tfRes = Invoke-NativeCapture -FilePath "terraform" -Arguments @("version")
-$tfDetail = if ($tfRes.ExitCode -eq 0) { $tfRes.FirstLine } else { "binaire natif absent du PATH de l'agent Jenkins" }
-Add-CheckResult -Key "terraform_audit" -Ok ($tfRes.ExitCode -eq 0) -Detail $tfDetail -Required $false
+$tfSource = "process-PATH"
+if ($tfRes.ExitCode -ne 0 -and -not ($IsLinux -or $IsMacOS)) {
+    $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
+    $userPath    = [Environment]::GetEnvironmentVariable("Path", "User")
+    $env:Path    = @($env:Path, $machinePath, $userPath) -join ";"
+    $tfRes = Invoke-NativeCapture -FilePath "terraform" -Arguments @("version")
+    if ($tfRes.ExitCode -eq 0) { $tfSource = "windows-registry-PATH" }
+}
+$tfDetail = if ($tfRes.ExitCode -eq 0) { "$($tfRes.FirstLine) ($tfSource)" } else { "binaire natif absent du PATH de l'agent Jenkins" }
+Add-CheckResult -Key "terraform_audit" -Ok ($tfRes.ExitCode -eq 0) -Detail $tfDetail -Required $true
 
 # Verification reelle du module frontend Next.js (SC-95 — aucun succes fictif)
 $frontendMarkers = @(

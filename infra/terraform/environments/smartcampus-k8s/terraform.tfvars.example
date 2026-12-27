@@ -1,0 +1,17 @@
+# Exemple non sensible de variables Terraform pour le laboratoire SmartCampus Kubernetes.
+# Copier ce fichier vers terraform.tfvars (ignore par Git) uniquement si vous souhaitez
+# surcharger les valeurs par defaut :
+#   Copy-Item terraform.tfvars.example terraform.tfvars
+#
+# Ne jamais committer terraform.tfvars ni stocker de mot de passe ou de secret dans Terraform.
+
+kubeconfig_path             = "~/.kube/config"
+kubernetes_context          = "docker-desktop"
+namespace_name              = "smartcampus-test"
+environment                 = "test"
+project_name                = "smartcampus"
+application_name            = "smartcampus"
+postgres_pvc_name           = "postgres-data"
+postgres_storage_class_name = "hostpath"
+postgres_storage_size       = "1Gi"
+postgres_access_mode        = "ReadWriteOnce"

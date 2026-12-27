@@ -49,5 +49,11 @@
 **/*.tfstate.*
 **/*.tfvars
 **/*.tfvars.json
+**/*.tfbackend
+**/backend.hcl
+**/tfplan
+**/*.tfplan
+**/kubeconfig
+**/*.kubeconfig
 **/k8s/secret*
 **/k8s/secrets/**

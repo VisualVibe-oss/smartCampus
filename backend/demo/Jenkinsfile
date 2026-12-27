@@ -39,6 +39,7 @@ pipeline {
         SMARTCAMPUS_IMAGE_NAME = 'smartcampus-backend'
         CI_ARTIFACTS_DIR       = 'ci-artifacts'
         JUNIT_BASELINE_FILE    = 'backend/scripts/junit-baseline.json'
+        TERRAFORM_K8S_DIR      = 'infra/terraform/environments/smartcampus-k8s'
     }
 
     stages {
@@ -49,6 +50,9 @@ pipeline {
             steps {
                 script {
                     env.COMPOSE_INITIALIZED = 'false'
+                    env.TERRAFORM_VALIDATED = 'false'
+                    env.CLEANUP_STATUS      = 'PENDING'
+                    env.CLEANUP_ANOMALY     = 'false'
 
                     // Garde-fou secondaire uniquement (la vraie isolation repose sur la config Jenkins)
                     boolean isForkPr = (env.CHANGE_FORK != null && env.CHANGE_FORK.trim() != '')
@@ -78,7 +82,9 @@ pipeline {
                         'compose.yaml',
                         'backend/demo/pom.xml',
                         'backend/demo/Jenkinsfile',
-                        env.JUNIT_BASELINE_FILE
+                        env.JUNIT_BASELINE_FILE,
+                        "${env.TERRAFORM_K8S_DIR}/versions.tf",
+                        "${env.TERRAFORM_K8S_DIR}/.terraform.lock.hcl"
                     ]
                     for (String reqFile : requiredRootFiles) {
                         if (!fileExists(reqFile)) {
@@ -264,29 +270,31 @@ pipeline {
             }
         }
 
-        stage('7. CI Summary Report') {
+        stage('7. Terraform Validation') {
+            options {
+                timeout(time: 5, unit: 'MINUTES')
+            }
+            steps {
+                script {
+                    // Validation statique exclusivement (fmt -check, init -backend=false -lockfile=readonly, validate).
+                    // Aucun terraform apply automatique et aucun identifiant Kubernetes administrateur en CI.
+                    runPsScript(
+                        'backend/scripts/ci-terraform-validate.ps1',
+                        "-TerraformDir \"${env.WORKSPACE}/${env.TERRAFORM_K8S_DIR}\" -WorkspaceRoot \"${env.WORKSPACE}\" -OutputJson \"${env.CI_ARTIFACTS_DIR}/terraform-validate-summary.json\""
+                    )
+                    env.TERRAFORM_VALIDATED = 'true'
+                }
+            }
+        }
+
+        stage('8. CI Summary Report') {
             options {
                 timeout(time: 2, unit: 'MINUTES')
             }
             steps {
                 script {
-                    def summaryJson = """{
-  "jobName": "${env.JOB_NAME}",
-  "buildNumber": "${env.BUILD_NUMBER}",
-  "buildUrl": "${env.BUILD_URL}",
-  "gitCommitSha": "${env.GIT_FULL_SHA}",
-  "buildDateUtc": "${env.BUILD_DATE_UTC}",
-  "imageRef": "${env.SMARTCAMPUS_IMAGE_REF}",
-  "imageId": "${env.BUILT_IMAGE_ID ?: 'not-built'}",
-  "composeProject": "${env.COMPOSE_PROJECT_NAME}",
-  "controlledFailureDrill": ${params.RUN_CONTROLLED_FAILURE_DRILL == true},
-  "frontendModulePresent": ${fileExists('frontend/package.json') || fileExists('package.json')},
-  "externalPublishEnabled": false,
-  "result": "SUCCESS"
-}
-"""
-                    writeFile file: "${env.CI_ARTIFACTS_DIR}/ci-summary.json", text: summaryJson, encoding: 'UTF-8'
-                    echo "Bilan CI non sensible genere dans ${env.CI_ARTIFACTS_DIR}/ci-summary.json"
+                    writeCiSummary('PENDING_CLEANUP', 'PENDING', false)
+                    echo "Bilan CI intermediaire genere ; le resultat final reel sera ecrit apres le nettoyage dans post/always."
                 }
             }
         }
@@ -295,6 +303,9 @@ pipeline {
     post {
         always {
             script {
+                def cleanupStatus = 'SKIPPED'
+                boolean cleanupAnomaly = false
+
                 // Ne lance le nettoyage Docker que si l'etape Compose a reellement ete initialisee
                 if (env.COMPOSE_INITIALIZED == 'true' && env.COMPOSE_PROJECT_NAME) {
                     try {
@@ -302,7 +313,10 @@ pipeline {
                             'backend/scripts/ci-compose-cleanup.ps1',
                             "-ProjectName \"${env.COMPOSE_PROJECT_NAME}\" -EnvFilePath \"${env.COMPOSE_ENV_FILE ?: ''}\" -WorkspaceRoot \"${env.WORKSPACE}\""
                         )
+                        cleanupStatus = 'PASSED'
                     } catch (cleanupErr) {
+                        cleanupStatus = 'FAILED'
+                        cleanupAnomaly = true
                         echo "[CLEANUP FAILURE] Echec ou nettoyage incomplet pour ${env.COMPOSE_PROJECT_NAME} : ${cleanupErr.message}"
                         // Conserve l'erreur initiale si le build etait deja FAILURE/ABORTED ;
                         // sinon passe le build au minimum en UNSTABLE (jamais de faux vert).
@@ -315,7 +329,15 @@ pipeline {
                     echo "Compose non initialise pour ce build — aucun nettoyage Docker necessaire."
                 }
 
-                // Archive uniquement les bilans JSON non sensibles (jamais .env, secrets ni dump d'environnement)
+                env.CLEANUP_STATUS  = cleanupStatus
+                env.CLEANUP_ANOMALY = cleanupAnomaly.toString()
+
+                // Reecrire le bilan ci-summary.json avec le resultat final reel du build (incluant anomalies de nettoyage)
+                def finalResult = currentBuild.currentResult ?: 'SUCCESS'
+                writeCiSummary(finalResult, cleanupStatus, cleanupAnomaly)
+                echo "Bilan CI final non sensible ecrit dans ${env.CI_ARTIFACTS_DIR}/ci-summary.json (result=${finalResult}, cleanupStatus=${cleanupStatus})"
+
+                // Archive uniquement les bilans JSON non sensibles (jamais .env, secrets, tfstate ni dump d'environnement)
                 archiveArtifacts(
                     artifacts: "${env.CI_ARTIFACTS_DIR}/*.json",
                     allowEmptyArchive: true,
@@ -324,15 +346,39 @@ pipeline {
             }
         }
         failure {
-            echo "PIPELINE EN ECHEC — Toutes les etapes aval (build image, test Compose, publication/livraison) restent bloquees."
+            echo "PIPELINE EN ECHEC — Toutes les etapes aval (build image, test Compose, validation Terraform, livraison) restent bloquees."
         }
         unstable {
             echo "PIPELINE INSTABLE — Verifiez les rapports ou le nettoyage Docker Compose."
         }
         success {
-            echo "PIPELINE VERT — Commit ${env.GIT_FULL_SHA} valide (Maven H2 + PostgreSQL 17 >= 395, Docker durci, Compose isole et nettoye)."
+            echo "PIPELINE VERT — Commit ${env.GIT_FULL_SHA} valide (Maven H2 + PostgreSQL 17 >= 395, Docker durci, Compose isole et nettoye, Terraform valide)."
         }
     }
+}
+
+def writeCiSummary(String finalResult, String cleanupStatus, boolean cleanupAnomaly) {
+    def summaryJson = """{
+  "jobName": "${env.JOB_NAME ?: ''}",
+  "buildNumber": "${env.BUILD_NUMBER ?: ''}",
+  "buildUrl": "${env.BUILD_URL ?: ''}",
+  "gitCommitSha": "${env.GIT_FULL_SHA ?: 'unknown'}",
+  "buildDateUtc": "${env.BUILD_DATE_UTC ?: 'unknown'}",
+  "imageRef": "${env.SMARTCAMPUS_IMAGE_REF ?: 'not-built'}",
+  "imageId": "${env.BUILT_IMAGE_ID ?: 'not-built'}",
+  "composeProject": "${env.COMPOSE_PROJECT_NAME ?: 'none'}",
+  "controlledFailureDrill": ${params.RUN_CONTROLLED_FAILURE_DRILL == true},
+  "frontendModulePresent": ${fileExists('frontend/package.json') || fileExists('package.json')},
+  "terraformDir": "${env.TERRAFORM_K8S_DIR ?: ''}",
+  "terraformValidated": ${env.TERRAFORM_VALIDATED == 'true'},
+  "terraformApplyEnabled": false,
+  "externalPublishEnabled": false,
+  "cleanupStatus": "${cleanupStatus}",
+  "cleanupAnomaly": ${cleanupAnomaly},
+  "result": "${finalResult}"
+}
+"""
+    writeFile file: "${env.CI_ARTIFACTS_DIR}/ci-summary.json", text: summaryJson, encoding: 'UTF-8'
 }
 
 def runPsScript(String psScript, String psArgs) {

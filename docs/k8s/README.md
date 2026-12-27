@@ -124,6 +124,18 @@ Respecter l'ordre suivant afin que les pods disposent du `Secret` et du `ConfigM
 
 > Une fois le Secret `smartcampus-db-secret` créé dans le cluster, `kubectl apply -f k8s/` peut également être exécuté : le répertoire `k8s/` ne contient que les manifestes non sensibles (`configmap.yaml`, `postgres.yaml`, `deployment.yaml`, `service.yaml`). Les fichiers d'exemple dans `docs/k8s/` ne sont jamais appliqués par cette commande.
 
+### Mode intégré Terraform + Kustomize (`SC-50`)
+
+Lorsque le socle d'infrastructure (Namespace `smartcampus-test` et PVC `postgres-data`) est provisionné par Terraform (`infra/terraform/environments/smartcampus-k8s/`), **ne pas appliquer `k8s/postgres.yaml` directement** afin d'éviter qu'un même PVC soit administré simultanément par Terraform et `kubectl`.
+
+Utiliser à la place l'overlay Kustomize dédié [`infra/k8s/terraform-lab/kustomization.yaml`](../../infra/k8s/terraform-lab/kustomization.yaml) et son script [`infra/k8s/scripts/deploy-terraform-lab.ps1`](../../infra/k8s/scripts/deploy-terraform-lab.ps1) :
+
+- `k8s/Kustomization` (sans extension `.yaml`) préserve intégralement le mode autonome `kubectl apply -f k8s/` tout en permettant à Kustomize de composer les manifestes sans duplication.
+- L'overlay `infra/k8s/terraform-lab` supprime `PersistentVolumeClaim/postgres-data` (`$patch: delete`) pour réutiliser le PVC provisionné par Terraform.
+- Le script `deploy-terraform-lab.ps1` lit `terraform output -json`, interdit `sha-replace-me` et `:latest`, conserve intégralement tout Secret `smartcampus-db-secret` existant, refuse par défaut toute recréation de Secret sur une infrastructure existante ou en cas d'erreur `kubectl` (`Forbidden`, `Timeout`, cluster inaccessible), n'autorise la création atomique initiale qu'avec `-AllowInitialSecretCreation` sur un laboratoire neuf et vide (sans jamais afficher la valeur ni écraser en cas de course `AlreadyExists`), et déploie PostgreSQL puis Spring Boot (`3` réplicas, sondes Actuator, ressources et `securityContext` préservés).
+
+Voir [`infra/terraform/environments/smartcampus-k8s/README.md`](../../infra/terraform/environments/smartcampus-k8s/README.md) pour la procédure complète.
+
 ---
 
 ## 6. Vérifications sans divulgation des valeurs
