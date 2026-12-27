@@ -135,7 +135,7 @@ function Invoke-CleanupWithMockDocker {
         }
         return [PSCustomObject]@{
             ExitCode = $code
-            Output   = (($out | ForEach-Object { "$_" }) -join "`n")
+            Output   = ((($out | ForEach-Object { "$_" }) -join " ") -replace '\s+', ' ')
         }
     } finally {
         $env:PATH = $savedPath
