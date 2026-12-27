@@ -364,6 +364,14 @@ textarea {
   font-size: 13.5px;
   line-height: 1.45;
   border: 1px solid transparent;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.alert > span,
+.alert > div {
+  min-width: 0;
+  overflow-wrap: break-word;
 }
 
 .alert-error {
@@ -1214,6 +1222,29 @@ textarea {
   border-bottom: 1px solid var(--sc-border);
 }
 
+.collapsed-filters-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 16px 6px;
+}
+
+.filter-summary-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 4px 10px;
+  border-radius: var(--sc-radius-pill);
+  background-color: var(--sc-primary-soft);
+  border: 1px solid var(--sc-primary-soft-border);
+  color: var(--sc-ink);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
 .admin-tabs-bar {
   display: flex;
   align-items: center;
@@ -1454,6 +1485,11 @@ textarea {
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
+}
+
+.modal-summary-row > :last-child {
+  min-width: 0;
+  overflow-wrap: break-word;
 }
 
 .modal-actions {

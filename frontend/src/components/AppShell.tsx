@@ -38,6 +38,8 @@ export function AppShell({ pageTitle, requireAdmin = false, children }: AppShell
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const explicitLogoutRef = useRef(false);
+  const menuButtonRef = useRef<HTMLButtonElement>(null);
+  const mobileDrawerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (hydrated && !currentUser) {
@@ -65,13 +67,57 @@ export function AppShell({ pageTitle, requireAdmin = false, children }: AppShell
     if (!drawerOpen) {
       return;
     }
+    const triggerButton = menuButtonRef.current;
+    const drawer = mobileDrawerRef.current;
+    const selector =
+      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+    const getDrawerFocusables = () =>
+      drawer
+        ? Array.from(drawer.querySelectorAll<HTMLElement>(selector)).filter(
+            (el) => !el.hasAttribute("disabled") && el.getAttribute("aria-hidden") !== "true"
+          )
+        : [];
+
+    const initialFocusables = getDrawerFocusables();
+    const preferredClose = drawer?.querySelector<HTMLElement>('button[aria-label="Fermer le menu"]');
+    (preferredClose ?? initialFocusables[0] ?? drawer)?.focus();
+
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        event.preventDefault();
         setDrawerOpen(false);
+        return;
+      }
+      if (event.key === "Tab" && drawer) {
+        const focusables = getDrawerFocusables();
+        if (focusables.length === 0) {
+          event.preventDefault();
+          drawer.focus();
+          return;
+        }
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        const active = document.activeElement as HTMLElement | null;
+        if (!active || !drawer.contains(active)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
+        } else if (event.shiftKey && (active === first || active === drawer)) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && active === last) {
+          event.preventDefault();
+          first.focus();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      if (triggerButton?.isConnected) {
+        triggerButton.focus();
+      }
+    };
   }, [drawerOpen]);
 
   if (!hydrated) {
@@ -207,10 +253,12 @@ export function AppShell({ pageTitle, requireAdmin = false, children }: AppShell
             }}
           >
             <div
+              ref={mobileDrawerRef}
               className="mobile-drawer"
               role="dialog"
               aria-modal="true"
               aria-label="Menu de navigation"
+              tabIndex={-1}
             >
               <div className="mobile-drawer-head">
                 <Link href="/" onClick={() => setDrawerOpen(false)}>
@@ -236,6 +284,7 @@ export function AppShell({ pageTitle, requireAdmin = false, children }: AppShell
           <header className="topbar">
             <div className="topbar-left">
               <button
+                ref={menuButtonRef}
                 type="button"
                 className="mobile-menu-btn"
                 aria-label="Ouvrir le menu de navigation"

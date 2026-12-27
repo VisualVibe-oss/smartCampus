@@ -543,6 +543,64 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
     return `${found.code} · ${found.name} (${found.building})${found.active ? "" : " — désactivée"}`;
   }, [allRooms, resFilters.roomId]);
 
+  const selectedHolderLabel = useMemo(() => {
+    if (!resFilters.userId) {
+      return "Tous les titulaires";
+    }
+    const found = holderOptions.find((h) => h.id === resFilters.userId);
+    return found?.label ?? "Titulaire sélectionné";
+  }, [holderOptions, resFilters.userId]);
+
+  const activeRoomFilterPills = useMemo(() => {
+    const items: string[] = [];
+    if (roomFilters.name.trim()) {
+      items.push(`Nom : ${roomFilters.name.trim()}`);
+    }
+    if (roomFilters.building.trim()) {
+      items.push(`Bâtiment : ${roomFilters.building.trim()}`);
+    }
+    if (roomFilters.active === "ACTIVE") {
+      items.push("Actives uniquement");
+    } else if (roomFilters.active === "INACTIVE") {
+      items.push("Désactivées uniquement");
+    }
+    return items;
+  }, [roomFilters]);
+
+  const activeResFilterPills = useMemo(() => {
+    const items: string[] = [];
+    if (resFilters.roomId) {
+      items.push(`Salle : ${selectedRoomLabel}`);
+    }
+    if (resFilters.displayStatus) {
+      const displayLabels: Record<ReservationDisplayStatus, string> = {
+        CONFIRMED: "Confirmée (active)",
+        COMPLETED: "Terminée",
+        CANCELLED: "Annulée",
+        REVOKED: "Révoquée",
+      };
+      items.push(`Statut : ${displayLabels[resFilters.displayStatus]}`);
+    }
+    if (resFilters.userId) {
+      items.push(`Titulaire : ${selectedHolderLabel}`);
+    }
+    if (resFilters.status) {
+      const recordedLabels: Record<ReservationStatus, string> = {
+        CONFIRMED: "Confirmée (inclut terminées)",
+        CANCELLED: "Annulée",
+        REVOKED: "Révoquée",
+      };
+      items.push(`Statut enregistré : ${recordedLabels[resFilters.status]}`);
+    }
+    if (resFilters.fromDate || resFilters.fromTime) {
+      items.push(`Début : ${resFilters.fromDate || "—"} ${resFilters.fromTime || "00:00"}`);
+    }
+    if (resFilters.toDate || resFilters.toTime) {
+      items.push(`Fin : ${resFilters.toDate || "—"} ${resFilters.toTime || "00:00"}`);
+    }
+    return items;
+  }, [resFilters, selectedRoomLabel, selectedHolderLabel]);
+
   // ===== Handlers Onglet Salles =====
   const handleSubmitRoomFilters = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -746,7 +804,7 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
       setFeedback({
         tab: "reservations",
         type: "success",
-        text: `La réservation de ${target.userFullName} pour la salle ${target.roomCode} a été révoquée et le créneau est libéré.`,
+        text: `Réservation révoquée pour ${target.userFullName}. Le créneau de la salle ${target.roomCode} a été libéré.`,
       });
       // Resynchronisation silencieuse en conservant les filtres actifs
       void loadReservations(resFiltersRef.current, { silentOnError: true });
@@ -1117,6 +1175,28 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
               </div>
             ) : null}
 
+            {!showRoomFilters && activeRoomFilterPills.length > 0 ? (
+              <div
+                className="collapsed-filters-summary"
+                data-testid="admin-rooms-collapsed-summary"
+              >
+                {activeRoomFilterPills.map((label) => (
+                  <span key={label} className="filter-summary-pill">
+                    {label}
+                  </span>
+                ))}
+              </div>
+            ) : null}
+
+            {!showRoomFilters && (roomFilterErrors.name || roomFilterErrors.building) ? (
+              <div style={{ padding: "10px 16px 0" }}>
+                <div className="alert alert-error" role="alert" data-testid="admin-rooms-filter-error">
+                  <AlertCircle size={17} aria-hidden="true" style={{ flexShrink: 0, marginTop: 1 }} />
+                  <span>{roomFilterErrors.name ?? roomFilterErrors.building}</span>
+                </div>
+              </div>
+            ) : null}
+
             <div className="table-footer" style={{ borderTop: showRoomFilters ? "1px solid var(--sc-border)" : "none", borderBottom: "1px solid var(--sc-border)" }}>
               <span role="status" aria-live="polite" data-testid="admin-rooms-count">
                 {roomsLoading
@@ -1465,6 +1545,7 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
                           id={resUserFilterId}
                           className="select"
                           value={resFilters.userId}
+                          title={selectedHolderLabel}
                           onChange={(event) =>
                             setResFilters((prev) => ({ ...prev, userId: event.target.value }))
                           }
@@ -1476,11 +1557,16 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
                             </option>
                           ))}
                         </select>
+                        {resFilters.userId ? (
+                          <span className="field-hint" data-testid="admin-selected-holder-hint">
+                            Titulaire sélectionné : <strong>{selectedHolderLabel}</strong>
+                          </span>
+                        ) : null}
                       </div>
 
                       <div className="field">
                         <label htmlFor={resStatusFilterId} className="field-label">
-                          Statut brut (base)
+                          Statut enregistré
                         </label>
                         <select
                           id={resStatusFilterId}
@@ -1493,11 +1579,15 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
                             }))
                           }
                         >
-                          <option value="">Tous les statuts persistés</option>
+                          <option value="">Tous les statuts enregistrés</option>
                           <option value="CONFIRMED">Confirmée (inclut terminées)</option>
                           <option value="CANCELLED">Annulée</option>
                           <option value="REVOKED">Révoquée</option>
                         </select>
+                        <p className="field-hint">
+                          Les réservations terminées peuvent rester enregistrées comme confirmées ;
+                          utilise « Statut » ci-dessus pour filtrer selon l&apos;état affiché.
+                        </p>
                       </div>
                     </div>
 
@@ -1596,21 +1686,34 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
                     </fieldset>
                   </div>
                 ) : null}
+              </div>
+            ) : null}
 
-                {hasAdminReservationFilterErrors(resFilterErrors) ? (
-                  <div style={{ padding: "0 20px 14px" }}>
-                    <div className="alert alert-error" role="alert" data-testid="admin-res-filter-error">
-                      <AlertCircle size={17} aria-hidden="true" style={{ flexShrink: 0, marginTop: 1 }} />
-                      <span>
-                        {resFilterErrors.range ??
-                          resFilterErrors.from ??
-                          resFilterErrors.to ??
-                          resFilterErrors.roomId ??
-                          resFilterErrors.userId}
-                      </span>
-                    </div>
-                  </div>
-                ) : null}
+            {!showResFilters && activeResFilterPills.length > 0 ? (
+              <div
+                className="collapsed-filters-summary"
+                data-testid="admin-res-collapsed-summary"
+              >
+                {activeResFilterPills.map((label) => (
+                  <span key={label} className="filter-summary-pill">
+                    {label}
+                  </span>
+                ))}
+              </div>
+            ) : null}
+
+            {hasAdminReservationFilterErrors(resFilterErrors) ? (
+              <div style={{ padding: showResFilters ? "0 20px 14px" : "10px 16px 4px" }}>
+                <div className="alert alert-error" role="alert" data-testid="admin-res-filter-error">
+                  <AlertCircle size={17} aria-hidden="true" style={{ flexShrink: 0, marginTop: 1 }} />
+                  <span>
+                    {resFilterErrors.range ??
+                      resFilterErrors.from ??
+                      resFilterErrors.to ??
+                      resFilterErrors.roomId ??
+                      resFilterErrors.userId}
+                  </span>
+                </div>
               </div>
             ) : null}
 
@@ -2041,8 +2144,9 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
         description={
           roomModalMode === "create"
             ? "Renseigne les caractéristiques de la salle et ses équipements associés."
-            : "Seuls les champs modifiés seront transmis au serveur (PATCH partiel)."
+            : "Seuls les champs modifiés seront enregistrés."
         }
+        closeDisabled={roomSaving}
         onClose={() => {
           if (!roomSaving) {
             setRoomModalMode(null);
@@ -2225,6 +2329,7 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
             ? "La salle sera masquée du catalogue public et n'acceptera plus de nouvelle réservation. Les réservations déjà confirmées sont conservées."
             : "La salle réapparaîtra immédiatement dans le catalogue public et pourra être réservée."
         }
+        closeDisabled={toggleRoomSubmitting}
         onClose={() => {
           if (!toggleRoomSubmitting) {
             setToggleRoomTarget(null);
@@ -2283,6 +2388,7 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
         open={revokeTarget !== null}
         title="Confirmer la révocation"
         description="Cette action révoque immédiatement la réservation et libère le créneau. L'historique reste conservé."
+        closeDisabled={revoking}
         onClose={() => {
           if (!revoking) {
             setRevokeTarget(null);
@@ -2392,6 +2498,7 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
               ? `Renommer « ${eqEditTarget.name} »`
               : "Renommer l'équipement"
         }
+        closeDisabled={eqSaving}
         onClose={() => {
           if (!eqSaving) {
             setEqModalMode(null);
@@ -2465,6 +2572,7 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
         open={eqDeleteTarget !== null}
         title="Confirmer la suppression"
         description="La suppression est définitive. Elle est refusée par le serveur si cet équipement est encore associé à une salle."
+        closeDisabled={eqDeleting}
         onClose={() => {
           if (!eqDeleting) {
             setEqDeleteTarget(null);
