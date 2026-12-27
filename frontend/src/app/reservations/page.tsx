@@ -393,22 +393,31 @@ function MyReservationsContent() {
 
           <section className="card" aria-label="Liste de mes réservations">
             <div className="tabs-bar" role="tablist" aria-label="Catégories de réservations" style={{ padding: "0 16px" }}>
-              {FILTER_TABS.map((tab) => (
-                <button
-                  key={tab.key}
-                  type="button"
-                  role="tab"
-                  aria-selected={statusFilter === tab.key}
-                  className="tab-btn"
-                  onClick={() => setStatusFilter(tab.key)}
-                  data-testid={`res-tab-${tab.key.toLowerCase()}`}
-                >
-                  <span>{tab.label}</span>
-                  <span className="cell-secondary" style={{ marginTop: 0 }}>
-                    ({countForTab(tab.key)})
-                  </span>
-                </button>
-              ))}
+              {FILTER_TABS.map((tab) => {
+                const isSelected =
+                  statusFilter === tab.key || (statusFilter === "CONFIRMED" && tab.key === "ALL");
+                return (
+                  <button
+                    key={tab.key}
+                    ref={(el) => {
+                      filterTabRefs.current[tab.key] = el;
+                    }}
+                    type="button"
+                    role="tab"
+                    tabIndex={isSelected ? 0 : -1}
+                    aria-selected={statusFilter === tab.key}
+                    className="tab-btn"
+                    onClick={() => setStatusFilter(tab.key)}
+                    onKeyDown={(event) => handleFilterTabKeyDown(event, tab.key)}
+                    data-testid={`res-tab-${tab.key.toLowerCase()}`}
+                  >
+                    <span>{tab.label}</span>
+                    <span className="cell-secondary" style={{ marginTop: 0 }}>
+                      ({countForTab(tab.key)})
+                    </span>
+                  </button>
+                );
+              })}
             </div>
 
             <div className="toolbar">
@@ -424,7 +433,7 @@ function MyReservationsContent() {
                     id={searchInputId}
                     type="search"
                     className="input has-left-icon"
-                    placeholder="Rechercher par salle ou bâtiment…"
+                    placeholder="Salle ou bâtiment…"
                     value={searchQuery}
                     onChange={(event) => setSearchQuery(event.target.value)}
                   />
@@ -543,11 +552,15 @@ function MyReservationsContent() {
                               <p className="cell-primary">
                                 {formatShortDate(reservation.startAt)}
                               </p>
-                              <p className="cell-secondary">{formatTime(reservation.startAt)}</p>
+                              <p className="cell-secondary">
+                                <span className="time-nowrap">{formatTime(reservation.startAt)}</span>
+                              </p>
                             </td>
                             <td className="cell-nowrap">
                               <p className="cell-primary">{formatShortDate(resolvedEnd)}</p>
-                              <p className="cell-secondary">{formatTime(resolvedEnd)}</p>
+                              <p className="cell-secondary">
+                                <span className="time-nowrap">{formatTime(resolvedEnd)}</span>
+                              </p>
                             </td>
                             <td>
                               <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
@@ -631,11 +644,17 @@ function MyReservationsContent() {
                         <div className="mobile-record-meta">
                           <div>
                             <p className="timeline-label">Début</p>
-                            <p className="cell-primary">{formatDateTime(reservation.startAt)}</p>
+                            <p className="cell-primary">{formatShortDate(reservation.startAt)}</p>
+                            <p className="cell-secondary">
+                              <span className="time-nowrap">{formatTime(reservation.startAt)}</span>
+                            </p>
                           </div>
                           <div>
                             <p className="timeline-label">Fin (168 h)</p>
-                            <p className="cell-primary">{formatDateTime(resolvedEnd)}</p>
+                            <p className="cell-primary">{formatShortDate(resolvedEnd)}</p>
+                            <p className="cell-secondary">
+                              <span className="time-nowrap">{formatTime(resolvedEnd)}</span>
+                            </p>
                           </div>
                         </div>
 
@@ -784,6 +803,7 @@ function MyReservationsContent() {
             open={cancelTarget !== null}
             title="Confirmer l'annulation"
             description="Cette action marque la réservation comme annulée et libère immédiatement la salle. Elle est irréversible."
+            closeDisabled={cancelling}
             onClose={() => {
               if (!cancelling) {
                 setCancelTarget(null);

@@ -222,10 +222,10 @@ export function validateAdminReservationSearchFilters(
     const time = filters.fromTime.trim() || "00:00";
     fromIso = buildAvailabilityStartAtIso(filters.fromDate, time, filters.timezoneOffset);
     if (!fromIso) {
-      errors.from = "La date de début de période est invalide (ISO 8601 requis).";
+      errors.from = "La date de début de période est invalide.";
     }
   } else if (filters.fromTime.trim()) {
-    errors.from = "Sélectionne également une date pour la borne « Du ».";
+    errors.from = "Sélectionne également une date de début.";
   }
 
   let toIso: string | null = null;
@@ -233,15 +233,14 @@ export function validateAdminReservationSearchFilters(
     const time = filters.toTime.trim() || "00:00";
     toIso = buildAvailabilityStartAtIso(filters.toDate, time, filters.timezoneOffset);
     if (!toIso) {
-      errors.to = "La date de fin de période est invalide (ISO 8601 requis).";
+      errors.to = "La date de fin de période est invalide.";
     }
   } else if (filters.toTime.trim()) {
-    errors.to = "Sélectionne également une date pour la borne « Au ».";
+    errors.to = "Sélectionne également une date de fin.";
   }
 
   if (fromIso && toIso && Date.parse(fromIso) >= Date.parse(toIso)) {
-    errors.range =
-      "L'intervalle [from, to) est invalide : la borne « Du » doit être strictement antérieure à « Au ».";
+    errors.range = "La date de début doit être strictement antérieure à la date de fin.";
   }
 
   return { errors, fromIso, toIso };
