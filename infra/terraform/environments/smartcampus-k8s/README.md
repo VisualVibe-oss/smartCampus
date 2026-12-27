@@ -306,70 +306,138 @@ Toute suppression d'un futur laboratoire jetable (ex. `smartcampus-ephemeral`) *
 
 ```powershell
 # === PROCEDURE SECURISEE POUR UN LABORATOIRE JETABLE DEDIE (EXEMPLE: smartcampus-ephemeral) ===
-$labName     = "smartcampus-ephemeral"
-$targetCtx   = "docker-desktop"
-$labState    = ("$env:USERPROFILE\.smartcampus-state\terraform\$labName\terraform.tfstate") -replace '\\','/'
-$labPlanFile = "$env:USERPROFILE\.smartcampus-state\terraform\$labName\plans\destroy-$labName.tfplan"
-$isolatedDir = "$env:USERPROFILE\.smartcampus-state\workdirs\$labName"
+# Compatible Windows PowerShell 5.1 — arret immediat sur toute erreur native ou PowerShell.
+$ErrorActionPreference = 'Stop'
 
-# 0. Garde-fou : refuser toute execution visant smartcampus-test
-if ($labName -eq "smartcampus-test") { throw "INTERDIT : smartcampus-test est protege." }
-if (-not (Test-Path -LiteralPath ($labState -replace '/','\'))) {
-    throw "Etat dedie introuvable pour $labName : $labState (verifier le chemin avant toute action)."
+function Invoke-Checked {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [Parameter(Mandatory = $true)][string[]]$Arguments,
+        [Parameter(Mandatory = $true)][string]$Description
+    )
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = & $FilePath @Arguments 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    $text = (($output | ForEach-Object { "$_" }) -join "`n").Trim()
+    if ($code -ne 0) {
+        throw "ARRET SECURITE : echec de '$Description' (exit=$code) : $text"
+    }
+    return $text
 }
 
-# 1. Verifier l'identite du cluster et du namespace cible
-kubectl --context $targetCtx cluster-info
-kubectl --context $targetCtx config view --minify --context $targetCtx -o jsonpath="{.contexts[0].name} -> {.clusters[0].cluster.server}`n"
-kubectl --context $targetCtx get namespace $labName --show-labels
+$labName     = "smartcampus-ephemeral"
+$targetCtx   = "docker-desktop"
+$labStateWin = "$env:USERPROFILE\.smartcampus-state\terraform\$labName\terraform.tfstate"
+$labState    = $labStateWin -replace '\\','/'
+$labPlanFile = "$env:USERPROFILE\.smartcampus-state\terraform\$labName\plans\destroy-$labName-$([Guid]::NewGuid().ToString('N').Substring(0,8)).tfplan"
+$isolatedDir = Join-Path ([System.IO.Path]::GetTempPath()) ("tf-destroy-$labName-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
 
-# 2. Preparer un repertoire de travail Terraform isole (sans reutiliser .terraform de smartcampus-test)
+# 0. Garde-fous : refuser smartcampus-test, tout namespace systeme/non prefixe, et tout contexte non autorise
+if ($targetCtx -ne "docker-desktop") {
+    throw "INTERDIT : seul le contexte 'docker-desktop' est autorise (recu: '$targetCtx')."
+}
+if ($labName -eq "smartcampus-test" -or $labName -in @("default", "kube-system", "kube-public", "kube-node-lease") -or -not $labName.StartsWith("smartcampus-")) {
+    throw "INTERDIT : le namespace '$labName' est protege ou non autorise pour une destruction."
+}
+if (-not (Test-Path -LiteralPath $labStateWin -PathType Leaf)) {
+    throw "Etat dedie introuvable pour $labName : $labStateWin (verifier le chemin avant toute action)."
+}
+
+# 1. Verifier l'identite du cluster et du namespace cible (arret immediat en cas d'erreur)
+Invoke-Checked -FilePath "kubectl" -Arguments @("--context", $targetCtx, "cluster-info") -Description "kubectl cluster-info" | Write-Host
+Invoke-Checked -FilePath "kubectl" -Arguments @("--context", $targetCtx, "config", "view", "--minify", "--context", $targetCtx, "-o", 'jsonpath={.contexts[0].name} -> {.clusters[0].cluster.server}') -Description "kubectl config view" | Write-Host
+Invoke-Checked -FilePath "kubectl" -Arguments @("--context", $targetCtx, "get", "namespace", $labName, "--show-labels") -Description "kubectl get namespace $labName" | Write-Host
+
+# 2. Creer un repertoire de travail temporaire reellement neuf (jamais celui de smartcampus-test)
 New-Item -ItemType Directory -Path $isolatedDir -Force | Out-Null
-New-Item -ItemType Directory -Path (Split-Path $labPlanFile) -Force | Out-Null
-Copy-Item .\infra\terraform\environments\smartcampus-k8s\*.tf $isolatedDir -Force
-Copy-Item .\infra\terraform\environments\smartcampus-k8s\.terraform.lock.hcl $isolatedDir -Force
+New-Item -ItemType Directory -Path (Split-Path -Parent $labPlanFile) -Force | Out-Null
+Copy-Item -Path .\infra\terraform\environments\smartcampus-k8s\*.tf -Destination $isolatedDir -Force
+Copy-Item -LiteralPath .\infra\terraform\environments\smartcampus-k8s\.terraform.lock.hcl -Destination $isolatedDir -Force
 
-# 3. Initialiser explicitement le backend dedie au laboratoire jetable
 Push-Location -LiteralPath $isolatedDir
 try {
-    terraform init -input=false -lockfile=readonly -backend-config="path=$labState"
+    # 3. Initialiser explicitement le backend dedie au laboratoire jetable
+    Invoke-Checked -FilePath "terraform" -Arguments @("init", "-input=false", "-lockfile=readonly", "-backend-config=path=$labState") -Description "terraform init (backend dedie)" | Out-Null
 
     # 4. Controler les outputs et la liste exacte des ressources gerees par cet etat
-    $stateNs = (terraform output -raw namespace_name).Trim()
+    $stateNs = (Invoke-Checked -FilePath "terraform" -Arguments @("output", "-raw", "namespace_name") -Description "terraform output namespace_name").Trim()
     if ($stateNs -ne $labName) {
         throw "ARRET SECURITE : l'etat pointe sur '$stateNs' au lieu de '$labName'."
     }
+    $managedResources = @(
+        (Invoke-Checked -FilePath "terraform" -Arguments @("state", "list") -Description "terraform state list") -split "`r?`n" |
+            ForEach-Object { $_.Trim() } | Where-Object { $_ }
+    )
     Write-Host "=== Ressources gerees par l'etat dedie ($labName) ==="
-    terraform state list
+    $managedResources | ForEach-Object { Write-Host " - $_" }
+    $expectedResources = @("kubernetes_namespace_v1.smartcampus", "kubernetes_persistent_volume_claim_v1.postgres_data")
+    $unexpected = $managedResources | Where-Object { $_ -notin $expectedResources }
+    if ($managedResources.Count -eq 0 -or $unexpected.Count -gt 0) {
+        throw "ARRET SECURITE : liste de ressources Terraform inattendue ($($managedResources -join ', '))."
+    }
 
     # 5. Generer et sauvegarder un plan de destruction controle
-    terraform plan -destroy -input=false -no-color `
-      -var="kubernetes_context=$targetCtx" `
-      -var="namespace_name=$labName" `
-      -var="environment=lab" `
-      -out="$labPlanFile"
+    Invoke-Checked -FilePath "terraform" -Arguments @(
+        "plan", "-destroy", "-input=false", "-no-color",
+        "-var=kubernetes_context=$targetCtx",
+        "-var=namespace_name=$labName",
+        "-var=environment=lab",
+        "-out=$labPlanFile"
+    ) -Description "terraform plan -destroy" | Out-Null
 
-    # 6. Relire le plan sauvegarde et verifier qu'aucune ressource hors $labName n'apparait
-    $planSummary = terraform show -no-color "$labPlanFile"
-    $planSummary
+    # 6. Refuser un plan absent, vide ou non verifiable, puis relire le plan sauvegarde
+    if (-not (Test-Path -LiteralPath $labPlanFile -PathType Leaf) -or (Get-Item -LiteralPath $labPlanFile).Length -le 0) {
+        throw "ARRET SECURITE : plan de destruction absent ou vide ($labPlanFile)."
+    }
+    $planSummary = Invoke-Checked -FilePath "terraform" -Arguments @("show", "-no-color", $labPlanFile) -Description "terraform show (plan destroy)"
+    if ([string]::IsNullOrWhiteSpace($planSummary)) {
+        throw "ARRET SECURITE : plan de destruction non verifiable (sortie terraform show vide)."
+    }
+    Write-Host $planSummary
     if ($planSummary -match 'smartcampus-test') {
         throw "ARRET SECURITE : le plan de destruction reference 'smartcampus-test' !"
     }
+    if ($planSummary -notmatch [Regex]::Escape($labName)) {
+        throw "ARRET SECURITE : le plan de destruction ne reference pas explicitement '$labName'."
+    }
 
-    # 7. Confirmation humaine explicite avant toute suppression reelle
+    # 7. Confirmation humaine explicite obligatoire avant toute suppression reelle
     $confirm = Read-Host "Tapez DETRUIRE-$labName pour appliquer ce plan de destruction"
     if ($confirm -ne "DETRUIRE-$labName") {
         throw "Destruction annulee par l'operateur."
     }
 
-    # 8. Supprimer d'abord les workloads applicatifs du laboratoire jetable, puis appliquer le plan sauvegarde
-    kubectl --context $targetCtx -n $labName delete deployment,service,configmap,secret --all
-    terraform apply -input=false "$labPlanFile"
+    # 8. Supprimer uniquement les ressources applicatives explicitement nommees du laboratoire (jamais --all)
+    $explicitK8sResources = @(
+        @("deployment", "smartcampus"),
+        @("deployment", "postgres"),
+        @("service",    "smartcampus"),
+        @("service",    "postgres"),
+        @("configmap",  "smartcampus-config"),
+        @("secret",     "smartcampus-db-secret")
+    )
+    foreach ($res in $explicitK8sResources) {
+        Invoke-Checked -FilePath "kubectl" -Arguments @(
+            "--context", $targetCtx, "-n", $labName,
+            "delete", $res[0], $res[1], "--ignore-not-found=true"
+        ) -Description "kubectl delete $($res[0])/$($res[1])" | Write-Host
+    }
+
+    # 9. Appliquer le plan de destruction sauvegarde et verifie
+    Invoke-Checked -FilePath "terraform" -Arguments @("apply", "-input=false", "-no-color", $labPlanFile) -Description "terraform apply (destroy plan)" | Write-Host
 } finally {
+    Pop-Location
     if (Test-Path -LiteralPath $labPlanFile) {
         Remove-Item -LiteralPath $labPlanFile -Force -ErrorAction SilentlyContinue
     }
-    Pop-Location
+    if (Test-Path -LiteralPath $isolatedDir) {
+        Remove-Item -LiteralPath $isolatedDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 ```
 

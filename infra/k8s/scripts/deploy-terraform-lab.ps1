@@ -67,24 +67,32 @@ function Invoke-NativeCapture {
 }
 
 function Get-KubectlErrorCategory {
-    param([string]$OutputText)
+    param(
+        [string]$OutputText,
+        [string]$ExpectedResourcePattern = ""
+    )
     if ([string]::IsNullOrWhiteSpace($OutputText)) {
         return "OtherError"
     }
-    if ($OutputText -match '(?i)NotFound|not found') {
-        return "NotFound"
-    }
-    if ($OutputText -match '(?i)AlreadyExists|already exists') {
-        return "AlreadyExists"
-    }
-    if ($OutputText -match '(?i)Forbidden|is forbidden|Unauthorized|cannot get resource') {
+    # Evaluer d'abord les erreurs reseau, timeout et RBAC afin qu'aucun message ambigu
+    # (ex. 'host not found', 'command not found', 'namespaces ... not found') ne soit
+    # jamais assimile a une absence confirmee de la ressource cible.
+    if ($OutputText -match '(?i)Error from server \(Forbidden\)|is forbidden|Error from server \(Unauthorized\)|cannot get resource') {
         return "Forbidden"
     }
     if ($OutputText -match '(?i)timed out|timeout|context deadline exceeded|i/o timeout') {
         return "Timeout"
     }
-    if ($OutputText -match '(?i)connection refused|was refused|Unable to connect to the server|no such host|dial tcp|x509:|TLS handshake|EOF') {
+    if ($OutputText -match '(?i)connection refused|was refused|Unable to connect to the server|no such host|host not found|dial tcp|x509:|TLS handshake|EOF') {
         return "ClusterUnreachable"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedResourcePattern)) {
+        if ($OutputText -match "(?i)Error from server \(NotFound\):\s+$ExpectedResourcePattern\s+not found") {
+            return "NotFound"
+        }
+        if ($OutputText -match "(?i)Error from server \(AlreadyExists\):\s+$ExpectedResourcePattern\s+already exists") {
+            return "AlreadyExists"
+        }
     }
     return "OtherError"
 }
@@ -303,7 +311,7 @@ $secretCheck = Invoke-NativeCapture -FilePath "kubectl" -Arguments @(
 if ($secretCheck.ExitCode -eq 0) {
     Write-Output "[PASS] Secret 'smartcampus-db-secret' deja present dans '$Namespace' (conserve integralement sans modification ni affichage)."
 } else {
-    $secretErrCat = Get-KubectlErrorCategory -OutputText $secretCheck.Output
+    $secretErrCat = Get-KubectlErrorCategory -OutputText $secretCheck.Output -ExpectedResourcePattern 'secrets\s+"smartcampus-db-secret"'
     switch ($secretErrCat) {
         "Forbidden" {
             throw "ERREUR RBAC (Forbidden) : acces refuse lors de la lecture du Secret 'smartcampus-db-secret' dans '$Namespace' : $($secretCheck.Output)"
@@ -325,7 +333,7 @@ if ($secretCheck.ExitCode -eq 0) {
             if ($pgDeployCheck.ExitCode -eq 0) {
                 $pgDeployExists = $true
             } else {
-                $depCat = Get-KubectlErrorCategory -OutputText $pgDeployCheck.Output
+                $depCat = Get-KubectlErrorCategory -OutputText $pgDeployCheck.Output -ExpectedResourcePattern 'deployments\.apps\s+"postgres"'
                 if ($depCat -ne "NotFound") {
                     throw "ERREUR VERIFICATION INFRASTRUCTURE ($depCat) : impossible de verifier si deployment/postgres existe dans '$Namespace' : $($pgDeployCheck.Output)"
                 }
@@ -368,7 +376,7 @@ if ($secretCheck.ExitCode -eq 0) {
                 if ($createRes.ExitCode -eq 0) {
                     Write-Output "[PASS] Secret 'smartcampus-db-secret' cree de maniere atomique et securisee dans '$Namespace' (premiere initialisation, valeur non affichee)."
                 } else {
-                    $createCat = Get-KubectlErrorCategory -OutputText $createRes.Output
+                    $createCat = Get-KubectlErrorCategory -OutputText $createRes.Output -ExpectedResourcePattern 'secrets\s+"smartcampus-db-secret"'
                     if ($createCat -eq "AlreadyExists") {
                         Write-Output "[WARN] Creation concurrente detectee : le Secret 'smartcampus-db-secret' existe deja dans '$Namespace' et est conserve integralement sans ecrasement."
                     } else {

@@ -161,6 +161,18 @@ if ($joined -match 'get secret smartcampus-db-secret') {
             [Console]::Error.WriteLine('The connection to the server 127.0.0.1:6443 was refused - did you specify the right host or port?')
             exit 1
         }
+        "ambiguous_ns_notfound" {
+            [Console]::Error.WriteLine('Error from server (NotFound): namespaces "smartcampus-test" not found')
+            exit 1
+        }
+        "ambiguous_host_notfound" {
+            [Console]::Error.WriteLine('Unable to connect to the server: dial tcp: lookup k8s.local: host not found')
+            exit 1
+        }
+        "ambiguous_exec_notfound" {
+            [Console]::Error.WriteLine('exec plugin: executable auth-helper not found')
+            exit 1
+        }
         default {
             [Console]::Error.WriteLine('error: unexpected kubectl failure')
             exit 1
@@ -335,14 +347,61 @@ try {
     $r8 = Invoke-DeployMocked -GetSecretMode "notfound" -PgDeployExists "false" -CreateSecretMode "alreadyexists" -AllowInitialSecretCreation
     Assert-Case "Secret-8 Creation concurrente AlreadyExists conserve sans ecrasement" ($r8.ExitCode -eq 0 -and $r8.Output -match 'Creation concurrente detectee' -and $r8.Output -match 'sans ecrasement' -and $r8.TempFileCleaned) "exit=$($r8.ExitCode) tempCleaned=$($r8.TempFileCleaned)"
 
-    # 9. Controle non destructif de la documentation Terraform destroy/restauration (Objectif 1)
-    $readmeText = Get-Content -LiteralPath $tfReadme -Raw
-    $hasNoBareDestroy = ($readmeText -notmatch '(?m)^\s*terraform destroy\b')
-    $hasIsolatedWorkdir = ($readmeText -match 'isolatedDir') -and ($readmeText -match '-backend-config="path=\$labState"') -and ($readmeText -match 'terraform state list') -and ($readmeText -match 'terraform plan -destroy.*-out=') -and ($readmeText -match 'Read-Host')
-    $hasSafeRestore = ($readmeText -match 'pre-restore-active-') -and ($readmeText -match 'RESTAURER')
-    Assert-Case "Doc-1 Garde-fous Terraform destroy isole et restauration securisee" ($hasNoBareDestroy -and $hasIsolatedWorkdir -and $hasSafeRestore) "noBareDestroy=$hasNoBareDestroy isolated=$hasIsolatedWorkdir safeRestore=$hasSafeRestore"
+    # 9a-9c. Erreurs ambigues contenant 'not found' -> JAMAIS assimilees a une absence confirmee du Secret
+    $r9a = Invoke-DeployMocked -GetSecretMode "ambiguous_ns_notfound" -AllowInitialSecretCreation
+    Assert-Case "Secret-9a Erreur ambigue (namespace not found) jamais assimilee au Secret absent" ($r9a.ExitCode -ne 0 -and $r9a.KubectlCalls -notmatch 'create secret' -and $r9a.Output -match 'ERREUR KUBECTL \(OtherError\)') "exit=$($r9a.ExitCode)"
 
-    Write-Output "=== Bilan tests Secret & Garde-fous M29B : $passed PASS, $failed FAIL ==="
+    $r9b = Invoke-DeployMocked -GetSecretMode "ambiguous_host_notfound" -AllowInitialSecretCreation
+    Assert-Case "Secret-9b Erreur ambigue (host not found) classee ClusterUnreachable" ($r9b.ExitCode -ne 0 -and $r9b.KubectlCalls -notmatch 'create secret' -and $r9b.Output -match 'ERREUR CLUSTER INACCESSIBLE') "exit=$($r9b.ExitCode)"
+
+    $r9c = Invoke-DeployMocked -GetSecretMode "ambiguous_exec_notfound" -AllowInitialSecretCreation
+    Assert-Case "Secret-9c Erreur ambigue (plugin not found) jamais assimilee au Secret absent" ($r9c.ExitCode -ne 0 -and $r9c.KubectlCalls -notmatch 'create secret' -and $r9c.Output -match 'ERREUR KUBECTL \(OtherError\)') "exit=$($r9c.ExitCode)"
+
+    # 10. Controle non destructif + analyse syntaxique PowerShell 5.1 de la section 8 (README)
+    $readmeText = Get-Content -LiteralPath $tfReadme -Raw
+    $sec8Idx = $readmeText.IndexOf("## 8.")
+    $sec8Text = if ($sec8Idx -ge 0) { $readmeText.Substring($sec8Idx) } else { "" }
+    $psBlockMatch = [Regex]::Match($sec8Text, '(?s)```powershell\r?\n(.*?)\r?\n```')
+    $psCodeOnly = if ($psBlockMatch.Success) {
+        (($psBlockMatch.Groups[1].Value -split "`r?`n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+    } else { "" }
+    $hasNoBareDestroy = ($readmeText -notmatch '(?m)^\s*terraform destroy\b')
+    $hasNoDeleteAll   = ($psCodeOnly -notmatch '--all\b')
+    $hasCheckedNative = ($sec8Text -match 'Invoke-Checked') -and ($sec8Text -match '\$LASTEXITCODE') -and ($sec8Text -match "ErrorActionPreference\s*=\s*'Stop'")
+    $hasFreshTempDir  = ($sec8Text -match 'GetTempPath\(\)') -and ($sec8Text -match 'NewGuid\(\)')
+    $hasPlanCheck     = ($sec8Text -match '\.Length -le 0') -and ($sec8Text -match 'IsNullOrWhiteSpace\(\$planSummary\)') -and ($sec8Text -match 'terraform state list')
+    $hasExplicitDel   = ($sec8Text -match 'smartcampus-config') -and ($sec8Text -match 'smartcampus-db-secret') -and ($sec8Text -match 'Read-Host')
+    $hasSafeRestore   = ($readmeText -match 'pre-restore-active-') -and ($readmeText -match 'RESTAURER')
+
+    $parseErrors = @()
+    $parseTokens = $null
+    $syntaxOk = $false
+    if ($psBlockMatch.Success) {
+        $null = [System.Management.Automation.Language.Parser]::ParseInput($psBlockMatch.Groups[1].Value, [ref]$parseTokens, [ref]$parseErrors)
+        $syntaxOk = ($parseErrors.Count -eq 0)
+    }
+    Assert-Case "Doc-1 Garde-fous destroy isole (0 --all, Invoke-Checked, temp neuf, syntaxe PS5.1)" ($hasNoBareDestroy -and $hasNoDeleteAll -and $hasCheckedNative -and $hasFreshTempDir -and $hasPlanCheck -and $hasExplicitDel -and $hasSafeRestore -and $syntaxOk) "noBareDestroy=$hasNoBareDestroy noAll=$hasNoDeleteAll checked=$hasCheckedNative freshTemp=$hasFreshTempDir planCheck=$hasPlanCheck psSyntax=$syntaxOk"
+
+    # 11. Simulation non destructive : le bloc section 8 refuse immediatement smartcampus-test
+    $simGuardOk = $false
+    if ($psBlockMatch.Success) {
+        $simScript = Join-Path $tempRoot "sim-destroy-guard.ps1"
+        $mutated = $psBlockMatch.Groups[1].Value -replace '\$labName\s*=\s*"smartcampus-ephemeral"', '$labName = "smartcampus-test"'
+        Set-Content -Path $simScript -Value $mutated -Encoding UTF8
+        $prevPref = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $simOut = & $pwshExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $simScript 2>&1
+            $simCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevPref
+        }
+        $simText = ((($simOut | ForEach-Object { "$_" }) -join " ") -replace '\s+', ' ')
+        $simGuardOk = ($simCode -ne 0) -and ($simText -match 'INTERDIT')
+    }
+    Assert-Case "Doc-2 Simulation non destructive : refus immediat sur smartcampus-test" $simGuardOk "guarded=$simGuardOk"
+
+    Write-Output "=== Bilan tests Secret & Garde-fous M29B/29C : $passed PASS, $failed FAIL ==="
     if ($failed -gt 0) {
         foreach ($f in $failures) { Write-Error "Echec test M29B : $f" }
         exit 1

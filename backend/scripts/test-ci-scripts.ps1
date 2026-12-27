@@ -351,7 +351,7 @@ exit /b 0
             $ErrorActionPreference = $prevPref
         }
         $m29bOut | ForEach-Object { Write-Output "$_" }
-        Assert-TestCase "M29B Suite complete gestion Secret + garde-fous destroy (10/10)" ($m29bCode -eq 0) "exit=$m29bCode"
+        Assert-TestCase "M29B/29C Suite complete gestion Secret + garde-fous destroy (14/14)" ($m29bCode -eq 0) "exit=$m29bCode"
     }
 
     Write-Output "=== Bilan tests automatises CI : $passed PASS, $failed FAIL ==="
