@@ -8,32 +8,45 @@ import {
   ArrowLeft,
   ArrowRight,
   Building2,
+  CalendarCheck2,
   CalendarClock,
+  CheckCircle2,
   Info,
   Users,
 } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
+import { ModalDialog } from "@/components/ModalDialog";
 import {
   AccessDeniedState,
   EmptyState,
   ErrorState,
   LoadingPageSkeleton,
 } from "@/components/StateView";
-import { RoomActiveBadge, RoomAvailabilityBadge } from "@/components/StatusBadge";
+import {
+  ReservationStatusBadge,
+  RoomActiveBadge,
+  RoomAvailabilityBadge,
+} from "@/components/StatusBadge";
 import { useSmartCampus } from "@/context/SmartCampusContext";
 import { ApiBoundaryError } from "@/lib/api-boundary";
 import {
+  addReservationDuration,
   formatDateTimeInExplicitZone,
   getAvailabilityMeta,
   getRoleLabel,
   RESERVATION_DURATION_HOURS,
 } from "@/lib/format";
 import {
+  buildAvailabilityStartAtIso,
   buildSafeRoomsReturnHref,
   EXPLICIT_TIMEZONE_OPTIONS,
   validateAvailabilityStartInput,
 } from "@/lib/rooms-api";
-import type { RoomAvailabilityResponse, RoomResponse } from "@/types/contracts";
+import type {
+  ReservationResponse,
+  RoomAvailabilityResponse,
+  RoomResponse,
+} from "@/types/contracts";
 
 function isAbortError(error: unknown): boolean {
   return (
@@ -64,6 +77,7 @@ function RoomDetailContent({ id }: { id: string }) {
     checkRoomAvailability,
     fetchApiRoomDetail,
     fetchApiRoomAvailability,
+    createApiReservation,
   } = useSmartCampus();
 
   const returnHref = useMemo(
@@ -89,10 +103,19 @@ function RoomDetailContent({ id }: { id: string }) {
   const [availabilityLoading, setAvailabilityLoading] = useState<boolean>(false);
   const [availabilityError, setAvailabilityError] = useState<string | null>(null);
 
+  // État création de réservation (mode API)
+  const [bookingConfirmIso, setBookingConfirmIso] = useState<string | null>(null);
+  const [bookingSubmitting, setBookingSubmitting] = useState<boolean>(false);
+  const [bookingError, setBookingError] = useState<string | null>(null);
+  const [createdReservation, setCreatedReservation] = useState<ReservationResponse | null>(null);
+
   const detailSeqRef = useRef<number>(0);
   const detailAbortRef = useRef<AbortController | null>(null);
   const availabilitySeqRef = useRef<number>(0);
   const availabilityAbortRef = useRef<AbortController | null>(null);
+  const bookingSeqRef = useRef<number>(0);
+  const bookingAbortRef = useRef<AbortController | null>(null);
+  const bookingInFlightRef = useRef<boolean>(false);
 
   const dateInputId = useId();
   const timeInputId = useId();
@@ -110,6 +133,13 @@ function RoomDetailContent({ id }: { id: string }) {
     availabilityAbortRef.current = null;
   }, []);
 
+  const cancelPendingBooking = useCallback(() => {
+    bookingSeqRef.current += 1;
+    bookingAbortRef.current?.abort();
+    bookingAbortRef.current = null;
+    bookingInFlightRef.current = false;
+  }, []);
+
   const loadRoomDetail = useCallback(async () => {
     if (appMode !== "api" || !currentUser) {
       return;
@@ -124,6 +154,9 @@ function RoomDetailContent({ id }: { id: string }) {
     setApiRoom(null);
     setApiAvailability(null);
     setAvailabilityError(null);
+    setBookingError(null);
+    setCreatedReservation(null);
+    setBookingConfirmIso(null);
 
     try {
       const detail = await fetchApiRoomDetail(id, controller.signal);
@@ -173,22 +206,39 @@ function RoomDetailContent({ id }: { id: string }) {
     };
   }, [appMode, currentUser, loadRoomDetail, cancelPendingDetail]);
 
-  // Efface immédiatement l'ancien résultat de disponibilité si la salle, la date, l'heure ou le fuseau change
+  // Efface immédiatement l'ancien résultat de disponibilité ou d'erreur si la salle, la date, l'heure ou le fuseau change
   useEffect(() => {
     cancelPendingAvailability();
+    cancelPendingBooking();
     setApiAvailability(null);
     setAvailabilityError(null);
     setAvailabilityLoading(false);
-  }, [id, dateValue, timeValue, timezoneOffset, cancelPendingAvailability]);
+    setBookingError(null);
+    setBookingConfirmIso(null);
+    setBookingSubmitting(false);
+    setCreatedReservation(null);
+  }, [id, dateValue, timeValue, timezoneOffset, cancelPendingAvailability, cancelPendingBooking]);
 
   useEffect(() => {
     return () => {
       cancelPendingDetail();
       cancelPendingAvailability();
+      cancelPendingBooking();
     };
-  }, [cancelPendingDetail, cancelPendingAvailability]);
+  }, [cancelPendingDetail, cancelPendingAvailability, cancelPendingBooking]);
 
   const room = appMode === "api" ? apiRoom : getRoomById(id) ?? null;
+
+  const slotPreview = useMemo(() => {
+    const startIso = buildAvailabilityStartAtIso(dateValue, timeValue, timezoneOffset);
+    if (!startIso) {
+      return null;
+    }
+    return {
+      startIso,
+      endIso: addReservationDuration(startIso),
+    };
+  }, [dateValue, timeValue, timezoneOffset]);
 
   // Mode démo : résultat calculé en mémoire (compatibilité UI-01)
   const demoAvailability = useMemo(() => {
@@ -201,6 +251,46 @@ function RoomDetailContent({ id }: { id: string }) {
     }
     return checkRoomAvailability(room.id, iso);
   }, [appMode, room, dateValue, timeValue, timezoneOffset, now, checkRoomAvailability]);
+
+  const runAvailabilityLookup = useCallback(
+    async (roomId: string, startIso: string) => {
+      cancelPendingAvailability();
+      const controller = new AbortController();
+      availabilityAbortRef.current = controller;
+      const mySeq = availabilitySeqRef.current;
+
+      setAvailabilityLoading(true);
+      setAvailabilityError(null);
+      setApiAvailability(null);
+
+      try {
+        const result = await fetchApiRoomAvailability(roomId, startIso, controller.signal);
+        if (availabilitySeqRef.current !== mySeq) {
+          return;
+        }
+        availabilityAbortRef.current = null;
+        setApiAvailability(result);
+      } catch (err) {
+        if (isAbortError(err) || availabilitySeqRef.current !== mySeq) {
+          return;
+        }
+        availabilityAbortRef.current = null;
+        if (err instanceof ApiBoundaryError) {
+          if (err.status === 401 || err.code === "SESSION_EXPIRED") {
+            return;
+          }
+          setAvailabilityError(err.message);
+          return;
+        }
+        setAvailabilityError("Impossible de consulter la disponibilité pour le moment.");
+      } finally {
+        if (availabilitySeqRef.current === mySeq) {
+          setAvailabilityLoading(false);
+        }
+      }
+    },
+    [cancelPendingAvailability, fetchApiRoomAvailability]
+  );
 
   const handleCheckAvailability = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -223,43 +313,103 @@ function RoomDetailContent({ id }: { id: string }) {
       return;
     }
 
-    cancelPendingAvailability();
-    const controller = new AbortController();
-    availabilityAbortRef.current = controller;
-    const mySeq = availabilitySeqRef.current;
+    setBookingError(null);
+    await runAvailabilityLookup(room.id, iso);
+  };
 
-    setAvailabilityLoading(true);
+  const handleOpenBookingConfirm = () => {
+    if (!room || appMode !== "api" || !currentUser || !room.active || !currentUser.active) {
+      return;
+    }
+    if (bookingInFlightRef.current || bookingSubmitting) {
+      return;
+    }
+
+    const checkNow = new Date();
+    const { iso, error } = validateAvailabilityStartInput(
+      dateValue,
+      timeValue,
+      timezoneOffset,
+      checkNow
+    );
+    if (error || !iso) {
+      setAvailabilityError(error ?? "Date de début invalide.");
+      return;
+    }
+
     setAvailabilityError(null);
-    setApiAvailability(null);
+    setBookingError(null);
+    setBookingConfirmIso(iso);
+  };
+
+  const handleConfirmBooking = async () => {
+    if (!room || appMode !== "api" || !bookingConfirmIso) {
+      return;
+    }
+    // Verrou synchrone empêchant toute double soumission avant le re-rendu React
+    if (bookingInFlightRef.current || bookingSubmitting) {
+      return;
+    }
+
+    cancelPendingBooking();
+    bookingInFlightRef.current = true;
+    const controller = new AbortController();
+    bookingAbortRef.current = controller;
+    const mySeq = bookingSeqRef.current;
+
+    setBookingSubmitting(true);
+    setBookingError(null);
 
     try {
-      const result = await fetchApiRoomAvailability(room.id, iso, controller.signal);
-      if (availabilitySeqRef.current !== mySeq) {
+      const created = await createApiReservation(room.id, bookingConfirmIso, controller.signal);
+      if (bookingSeqRef.current !== mySeq) {
         return;
       }
-      availabilityAbortRef.current = null;
-      setApiAvailability(result);
+      bookingAbortRef.current = null;
+      bookingInFlightRef.current = false;
+      setBookingSubmitting(false);
+      setBookingConfirmIso(null);
+      setCreatedReservation(created);
+
+      // Actualise la disponibilité réelle du créneau nouvellement réservé
+      void runAvailabilityLookup(room.id, bookingConfirmIso);
     } catch (err) {
-      if (isAbortError(err) || availabilitySeqRef.current !== mySeq) {
+      if (isAbortError(err) || bookingSeqRef.current !== mySeq) {
         return;
       }
-      availabilityAbortRef.current = null;
+      bookingAbortRef.current = null;
+      bookingInFlightRef.current = false;
+      setBookingSubmitting(false);
+      setBookingConfirmIso(null);
+
       if (err instanceof ApiBoundaryError) {
         if (err.status === 401 || err.code === "SESSION_EXPIRED") {
           return;
         }
-        setAvailabilityError(err.message);
+        setBookingError(err.message);
+        if (err.status === 409) {
+          // Conflit concurrent (409) : rafraîchit immédiatement l'état de disponibilité du créneau
+          void runAvailabilityLookup(room.id, bookingConfirmIso);
+        } else if (
+          err.status === 400 &&
+          err.message.toLowerCase().includes("désactivée")
+        ) {
+          void loadRoomDetail();
+        }
         return;
       }
-      setAvailabilityError("Impossible de consulter la disponibilité pour le moment.");
-    } finally {
-      if (availabilitySeqRef.current === mySeq) {
-        setAvailabilityLoading(false);
-      }
+      setBookingError("Impossible de finaliser la réservation pour le moment. Réessaie.");
     }
   };
 
   const activeAvailability = appMode === "api" ? apiAvailability : demoAvailability;
+  const bookingBlockedByAvailability =
+    apiAvailability?.status === "OCCUPIED" || apiAvailability?.status === "UNAVAILABLE";
+  const canAttemptBooking =
+    appMode === "api" &&
+    Boolean(currentUser?.active) &&
+    Boolean(room?.active) &&
+    !bookingBlockedByAvailability;
 
   return (
     <AppShell pageTitle="Fiche de salle">
@@ -402,9 +552,61 @@ function RoomDetailContent({ id }: { id: string }) {
               <Info size={17} aria-hidden="true" style={{ flexShrink: 0, marginTop: 1 }} />
               <span>
                 La consultation de disponibilité est en lecture seule et{" "}
-                <strong>ne bloque pas le créneau</strong>.
+                <strong>ne bloque pas le créneau</strong>. Le serveur valide de manière atomique
+                chaque confirmation.
               </span>
             </div>
+
+            {createdReservation ? (
+              <div
+                className="alert alert-success"
+                role="status"
+                aria-live="polite"
+                data-testid="booking-success-banner"
+                style={{ flexDirection: "column", gap: 10 }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <CheckCircle2 size={18} aria-hidden="true" style={{ flexShrink: 0 }} />
+                  <strong>Réservation confirmée pour {createdReservation.roomCode}</strong>
+                  <ReservationStatusBadge status={createdReservation.displayStatus} />
+                </div>
+                <p style={{ fontSize: 13.5 }}>
+                  Du{" "}
+                  <strong>
+                    {formatDateTimeInExplicitZone(createdReservation.startAt, timezoneOffset)}
+                  </strong>{" "}
+                  au{" "}
+                  <strong>
+                    {formatDateTimeInExplicitZone(createdReservation.endAt, timezoneOffset)}
+                  </strong>{" "}
+                  (168 h).
+                </p>
+                <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+                  <Link
+                    href={`/reservations?selected=${encodeURIComponent(createdReservation.id)}`}
+                    className="btn btn-primary btn-sm"
+                    data-testid="booking-success-link"
+                  >
+                    Voir mes réservations
+                  </Link>
+                </div>
+              </div>
+            ) : null}
+
+            {bookingError ? (
+              <div
+                className="alert alert-error"
+                role="alert"
+                data-testid="booking-error-banner"
+              >
+                <AlertCircle
+                  size={17}
+                  aria-hidden="true"
+                  style={{ flexShrink: 0, marginTop: 1 }}
+                />
+                <span>{bookingError}</span>
+              </div>
+            ) : null}
 
             <form
               onSubmit={handleCheckAvailability}
@@ -457,18 +659,65 @@ function RoomDetailContent({ id }: { id: string }) {
                 </select>
               </div>
 
+              {slotPreview ? (
+                <div className="modal-summary-box" data-testid="slot-preview-box">
+                  <div className="timeline-row">
+                    <div>
+                      <p className="timeline-label">Début choisi [</p>
+                      <p className="timeline-value" data-testid="preview-start">
+                        {formatDateTimeInExplicitZone(slotPreview.startIso, timezoneOffset)}
+                      </p>
+                    </div>
+                    <ArrowRight
+                      size={16}
+                      aria-hidden="true"
+                      className="timeline-arrow"
+                      style={{ color: "var(--sc-text-secondary)" }}
+                    />
+                    <div>
+                      <p className="timeline-label">Fin obligatoire (+168 h) )</p>
+                      <p className="timeline-value" data-testid="preview-end">
+                        {formatDateTimeInExplicitZone(slotPreview.endIso, timezoneOffset)}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+
               {appMode === "api" ? (
-                <button
-                  type="submit"
-                  className="btn btn-primary btn-full"
-                  disabled={availabilityLoading}
-                  aria-busy={availabilityLoading}
-                  data-testid="check-availability-btn"
-                >
-                  <span>
-                    {availabilityLoading ? "Vérification en cours…" : "Vérifier la disponibilité"}
-                  </span>
-                </button>
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <button
+                    type="submit"
+                    className="btn btn-secondary btn-full"
+                    disabled={availabilityLoading || bookingSubmitting}
+                    aria-busy={availabilityLoading}
+                    data-testid="check-availability-btn"
+                  >
+                    <span>
+                      {availabilityLoading ? "Vérification en cours…" : "Vérifier la disponibilité"}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-full"
+                    disabled={!canAttemptBooking || availabilityLoading || bookingSubmitting}
+                    aria-busy={bookingSubmitting}
+                    onClick={handleOpenBookingConfirm}
+                    data-testid="open-booking-modal-btn"
+                  >
+                    <CalendarCheck2 size={16} aria-hidden="true" />
+                    <span>
+                      {!room.active
+                        ? "Salle désactivée — réservation impossible"
+                        : bookingBlockedByAvailability
+                          ? "Créneau indisponible pour réservation"
+                          : bookingSubmitting
+                            ? "Réservation en cours…"
+                            : "Réserver cette salle (168 h)"}
+                    </span>
+                  </button>
+                </div>
               ) : null}
             </form>
 
@@ -530,6 +779,91 @@ function RoomDetailContent({ id }: { id: string }) {
           </section>
         </div>
       )}
+
+      <ModalDialog
+        open={bookingConfirmIso !== null && room !== null}
+        title="Confirmer la réservation"
+        description="Vérifie le récapitulatif de ton créneau de 168 heures avant validation serveur."
+        onClose={() => {
+          if (!bookingSubmitting) {
+            setBookingConfirmIso(null);
+          }
+        }}
+      >
+        {room && bookingConfirmIso ? (
+          <>
+            <div className="modal-summary-box" data-testid="booking-confirm-summary">
+              <div className="modal-summary-row">
+                <span className="cell-secondary">Salle</span>
+                <strong>
+                  {room.code} · {room.name}
+                </strong>
+              </div>
+              <div className="modal-summary-row">
+                <span className="cell-secondary">Localisation</span>
+                <span>
+                  Bâtiment {room.building} ({room.capacity} places)
+                </span>
+              </div>
+              <div className="modal-summary-row">
+                <span className="cell-secondary">Début inclus [</span>
+                <strong>{formatDateTimeInExplicitZone(bookingConfirmIso, timezoneOffset)}</strong>
+              </div>
+              <div className="modal-summary-row">
+                <span className="cell-secondary">Fin (+168 h) exclue )</span>
+                <strong>
+                  {formatDateTimeInExplicitZone(
+                    addReservationDuration(bookingConfirmIso),
+                    timezoneOffset
+                  )}
+                </strong>
+              </div>
+              <div className="modal-summary-row">
+                <span className="cell-secondary">Durée réglementaire</span>
+                <span>168 heures écoulées (7 jours)</span>
+              </div>
+              {apiAvailability ? (
+                <div className="modal-summary-row">
+                  <span className="cell-secondary">Dernière disponibilité vérifiée</span>
+                  <RoomAvailabilityBadge status={apiAvailability.status} />
+                </div>
+              ) : null}
+            </div>
+
+            <div className="alert alert-info" role="note">
+              <Info size={16} aria-hidden="true" style={{ flexShrink: 0, marginTop: 1 }} />
+              <span>
+                Une disponibilité positive ne garantit pas la réussite en cas de réservation
+                simultanée : le serveur tranche et calcule la date de fin définitive.
+              </span>
+            </div>
+
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={bookingSubmitting}
+                onClick={() => setBookingConfirmIso(null)}
+              >
+                Annuler
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={bookingSubmitting}
+                aria-busy={bookingSubmitting}
+                onClick={() => void handleConfirmBooking()}
+                data-testid="confirm-booking-btn"
+              >
+                <CalendarCheck2 size={15} aria-hidden="true" />
+                <span>
+                  {bookingSubmitting ? "Réservation en cours…" : "Confirmer la réservation"}
+                </span>
+              </button>
+            </div>
+          </>
+        ) : null}
+      </ModalDialog>
     </AppShell>
   );
 }

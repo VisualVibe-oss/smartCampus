@@ -1,6 +1,6 @@
-# SmartCampus — Frontend Next.js (UI-01, UI-02 & UI-03)
+# SmartCampus — Frontend Next.js (UI-01 à UI-04)
 
-Interface web responsive en français construite avec **Next.js App Router** et **TypeScript strict**, raccordée à l'authentification réelle Spring Boot (`SC-68`, `SC-71` à `SC-73`, `SC-75`) ainsi qu'au catalogue réel des salles, filtres combinables et vérification de disponibilité 168 h (`SC-22/SC-82`, `SC-24/SC-85`, `SC-25/SC-89`).
+Interface web responsive en français construite avec **Next.js App Router** et **TypeScript strict**, raccordée à l'authentification réelle Spring Boot (`SC-68`, `SC-71` à `SC-73`, `SC-75`), au catalogue réel des salles et disponibilités 168 h (`SC-22/SC-82`, `SC-24/SC-85`, `SC-25/SC-89`), ainsi qu'à la création, consultation, filtrage et annulation réelle des réservations (`SC-34/SC-108`, `SC-35/SC-112`, `SC-36/SC-115`, `SC-37/SC-118`, `SC-119`).
 
 ## Prérequis et commandes
 
@@ -52,8 +52,8 @@ Aucune clé privée, aucun mot de passe et aucun jeton ne doivent être placés 
   - `200 OK` pour `ADMIN` ;
   - `403 Forbidden` pour `STUDENT` et `STAFF` : affiche l'écran `Accès refusé` **sans fermer la session** ;
   - `401 Unauthorized` : efface l'état local et redirige vers `/login?reason=expired`.
-- En mode API, les écrans **Catalogue des salles** (`GET /api/rooms`, `GET /api/equipment`), **Fiche salle** (`GET /api/rooms/{id}`) et **Disponibilité 168 h** (`GET /api/rooms/{id}/availability?startAt=<ISO-8601-avec-fuseau>`) sont raccordés en lecture seule (la consultation ne bloque jamais un créneau).
-- Les pages métier non encore branchées (`GET /api/reservations/me`, tableaux admin CRUD) affichent un état explicite d'indisponibilité et **n'affichent jamais de données de démonstration sous une identité réelle**.
+- En mode API, les écrans **Catalogue des salles** (`GET /api/rooms`, `GET /api/equipment`), **Fiche salle** (`GET /api/rooms/{id}`), **Disponibilité 168 h** (`GET /api/rooms/{id}/availability?startAt=<ISO-8601-avec-fuseau>`), **Création de réservation** (`POST /api/reservations` avec `{ roomId, startAt }` uniquement), **Mes réservations & tableau de bord** (`GET /api/reservations/me`) et **Annulation** (`PATCH /api/reservations/{id}/cancel`) sont raccordés à Spring Boot.
+- Les tableaux d'administration CRUD (`UI-05` : `GET /api/admin/reservations`, `PATCH /api/admin/reservations/{id}/revoke`, `PATCH /api/admin/rooms/{id}`) affichent un état explicite d'indisponibilité tant qu'ils ne sont pas branchés et **n'affichent jamais de données de démonstration sous une identité réelle**.
 
 ## Exécuter la validation E2E contre un backend Spring Boot isolé
 
