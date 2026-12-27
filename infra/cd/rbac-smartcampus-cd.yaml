@@ -97,7 +97,7 @@ subjects:
     name: smartcampus-cd-deployer
     namespace: smartcampus-test
 roleRef:
-  apiGroup: rbac.authorization.k8s.io/v1
+  apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: smartcampus-cd-deployer-role
 ---
@@ -131,7 +131,7 @@ subjects:
     name: smartcampus-cd-deployer
     namespace: smartcampus-test
 roleRef:
-  apiGroup: rbac.authorization.k8s.io/v1
+  apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: smartcampus-cd-flyway-exec-role
 ---
@@ -162,7 +162,7 @@ subjects:
     name: smartcampus-cd-deployer
     namespace: smartcampus-test
 roleRef:
-  apiGroup: rbac.authorization.k8s.io/v1
+  apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: smartcampus-cd-smoke-portforward-role
 ---
@@ -197,6 +197,6 @@ subjects:
     name: smartcampus-cd-deployer
     namespace: smartcampus-test
 roleRef:
-  apiGroup: rbac.authorization.k8s.io/v1
+  apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: smartcampus-cd-cluster-readonly
