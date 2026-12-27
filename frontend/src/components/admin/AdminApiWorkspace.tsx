@@ -147,6 +147,9 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
 
   // ===== État Salles =====
   const [roomFilters, setRoomFilters] = useState<AdminRoomSearchFilters>(EMPTY_ADMIN_ROOM_FILTERS);
+  const [appliedRoomFilters, setAppliedRoomFilters] = useState<AdminRoomSearchFilters>(
+    EMPTY_ADMIN_ROOM_FILTERS
+  );
   const [roomFilterErrors, setRoomFilterErrors] = useState<AdminRoomFilterErrors>({});
   const [rooms, setRooms] = useState<RoomResponse[]>([]);
   const [allRooms, setAllRooms] = useState<RoomResponse[]>([]);
@@ -166,6 +169,9 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
 
   // ===== État Réservations =====
   const [resFilters, setResFilters] = useState<AdminReservationSearchFilters>(
+    EMPTY_ADMIN_RESERVATION_FILTERS
+  );
+  const [appliedResFilters, setAppliedResFilters] = useState<AdminReservationSearchFilters>(
     EMPTY_ADMIN_RESERVATION_FILTERS
   );
   const [resFilterErrors, setResFilterErrors] = useState<AdminReservationFilterErrors>({});
@@ -217,10 +223,10 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
   const eqDeleteInFlightRef = useRef(false);
   const equipmentsSyncedRef = useRef(false);
 
-  const roomFiltersRef = useRef(roomFilters);
-  roomFiltersRef.current = roomFilters;
-  const resFiltersRef = useRef(resFilters);
-  resFiltersRef.current = resFilters;
+  const roomFiltersRef = useRef(appliedRoomFilters);
+  roomFiltersRef.current = appliedRoomFilters;
+  const resFiltersRef = useRef(appliedResFilters);
+  resFiltersRef.current = appliedResFilters;
 
   // IDs accessibles
   const roomNameFilterId = useId();
@@ -294,6 +300,7 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
         }
         roomsAbortRef.current = null;
         setRooms(list);
+        setAppliedRoomFilters(targetFilters);
         setRoomsLoaded(true);
         setRoomsError(null);
         if (
@@ -360,6 +367,7 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
         }
         reservationsAbortRef.current = null;
         setReservations(list);
+        setAppliedResFilters(targetFilters);
         setReservationsLoaded(true);
         setReservationsError(null);
       } catch (error) {
@@ -479,6 +487,8 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
       setAdminUsers([]);
       setRoomsLoaded(false);
       setReservationsLoaded(false);
+      setAppliedRoomFilters(EMPTY_ADMIN_ROOM_FILTERS);
+      setAppliedResFilters(EMPTY_ADMIN_RESERVATION_FILTERS);
       equipmentsSyncedRef.current = false;
       setEquipmentsLoaded(false);
     };
@@ -514,92 +524,151 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
     return sortedEquipments.filter((eq) => eq.name.toLowerCase().includes(q));
   }, [sortedEquipments, equipmentSearch]);
 
-  const activeRoomFilterCount =
-    (roomFilters.active !== "ALL" ? 1 : 0) +
-    (roomFilters.name.trim() ? 1 : 0) +
-    (roomFilters.building.trim() ? 1 : 0);
-  const hasRoomFiltersActive = activeRoomFilterCount > 0;
+  const countRoomFilters = (f: AdminRoomSearchFilters) =>
+    (f.active !== "ALL" ? 1 : 0) + (f.name.trim() ? 1 : 0) + (f.building.trim() ? 1 : 0);
 
-  const activeAdvancedResFilterCount =
-    (resFilters.userId ? 1 : 0) +
-    (resFilters.status ? 1 : 0) +
-    (resFilters.fromDate || resFilters.fromTime ? 1 : 0) +
-    (resFilters.toDate || resFilters.toTime ? 1 : 0);
+  const countAdvancedResFilters = (f: AdminReservationSearchFilters) =>
+    (f.userId ? 1 : 0) +
+    (f.status ? 1 : 0) +
+    (f.fromDate || f.fromTime ? 1 : 0) +
+    (f.toDate || f.toTime ? 1 : 0);
 
-  const activeResFilterCount =
-    (resFilters.roomId ? 1 : 0) +
-    (resFilters.displayStatus ? 1 : 0) +
-    activeAdvancedResFilterCount;
-  const hasResFiltersActive = activeResFilterCount > 0;
+  const countResFilters = (f: AdminReservationSearchFilters) =>
+    (f.roomId ? 1 : 0) + (f.displayStatus ? 1 : 0) + countAdvancedResFilters(f);
 
-  const selectedRoomLabel = useMemo(() => {
-    if (!resFilters.roomId) {
-      return "Toutes les salles";
-    }
-    const found = allRooms.find((r) => r.id === resFilters.roomId);
-    if (!found) {
-      return "Salle sélectionnée";
-    }
-    return `${found.code} · ${found.name} (${found.building})${found.active ? "" : " — désactivée"}`;
-  }, [allRooms, resFilters.roomId]);
+  const activeRoomFilterCount = countRoomFilters(roomFilters);
+  const appliedRoomFilterCount = countRoomFilters(appliedRoomFilters);
+  const hasUnappliedRoomChanges =
+    roomFilters.active !== appliedRoomFilters.active ||
+    roomFilters.name.trim() !== appliedRoomFilters.name.trim() ||
+    roomFilters.building.trim() !== appliedRoomFilters.building.trim();
+  const hasRoomFiltersActive =
+    activeRoomFilterCount > 0 ||
+    appliedRoomFilterCount > 0 ||
+    Boolean(roomFilterErrors.name || roomFilterErrors.building);
 
-  const selectedHolderLabel = useMemo(() => {
-    if (!resFilters.userId) {
-      return "Tous les titulaires";
-    }
-    const found = holderOptions.find((h) => h.id === resFilters.userId);
-    return found?.label ?? "Titulaire sélectionné";
-  }, [holderOptions, resFilters.userId]);
+  const activeAdvancedResFilterCount = countAdvancedResFilters(resFilters);
+  const activeResFilterCount = countResFilters(resFilters);
+  const appliedResFilterCount = countResFilters(appliedResFilters);
+  const hasUnappliedResChanges =
+    resFilters.roomId !== appliedResFilters.roomId ||
+    resFilters.userId !== appliedResFilters.userId ||
+    resFilters.status !== appliedResFilters.status ||
+    resFilters.displayStatus !== appliedResFilters.displayStatus ||
+    resFilters.fromDate !== appliedResFilters.fromDate ||
+    resFilters.fromTime !== appliedResFilters.fromTime ||
+    resFilters.toDate !== appliedResFilters.toDate ||
+    resFilters.toTime !== appliedResFilters.toTime ||
+    resFilters.timezoneOffset !== appliedResFilters.timezoneOffset;
+  const hasResFiltersActive =
+    activeResFilterCount > 0 ||
+    appliedResFilterCount > 0 ||
+    hasAdminReservationFilterErrors(resFilterErrors);
 
-  const activeRoomFilterPills = useMemo(() => {
+  const resolveRoomLabel = useCallback(
+    (roomId: string) => {
+      if (!roomId) {
+        return "Toutes les salles";
+      }
+      const found = allRooms.find((r) => r.id === roomId);
+      if (!found) {
+        return "Salle sélectionnée";
+      }
+      return `${found.code} · ${found.name} (${found.building})${found.active ? "" : " — désactivée"}`;
+    },
+    [allRooms]
+  );
+
+  const resolveHolderLabel = useCallback(
+    (userId: string) => {
+      if (!userId) {
+        return "Tous les titulaires";
+      }
+      const found = holderOptions.find((h) => h.id === userId);
+      return found?.label ?? "Titulaire sélectionné";
+    },
+    [holderOptions]
+  );
+
+  const selectedRoomLabel = useMemo(
+    () => resolveRoomLabel(resFilters.roomId),
+    [resolveRoomLabel, resFilters.roomId]
+  );
+
+  const selectedHolderLabel = useMemo(
+    () => resolveHolderLabel(resFilters.userId),
+    [resolveHolderLabel, resFilters.userId]
+  );
+
+  const buildRoomFilterPills = useCallback((f: AdminRoomSearchFilters) => {
     const items: string[] = [];
-    if (roomFilters.name.trim()) {
-      items.push(`Nom : ${roomFilters.name.trim()}`);
+    if (f.name.trim()) {
+      items.push(`Nom : ${f.name.trim()}`);
     }
-    if (roomFilters.building.trim()) {
-      items.push(`Bâtiment : ${roomFilters.building.trim()}`);
+    if (f.building.trim()) {
+      items.push(`Bâtiment : ${f.building.trim()}`);
     }
-    if (roomFilters.active === "ACTIVE") {
+    if (f.active === "ACTIVE") {
       items.push("Actives uniquement");
-    } else if (roomFilters.active === "INACTIVE") {
+    } else if (f.active === "INACTIVE") {
       items.push("Désactivées uniquement");
     }
     return items;
-  }, [roomFilters]);
+  }, []);
 
-  const activeResFilterPills = useMemo(() => {
-    const items: string[] = [];
-    if (resFilters.roomId) {
-      items.push(`Salle : ${selectedRoomLabel}`);
-    }
-    if (resFilters.displayStatus) {
-      const displayLabels: Record<ReservationDisplayStatus, string> = {
-        CONFIRMED: "Confirmée (active)",
-        COMPLETED: "Terminée",
-        CANCELLED: "Annulée",
-        REVOKED: "Révoquée",
-      };
-      items.push(`Statut : ${displayLabels[resFilters.displayStatus]}`);
-    }
-    if (resFilters.userId) {
-      items.push(`Titulaire : ${selectedHolderLabel}`);
-    }
-    if (resFilters.status) {
-      const recordedLabels: Record<ReservationStatus, string> = {
-        CONFIRMED: "Confirmée (inclut terminées)",
-        CANCELLED: "Annulée",
-        REVOKED: "Révoquée",
-      };
-      items.push(`Statut enregistré : ${recordedLabels[resFilters.status]}`);
-    }
-    if (resFilters.fromDate || resFilters.fromTime) {
-      items.push(`Début : ${resFilters.fromDate || "—"} ${resFilters.fromTime || "00:00"}`);
-    }
-    if (resFilters.toDate || resFilters.toTime) {
-      items.push(`Fin : ${resFilters.toDate || "—"} ${resFilters.toTime || "00:00"}`);
-    }
-    return items;
-  }, [resFilters, selectedRoomLabel, selectedHolderLabel]);
+  const buildResFilterPills = useCallback(
+    (f: AdminReservationSearchFilters) => {
+      const items: string[] = [];
+      if (f.roomId) {
+        items.push(`Salle : ${resolveRoomLabel(f.roomId)}`);
+      }
+      if (f.displayStatus) {
+        const displayLabels: Record<ReservationDisplayStatus, string> = {
+          CONFIRMED: "Confirmée (active)",
+          COMPLETED: "Terminée",
+          CANCELLED: "Annulée",
+          REVOKED: "Révoquée",
+        };
+        items.push(`Statut : ${displayLabels[f.displayStatus]}`);
+      }
+      if (f.userId) {
+        items.push(`Titulaire : ${resolveHolderLabel(f.userId)}`);
+      }
+      if (f.status) {
+        const recordedLabels: Record<ReservationStatus, string> = {
+          CONFIRMED: "Confirmée (inclut terminées)",
+          CANCELLED: "Annulée",
+          REVOKED: "Révoquée",
+        };
+        items.push(`Statut enregistré : ${recordedLabels[f.status]}`);
+      }
+      if (f.fromDate || f.fromTime) {
+        items.push(`Début : ${f.fromDate || "—"} ${f.fromTime || "00:00"}`);
+      }
+      if (f.toDate || f.toTime) {
+        items.push(`Fin : ${f.toDate || "—"} ${f.toTime || "00:00"}`);
+      }
+      return items;
+    },
+    [resolveRoomLabel, resolveHolderLabel]
+  );
+
+  const appliedRoomFilterPills = useMemo(
+    () => buildRoomFilterPills(appliedRoomFilters),
+    [buildRoomFilterPills, appliedRoomFilters]
+  );
+  const draftRoomFilterPills = useMemo(
+    () => buildRoomFilterPills(roomFilters),
+    [buildRoomFilterPills, roomFilters]
+  );
+  const appliedResFilterPills = useMemo(
+    () => buildResFilterPills(appliedResFilters),
+    [buildResFilterPills, appliedResFilters]
+  );
+  const draftResFilterPills = useMemo(
+    () => buildResFilterPills(resFilters),
+    [buildResFilterPills, resFilters]
+  );
 
   // ===== Handlers Onglet Salles =====
   const handleSubmitRoomFilters = (event: React.FormEvent<HTMLFormElement>) => {
@@ -1073,9 +1142,11 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
             >
               <SlidersHorizontal size={14} aria-hidden="true" />
               <span>
-                {activeRoomFilterCount > 0
-                  ? `Filtres (${activeRoomFilterCount} actif${activeRoomFilterCount > 1 ? "s" : ""})`
-                  : "Filtres"}
+                {appliedRoomFilterCount > 0
+                  ? `Filtres (${appliedRoomFilterCount} actif${appliedRoomFilterCount > 1 ? "s" : ""})`
+                  : hasUnappliedRoomChanges
+                    ? "Filtres (non appliqués)"
+                    : "Filtres"}
               </span>
               {showRoomFilters ? (
                 <ChevronUp size={14} aria-hidden="true" />
@@ -1175,16 +1246,35 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
               </div>
             ) : null}
 
-            {!showRoomFilters && activeRoomFilterPills.length > 0 ? (
+            {!showRoomFilters && (appliedRoomFilterPills.length > 0 || hasUnappliedRoomChanges) ? (
               <div
                 className="collapsed-filters-summary"
                 data-testid="admin-rooms-collapsed-summary"
               >
-                {activeRoomFilterPills.map((label) => (
-                  <span key={label} className="filter-summary-pill">
-                    {label}
-                  </span>
-                ))}
+                {appliedRoomFilterPills.length > 0 ? (
+                  <>
+                    <span className="collapsed-filters-label">Filtres appliqués :</span>
+                    {appliedRoomFilterPills.map((label) => (
+                      <span key={`applied-room-${label}`} className="filter-summary-pill">
+                        {label}
+                      </span>
+                    ))}
+                  </>
+                ) : null}
+                {hasUnappliedRoomChanges ? (
+                  <>
+                    <span className="collapsed-filters-label">
+                      {appliedRoomFilterPills.length === 0
+                        ? "Aucun filtre appliqué · Critères saisis non appliqués :"
+                        : "Critères saisis non appliqués :"}
+                    </span>
+                    {draftRoomFilterPills.map((label) => (
+                      <span key={`draft-room-${label}`} className="filter-summary-pill-draft">
+                        {label}
+                      </span>
+                    ))}
+                  </>
+                ) : null}
               </div>
             ) : null}
 
@@ -1224,7 +1314,7 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
                   type="button"
                   className="btn btn-secondary btn-sm"
                   disabled={roomsLoading}
-                  onClick={() => void loadRooms(roomFilters)}
+                  onClick={() => void loadRooms(appliedRoomFilters)}
                   data-testid="admin-refresh-rooms-btn"
                 >
                   <RefreshCw size={14} aria-hidden="true" />
@@ -1431,9 +1521,11 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
             >
               <SlidersHorizontal size={14} aria-hidden="true" />
               <span>
-                {activeResFilterCount > 0
-                  ? `Filtres (${activeResFilterCount} actif${activeResFilterCount > 1 ? "s" : ""})`
-                  : "Filtres"}
+                {appliedResFilterCount > 0
+                  ? `Filtres (${appliedResFilterCount} actif${appliedResFilterCount > 1 ? "s" : ""})`
+                  : hasUnappliedResChanges
+                    ? "Filtres (non appliqués)"
+                    : "Filtres"}
               </span>
               {showResFilters ? (
                 <ChevronUp size={14} aria-hidden="true" />
@@ -1446,7 +1538,7 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
                 type="button"
                 className="btn btn-secondary btn-sm"
                 disabled={reservationsLoading}
-                onClick={() => void loadReservations(resFilters)}
+                onClick={() => void loadReservations(appliedResFilters)}
                 data-testid="admin-refresh-reservations-btn"
               >
                 <RefreshCw size={14} aria-hidden="true" />
@@ -1689,16 +1781,35 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
               </div>
             ) : null}
 
-            {!showResFilters && activeResFilterPills.length > 0 ? (
+            {!showResFilters && (appliedResFilterPills.length > 0 || hasUnappliedResChanges) ? (
               <div
                 className="collapsed-filters-summary"
                 data-testid="admin-res-collapsed-summary"
               >
-                {activeResFilterPills.map((label) => (
-                  <span key={label} className="filter-summary-pill">
-                    {label}
-                  </span>
-                ))}
+                {appliedResFilterPills.length > 0 ? (
+                  <>
+                    <span className="collapsed-filters-label">Filtres appliqués :</span>
+                    {appliedResFilterPills.map((label) => (
+                      <span key={`applied-res-${label}`} className="filter-summary-pill">
+                        {label}
+                      </span>
+                    ))}
+                  </>
+                ) : null}
+                {hasUnappliedResChanges ? (
+                  <>
+                    <span className="collapsed-filters-label">
+                      {appliedResFilterPills.length === 0
+                        ? "Aucun filtre appliqué · Critères saisis non appliqués :"
+                        : "Critères saisis non appliqués :"}
+                    </span>
+                    {draftResFilterPills.map((label) => (
+                      <span key={`draft-res-${label}`} className="filter-summary-pill-draft">
+                        {label}
+                      </span>
+                    ))}
+                  </>
+                ) : null}
               </div>
             ) : null}
 
@@ -1752,7 +1863,7 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
                     type="button"
                     className="btn btn-secondary btn-sm"
                     disabled={reservationsLoading}
-                    onClick={() => void loadReservations(resFilters)}
+                    onClick={() => void loadReservations(appliedResFilters)}
                     data-testid="admin-refresh-reservations-btn"
                   >
                     <RefreshCw size={14} aria-hidden="true" />

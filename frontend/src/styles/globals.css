@@ -1225,8 +1225,16 @@ textarea {
 .collapsed-filters-summary {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
   padding: 10px 16px 6px;
+}
+
+.collapsed-filters-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--sc-text-secondary);
+  width: 100%;
 }
 
 .filter-summary-pill {
@@ -1238,6 +1246,22 @@ textarea {
   background-color: var(--sc-primary-soft);
   border: 1px solid var(--sc-primary-soft-border);
   color: var(--sc-ink);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.filter-summary-pill-draft {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 4px 10px;
+  border-radius: var(--sc-radius-pill);
+  background-color: var(--sc-neutral-bg);
+  border: 1px dashed var(--sc-border-strong);
+  color: var(--sc-text-secondary);
   font-size: 12px;
   font-weight: 500;
   line-height: 1.35;
@@ -1561,6 +1585,12 @@ textarea {
 }
 
 /* ===== Responsive Breakpoints ===== */
+@media (min-width: 961px) {
+  .mobile-drawer-backdrop {
+    display: none;
+  }
+}
+
 @media (max-width: 1120px) {
   .rooms-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));

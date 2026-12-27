@@ -120,6 +120,7 @@ export function ModalDialog({
       role="presentation"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget && !closeDisabled) {
+          event.preventDefault();
           onClose();
         }
       }}

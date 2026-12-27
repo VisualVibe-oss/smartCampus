@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import AdminDashboardPage from "@/app/admin/page";
@@ -140,9 +140,21 @@ describe("Finition UI-06 — dialogues clavier, menu mobile, formulations et lis
     await user.keyboard("{Escape}");
     expect(screen.getByRole("dialog")).toBeInTheDocument();
 
-    // 4) Fin de soumission -> Escape ferme et restitue le focus au déclencheur vivant
+    // 4) Fin de soumission (ex. après erreur) -> l'utilisateur reprend la main (Escape, X, clic extérieur) et le focus revient au déclencheur vivant
     await user.click(screen.getByTestId("toggle-submitting"));
+    expect(screen.getByLabelText("Fermer la fenêtre")).not.toBeDisabled();
     await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(openTrigger);
+
+    // Clic extérieur ferme le dialogue uniquement quand closeDisabled=false
+    await user.click(openTrigger);
+    await user.click(screen.getByTestId("toggle-submitting"));
+    const backdrop = screen.getByRole("dialog").parentElement!;
+    await user.pointer({ target: backdrop, keys: "[MouseLeft]" });
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    await user.click(screen.getByTestId("toggle-submitting"));
+    await user.pointer({ target: backdrop, keys: "[MouseLeft]" });
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(document.activeElement).toBe(openTrigger);
 
@@ -151,6 +163,73 @@ describe("Finition UI-06 — dialogues clavier, menu mobile, formulations et lis
     await user.click(screen.getByTestId("confirm-and-unmount"));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(document.activeElement).toBe(document.getElementById("main-content"));
+  });
+
+  it("AppShell ferme automatiquement le tiroir mobile lors d'un redimensionnement de 960 à 961 px et ne laisse aucun focus sur un élément masqué", async () => {
+    const user = userEvent.setup();
+    mockPathname = "/";
+    let desktopMatches = false;
+    const listeners: Array<(e: MediaQueryListEvent) => void> = [];
+    const originalMatchMedia = window.matchMedia;
+
+    Object.defineProperty(window, "matchMedia", {
+      writable: true,
+      configurable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: query.includes("min-width: 961px") ? desktopMatches : false,
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: (_event: string, cb: (e: MediaQueryListEvent) => void) => {
+          if (query.includes("min-width: 961px")) {
+            listeners.push(cb);
+          }
+        },
+        removeEventListener: (_event: string, cb: (e: MediaQueryListEvent) => void) => {
+          const idx = listeners.indexOf(cb);
+          if (idx >= 0) listeners.splice(idx, 1);
+        },
+        dispatchEvent: vi.fn(),
+      })),
+    });
+
+    try {
+      const fetchMock = vi.fn<typeof fetch>(async () => jsonResponse({}, 404));
+      const client = new SmartCampusAuthClient({ protocol: "opaque", fetchImpl: fetchMock });
+
+      render(
+        <SmartCampusProvider mode="api" authClient={client} initialApiUser={STUDENT_USER}>
+          <AppShell pageTitle="Accueil">
+            <p>Contenu principal</p>
+          </AppShell>
+        </SmartCampusProvider>
+      );
+
+      const menuBtn = screen.getByRole("button", { name: "Ouvrir le menu de navigation" });
+      await user.click(menuBtn);
+      expect(screen.getByRole("dialog", { name: "Menu de navigation" })).toBeInTheDocument();
+
+      // Simule le passage de 960 px à 961 px (desktop)
+      desktopMatches = true;
+      act(() => {
+        for (const cb of [...listeners]) {
+          cb({ matches: true } as MediaQueryListEvent);
+        }
+      });
+
+      await waitFor(() => {
+        expect(screen.queryByRole("dialog", { name: "Menu de navigation" })).not.toBeInTheDocument();
+      });
+      // Le focus ne reste pas sur le bouton hamburger masqué : il est restitué à #main-content
+      expect(document.activeElement).toBe(document.getElementById("main-content"));
+    } finally {
+      Object.defineProperty(window, "matchMedia", {
+        writable: true,
+        configurable: true,
+        value: originalMatchMedia,
+      });
+    }
   });
 
   it("AppShell place le focus dans le menu mobile, piège Tab/Maj+Tab et restitue le focus au bouton menu sur Escape", async () => {
@@ -342,10 +421,24 @@ describe("Finition UI-06 — dialogues clavier, menu mobile, formulations et lis
       );
       expect(screen.getByTestId("admin-res-filter-error")).not.toHaveTextContent("[from, to)");
 
-      // Replie le panneau mobile : les filtres actifs (nom long salle) ET l'erreur restent visibles !
+      // Replie le panneau mobile : distingue explicitement critères saisis non appliqués vs filtres appliqués + affiche l'erreur !
       await user.click(screen.getByTestId("admin-res-filters-toggle"));
+      expect(screen.getByTestId("admin-res-filters-toggle")).toHaveTextContent(
+        "Filtres (non appliqués)"
+      );
+      expect(screen.getByTestId("admin-res-collapsed-summary")).toHaveTextContent(
+        "Aucun filtre appliqué · Critères saisis non appliqués"
+      );
       expect(screen.getByTestId("admin-res-collapsed-summary")).toHaveTextContent(LONG_ROOM_NAME);
       expect(screen.getByTestId("admin-res-filter-error")).toBeVisible();
+
+      // Réinitialisation depuis l'état replié : efface l'erreur ET les critères non appliqués
+      await user.click(screen.getByRole("button", { name: "Réinitialiser" }));
+      await waitFor(() => {
+        expect(screen.queryByTestId("admin-res-filter-error")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("admin-res-collapsed-summary")).not.toBeInTheDocument();
+      });
+      expect(screen.getByTestId("admin-res-filters-toggle")).toHaveTextContent("Filtres");
 
       // Révocation avec nom long : pas de hiatus « de É... »
       const card = screen.getByTestId(`admin-res-card-${RES_ID}`);

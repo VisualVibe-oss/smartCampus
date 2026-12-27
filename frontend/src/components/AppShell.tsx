@@ -83,6 +83,23 @@ export function AppShell({ pageTitle, requireAdmin = false, children }: AppShell
     const preferredClose = drawer?.querySelector<HTMLElement>('button[aria-label="Fermer le menu"]');
     (preferredClose ?? initialFocusables[0] ?? drawer)?.focus();
 
+    const desktopMedia =
+      typeof window !== "undefined" && typeof window.matchMedia === "function"
+        ? window.matchMedia("(min-width: 961px)")
+        : null;
+
+    const handleViewportChange = (event: MediaQueryListEvent) => {
+      if (event.matches) {
+        setDrawerOpen(false);
+      }
+    };
+
+    if (desktopMedia?.matches) {
+      setDrawerOpen(false);
+    } else {
+      desktopMedia?.addEventListener("change", handleViewportChange);
+    }
+
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
@@ -114,8 +131,20 @@ export function AppShell({ pageTitle, requireAdmin = false, children }: AppShell
     window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
-      if (triggerButton?.isConnected) {
-        triggerButton.focus();
+      desktopMedia?.removeEventListener("change", handleViewportChange);
+      const isDesktopNow = Boolean(
+        typeof window !== "undefined" &&
+          typeof window.matchMedia === "function" &&
+          window.matchMedia("(min-width: 961px)").matches
+      );
+      const triggerVisible =
+        Boolean(triggerButton?.isConnected) &&
+        !isDesktopNow &&
+        window.getComputedStyle(triggerButton!).display !== "none";
+      if (triggerVisible) {
+        triggerButton!.focus();
+      } else {
+        document.getElementById("main-content")?.focus();
       }
     };
   }, [drawerOpen]);
@@ -248,6 +277,7 @@ export function AppShell({ pageTitle, requireAdmin = false, children }: AppShell
             role="presentation"
             onMouseDown={(event) => {
               if (event.target === event.currentTarget) {
+                event.preventDefault();
                 setDrawerOpen(false);
               }
             }}
