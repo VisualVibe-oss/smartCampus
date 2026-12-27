@@ -6,7 +6,7 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-smartcampus}
       POSTGRES_USER: ${POSTGRES_USER:-smartcampus}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD doit etre defini et non vide}
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -27,14 +27,14 @@ services:
         BUILD_DATE: ${BUILD_DATE:-unknown}
         IMAGE_VERSION: ${SMARTCAMPUS_IMAGE_TAG:-local}
     ports:
-      - "${HOST_PORT:-8080}:8080"
+      - "${HOST_BIND_ADDRESS:-127.0.0.1}:${HOST_PORT:-8080}:8080"
     environment:
       SPRING_APPLICATION_NAME: smartcampus
       SERVER_PORT: "8080"
       SPRING_PROFILES_ACTIVE: ${SPRING_PROFILES_ACTIVE:-postgres}
       SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-smartcampus}
       SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-smartcampus}
-      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD doit etre defini et non vide}
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=128m

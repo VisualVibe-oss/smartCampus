@@ -1,0 +1,171 @@
+﻿<#
+.SYNOPSIS
+    Verifie les prerequis reels de l'agent CI (Windows ou Linux) avant l'execution du pipeline SmartCampus.
+.DESCRIPTION
+    Controle la presence et l'accessibilite effective par le compte d'execution courant de :
+    Git, JDK 21, Maven Wrapper, Docker Engine (daemon), Docker Compose et PowerShell.
+    Audite egalement a titre informatif kubectl, Terraform et la presence d'un module frontend (SC-95).
+    N'exporte ni variables d'environnement brutes ni secrets.
+#>
+param(
+    [string]$WorkspaceRoot = (Get-Location).Path,
+    [string]$OutputJson = "",
+    [switch]$SkipDockerChecks
+)
+
+$ErrorActionPreference = 'Stop'
+$failures = New-Object System.Collections.Generic.List[string]
+$checks = [ordered]@{}
+
+function Invoke-NativeCapture {
+    param(
+        [string]$FilePath,
+        [string[]]$Arguments
+    )
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & $FilePath @Arguments 2>&1
+        $code = $LASTEXITCODE
+    } catch {
+        $out = @($_.Exception.Message)
+        $code = 127
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    $text = (($out | ForEach-Object { "$_" }) -join "`n").Trim()
+    return [PSCustomObject]@{
+        ExitCode = $code
+        Output   = $text
+        FirstLine = if ($text) { ($text -split "`r?`n")[0].Trim() } else { "" }
+    }
+}
+
+function Add-CheckResult {
+    param(
+        [string]$Key,
+        [bool]$Ok,
+        [string]$Detail,
+        [bool]$Required = $true
+    )
+    $status = if ($Ok) { "PASS" } elseif ($Required) { "FAIL" } else { "INFO" }
+    Write-Output "[$status] $Key : $Detail"
+    $checks[$Key] = [ordered]@{
+        status   = $status
+        required = $Required
+        detail   = $Detail
+    }
+    if (-not $Ok -and $Required) {
+        $failures.Add("$Key ($Detail)")
+    }
+}
+
+Write-Output "=== Verification des prerequis de l'agent CI SmartCampus ==="
+
+# Identite d'execution reelle (ne jamais supposer l'environnement interactif)
+$whoami = Invoke-NativeCapture -FilePath "whoami" -Arguments @()
+$osName = if ($IsLinux) { "Linux" } elseif ($IsMacOS) { "macOS" } else { "Windows" }
+Add-CheckResult -Key "agent_identity" -Ok ($whoami.ExitCode -eq 0) -Detail "OS=$osName user=$($whoami.FirstLine)" -Required $true
+
+# PowerShell
+Add-CheckResult -Key "powershell" -Ok $true -Detail "Version=$($PSVersionTable.PSVersion.ToString()) Edition=$($PSVersionTable.PSEdition)" -Required $true
+
+# Git
+$gitRes = Invoke-NativeCapture -FilePath "git" -Arguments @("--version")
+Add-CheckResult -Key "git" -Ok ($gitRes.ExitCode -eq 0) -Detail $gitRes.FirstLine -Required $true
+
+# JDK 21 (strictement Java 21)
+$javaRes = Invoke-NativeCapture -FilePath "java" -Arguments @("-version")
+$javaOk = ($javaRes.ExitCode -eq 0) -and ($javaRes.Output -match 'version\s+"21\.')
+Add-CheckResult -Key "java_21" -Ok $javaOk -Detail $javaRes.FirstLine -Required $true
+
+# Maven Wrapper
+$mvnwDir = Join-Path $WorkspaceRoot "backend\demo"
+if ($osName -eq "Windows") {
+    $mvnwPath = Join-Path $mvnwDir "mvnw.cmd"
+    $mvnwExists = Test-Path -LiteralPath $mvnwPath
+    if ($mvnwExists) {
+        Push-Location $mvnwDir
+        try {
+            $mvnwRes = Invoke-NativeCapture -FilePath "cmd.exe" -Arguments @("/c", "mvnw.cmd", "-version")
+        } finally {
+            Pop-Location
+        }
+        $mvnwOk = ($mvnwRes.ExitCode -eq 0) -and ($mvnwRes.Output -match 'Apache Maven')
+        Add-CheckResult -Key "maven_wrapper" -Ok $mvnwOk -Detail $mvnwRes.FirstLine -Required $true
+    } else {
+        Add-CheckResult -Key "maven_wrapper" -Ok $false -Detail "Fichier introuvable: $mvnwPath" -Required $true
+    }
+} else {
+    $mvnwPath = Join-Path $mvnwDir "mvnw"
+    $mvnwExists = Test-Path -LiteralPath $mvnwPath
+    if ($mvnwExists) {
+        Push-Location $mvnwDir
+        try {
+            $mvnwRes = Invoke-NativeCapture -FilePath "sh" -Arguments @("./mvnw", "-version")
+        } finally {
+            Pop-Location
+        }
+        $mvnwOk = ($mvnwRes.ExitCode -eq 0) -and ($mvnwRes.Output -match 'Apache Maven')
+        Add-CheckResult -Key "maven_wrapper" -Ok $mvnwOk -Detail $mvnwRes.FirstLine -Required $true
+    } else {
+        Add-CheckResult -Key "maven_wrapper" -Ok $false -Detail "Fichier introuvable: $mvnwPath" -Required $true
+    }
+}
+
+# Docker Engine + droits effectifs du compte de service sur le daemon
+if ($SkipDockerChecks) {
+    Add-CheckResult -Key "docker_engine" -Ok $false -Detail "Ignore explicitement (mode PR non fiable sans acces Docker)" -Required $false
+    Add-CheckResult -Key "docker_compose" -Ok $false -Detail "Ignore explicitement (mode PR non fiable sans acces Docker)" -Required $false
+} else {
+    $dockerVer = Invoke-NativeCapture -FilePath "docker" -Arguments @("version", "--format", "client={{.Client.Version}} server={{.Server.Version}}")
+    $dockerInfo = Invoke-NativeCapture -FilePath "docker" -Arguments @("info", "--format", "os={{.OperatingSystem}} ostype={{.OSType}}")
+    $dockerOk = ($dockerVer.ExitCode -eq 0) -and ($dockerInfo.ExitCode -eq 0) -and ($dockerVer.Output -match 'server=\S+')
+    $dockerDetail = if ($dockerOk) { "$($dockerVer.FirstLine) ($($dockerInfo.FirstLine))" } else { "client/server inaccessible: $($dockerVer.FirstLine) $($dockerInfo.FirstLine)".Trim() }
+    Add-CheckResult -Key "docker_engine" -Ok $dockerOk -Detail $dockerDetail -Required $true
+
+    $composeVer = Invoke-NativeCapture -FilePath "docker" -Arguments @("compose", "version")
+    Add-CheckResult -Key "docker_compose" -Ok ($composeVer.ExitCode -eq 0) -Detail $composeVer.FirstLine -Required $true
+}
+
+# Audit informatif des capacites supplementaires (non bloquant pour CI Mission 28)
+$kubectlRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments @("version", "--client")
+$kubectlDetail = if ($kubectlRes.ExitCode -eq 0) { $kubectlRes.FirstLine } else { "absent du PATH de l'agent Jenkins" }
+Add-CheckResult -Key "kubectl_audit" -Ok ($kubectlRes.ExitCode -eq 0) -Detail $kubectlDetail -Required $false
+
+$tfRes = Invoke-NativeCapture -FilePath "terraform" -Arguments @("version")
+$tfDetail = if ($tfRes.ExitCode -eq 0) { $tfRes.FirstLine } else { "binaire natif absent du PATH de l'agent Jenkins" }
+Add-CheckResult -Key "terraform_audit" -Ok ($tfRes.ExitCode -eq 0) -Detail $tfDetail -Required $false
+
+# Verification reelle du module frontend Next.js (SC-95 — aucun succes fictif)
+$frontendMarkers = @(
+    (Join-Path $WorkspaceRoot "frontend\package.json"),
+    (Join-Path $WorkspaceRoot "package.json")
+) | Where-Object { Test-Path -LiteralPath $_ }
+
+if ($frontendMarkers.Count -gt 0) {
+    Add-CheckResult -Key "frontend_module_SC95" -Ok $true -Detail "Module detecte: $($frontendMarkers -join ', ')" -Required $false
+} else {
+    Add-CheckResult -Key "frontend_module_SC95" -Ok $false -Detail "Aucun module frontend Next.js present dans le depot (SC-95 reste ouvert, aucun succes fictif)" -Required $false
+}
+
+if (-not [string]::IsNullOrWhiteSpace($OutputJson)) {
+    $outDir = Split-Path -Parent $OutputJson
+    if ($outDir -and -not (Test-Path -LiteralPath $outDir)) {
+        New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+    }
+    $report = [ordered]@{
+        generatedAtUtc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+        passed         = ($failures.Count -eq 0)
+        failureCount   = $failures.Count
+        checks         = $checks
+    }
+    $report | ConvertTo-Json -Depth 6 | Set-Content -Path $OutputJson -Encoding UTF8
+}
+
+Write-Output "=== Bilan prerequis : $($failures.Count) echec(s) bloquant(s) ==="
+if ($failures.Count -gt 0) {
+    foreach ($f in $failures) { Write-Error "Prerequis manquant ou invalide : $f" }
+    exit 1
+}
+exit 0

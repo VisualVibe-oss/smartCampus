@@ -49,4 +49,7 @@ terraform.rc
 !*.tfvars.json.example
 
 
+# Bilans locaux CI generes lors des essais (archives uniquement dans Jenkins)
+ci-artifacts/
+
 **/photos/*
