@@ -60,6 +60,14 @@ function RoomsCatalogueContent() {
     validateRoomSearchFilters(initialFilters)
   );
 
+  const initialQueryKey = useMemo(
+    () =>
+      hasFilterErrors(validateRoomSearchFilters(initialFilters))
+        ? ""
+        : buildRoomSearchQueryParams(initialFilters).toString(),
+    [initialFilters]
+  );
+
   // État API réel (utilisé uniquement quand appMode === "api")
   const [apiRooms, setApiRooms] = useState<RoomCatalogueResponse[]>([]);
   const [loading, setLoading] = useState<boolean>(appMode === "api");
@@ -68,10 +76,17 @@ function RoomsCatalogueContent() {
   );
   const [hasLoadedOnce, setHasLoadedOnce] = useState<boolean>(false);
   const [campusHasZeroActiveRooms, setCampusHasZeroActiveRooms] = useState<boolean>(false);
+  const [displayedQueryKey, setDisplayedQueryKey] = useState<string>(initialQueryKey);
 
   const requestSeqRef = useRef<number>(0);
   const activeAbortRef = useRef<AbortController | null>(null);
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const inFlightQueryKeyRef = useRef<string | null>(null);
   const lastFetchedQueryKeyRef = useRef<string | null>(null);
+  const hasRequestedOnceRef = useRef<boolean>(false);
+  const lastSyncedUrlRef = useRef<string>(
+    searchParams.toString() ? `/rooms?${searchParams.toString()}` : "/rooms"
+  );
 
   const searchId = useId();
   const nameErrorId = useId();
@@ -80,6 +95,29 @@ function RoomsCatalogueContent() {
   const capacityErrorId = useId();
   const equipmentSelectId = useId();
   const equipmentErrorId = useId();
+
+  const clearDebounceTimer = useCallback(() => {
+    if (debounceTimerRef.current !== null) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+  }, []);
+
+  const cancelPendingSearch = useCallback(() => {
+    clearDebounceTimer();
+    requestSeqRef.current += 1;
+    activeAbortRef.current?.abort();
+    activeAbortRef.current = null;
+    inFlightQueryKeyRef.current = null;
+  }, [clearDebounceTimer]);
+
+  const syncUrlToQueryKey = useCallback((queryKey: string) => {
+    const nextUrl = queryKey ? `/rooms?${queryKey}` : "/rooms";
+    if (lastSyncedUrlRef.current !== nextUrl) {
+      lastSyncedUrlRef.current = nextUrl;
+      routerRef.current.replace(nextUrl, { scroll: false });
+    }
+  }, []);
 
   // Chargement des options d'équipements depuis GET /api/equipment (autorisé pour tous les rôles)
   useEffect(() => {
@@ -102,25 +140,38 @@ function RoomsCatalogueContent() {
       const errors = validateRoomSearchFilters(targetFilters);
       setValidationErrors(errors);
       if (hasFilterErrors(errors)) {
+        cancelPendingSearch();
         setLoading(false);
+        if (lastFetchedQueryKeyRef.current !== null) {
+          syncUrlToQueryKey(lastFetchedQueryKeyRef.current);
+        }
         return;
       }
 
       const params = buildRoomSearchQueryParams(targetFilters);
       const queryKey = params.toString();
 
-      if (!options.force && lastFetchedQueryKeyRef.current === queryKey) {
+      // Évite de dupliquer une requête identique déjà en vol
+      if (!options.force && inFlightQueryKeyRef.current === queryKey) {
         return;
       }
 
-      // Synchronise l'URL pour conserver les critères lors du retour depuis /rooms/[id]
-      const nextUrl = queryKey ? `/rooms?${queryKey}` : "/rooms";
-      routerRef.current.replace(nextUrl, { scroll: false });
+      // Déduplication : annule et invalide d'abord toute requête concurrente en attente (scénario A-B-A)
+      // avant de restituer les résultats déjà chargés et l'URL cohérente sans appel réseau superflu.
+      if (!options.force && lastFetchedQueryKeyRef.current === queryKey) {
+        cancelPendingSearch();
+        setLoading(false);
+        setApiError(null);
+        syncUrlToQueryKey(queryKey);
+        return;
+      }
 
-      activeAbortRef.current?.abort();
+      cancelPendingSearch();
+      hasRequestedOnceRef.current = true;
       const controller = new AbortController();
       activeAbortRef.current = controller;
-      const mySeq = ++requestSeqRef.current;
+      inFlightQueryKeyRef.current = queryKey;
+      const mySeq = requestSeqRef.current;
 
       setLoading(true);
       setApiError(null);
@@ -130,7 +181,11 @@ function RoomsCatalogueContent() {
         if (requestSeqRef.current !== mySeq) {
           return;
         }
+        activeAbortRef.current = null;
+        inFlightQueryKeyRef.current = null;
         lastFetchedQueryKeyRef.current = queryKey;
+        setDisplayedQueryKey(queryKey);
+        syncUrlToQueryKey(queryKey);
         setApiRooms(rooms);
         setHasLoadedOnce(true);
         if (!hasAnyActiveFilter(targetFilters)) {
@@ -142,6 +197,10 @@ function RoomsCatalogueContent() {
         if (isAbortError(error) || requestSeqRef.current !== mySeq) {
           return;
         }
+        activeAbortRef.current = null;
+        inFlightQueryKeyRef.current = null;
+        // Invalide la clé dédupliquée pour qu'un retour sur la recherche précédente recharge proprement
+        lastFetchedQueryKeyRef.current = null;
         if (error instanceof ApiBoundaryError) {
           if (error.status === 401 || error.code === "SESSION_EXPIRED") {
             return;
@@ -163,7 +222,7 @@ function RoomsCatalogueContent() {
         }
       }
     },
-    [appMode, currentUser, fetchApiRooms]
+    [appMode, currentUser, fetchApiRooms, cancelPendingSearch, syncUrlToQueryKey]
   );
 
   // Déclenche la recherche API avec anti-rebond léger sur les saisies texte
@@ -174,16 +233,57 @@ function RoomsCatalogueContent() {
     const errors = validateRoomSearchFilters(filters);
     setValidationErrors(errors);
     if (hasFilterErrors(errors)) {
-      activeAbortRef.current?.abort();
+      cancelPendingSearch();
       setLoading(false);
+      if (lastFetchedQueryKeyRef.current !== null) {
+        syncUrlToQueryKey(lastFetchedQueryKeyRef.current);
+      }
       return;
     }
-    const delayMs = lastFetchedQueryKeyRef.current === null ? 0 : 220;
-    const timer = setTimeout(() => {
+
+    const queryKey = buildRoomSearchQueryParams(filters).toString();
+
+    // Si une requête en cours correspond à d'autres filtres, l'invalider immédiatement
+    // pour empêcher toute réponse tardive pendant la fenêtre d'anti-rebond.
+    if (inFlightQueryKeyRef.current !== null && inFlightQueryKeyRef.current !== queryKey) {
+      cancelPendingSearch();
+      setLoading(false);
+    }
+
+    // Retour sur les filtres déjà chargés (ex. A-B-A) : rétablit l'état et l'URL sans appel inutile
+    if (lastFetchedQueryKeyRef.current === queryKey) {
+      clearDebounceTimer();
+      setLoading(false);
+      setApiError(null);
+      syncUrlToQueryKey(queryKey);
+      return;
+    }
+
+    // Requête identique déjà en cours (ex. après soumission manuelle ou réinitialisation)
+    if (inFlightQueryKeyRef.current === queryKey) {
+      clearDebounceTimer();
+      return;
+    }
+
+    clearDebounceTimer();
+    const delayMs = !hasRequestedOnceRef.current ? 0 : 220;
+    debounceTimerRef.current = setTimeout(() => {
+      debounceTimerRef.current = null;
       void executeApiSearch(filters);
     }, delayMs);
-    return () => clearTimeout(timer);
-  }, [appMode, currentUser, filters, executeApiSearch]);
+
+    return () => {
+      clearDebounceTimer();
+    };
+  }, [
+    appMode,
+    currentUser,
+    filters,
+    executeApiSearch,
+    cancelPendingSearch,
+    clearDebounceTimer,
+    syncUrlToQueryKey,
+  ]);
 
   // Charge les options de bâtiments si l'arrivée sur /rooms comporte déjà un filtre building
   useEffect(() => {
@@ -204,9 +304,9 @@ function RoomsCatalogueContent() {
 
   useEffect(() => {
     return () => {
-      activeAbortRef.current?.abort();
+      cancelPendingSearch();
     };
-  }, []);
+  }, [cancelPendingSearch]);
 
   // Mode démo : filtrage client local identique à UI-01
   const demoBuildings = useMemo(() => {
@@ -269,7 +369,6 @@ function RoomsCatalogueContent() {
     setFilters(EMPTY_ROOM_FILTERS);
     setValidationErrors({});
     if (appMode === "api") {
-      lastFetchedQueryKeyRef.current = null;
       void executeApiSearch(EMPTY_ROOM_FILTERS, { force: true });
     }
   };
@@ -281,9 +380,11 @@ function RoomsCatalogueContent() {
     }
   };
 
+  const linkQueryString = appMode === "api" ? displayedQueryKey : currentQueryString;
+
   const buildRoomHref = (roomId: string) =>
-    currentQueryString
-      ? `/rooms/${encodeURIComponent(roomId)}?from=${encodeURIComponent(currentQueryString)}`
+    linkQueryString
+      ? `/rooms/${encodeURIComponent(roomId)}?from=${encodeURIComponent(linkQueryString)}`
       : `/rooms/${encodeURIComponent(roomId)}`;
 
   return (

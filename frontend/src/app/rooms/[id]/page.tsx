@@ -90,6 +90,7 @@ function RoomDetailContent({ id }: { id: string }) {
   const [availabilityError, setAvailabilityError] = useState<string | null>(null);
 
   const detailSeqRef = useRef<number>(0);
+  const detailAbortRef = useRef<AbortController | null>(null);
   const availabilitySeqRef = useRef<number>(0);
   const availabilityAbortRef = useRef<AbortController | null>(null);
 
@@ -97,12 +98,26 @@ function RoomDetailContent({ id }: { id: string }) {
   const timeInputId = useId();
   const tzSelectId = useId();
 
+  const cancelPendingDetail = useCallback(() => {
+    detailSeqRef.current += 1;
+    detailAbortRef.current?.abort();
+    detailAbortRef.current = null;
+  }, []);
+
+  const cancelPendingAvailability = useCallback(() => {
+    availabilitySeqRef.current += 1;
+    availabilityAbortRef.current?.abort();
+    availabilityAbortRef.current = null;
+  }, []);
+
   const loadRoomDetail = useCallback(async () => {
     if (appMode !== "api" || !currentUser) {
       return;
     }
-    const mySeq = ++detailSeqRef.current;
+    cancelPendingDetail();
+    const mySeq = detailSeqRef.current;
     const controller = new AbortController();
+    detailAbortRef.current = controller;
 
     setRoomLoading(true);
     setRoomError(null);
@@ -115,11 +130,13 @@ function RoomDetailContent({ id }: { id: string }) {
       if (detailSeqRef.current !== mySeq) {
         return;
       }
+      detailAbortRef.current = null;
       setApiRoom(detail);
     } catch (error) {
       if (isAbortError(error) || detailSeqRef.current !== mySeq) {
         return;
       }
+      detailAbortRef.current = null;
       if (error instanceof ApiBoundaryError) {
         if (error.status === 401 || error.code === "SESSION_EXPIRED") {
           return;
@@ -144,29 +161,32 @@ function RoomDetailContent({ id }: { id: string }) {
         setRoomLoading(false);
       }
     }
-  }, [appMode, currentUser, fetchApiRoomDetail, id]);
+  }, [appMode, currentUser, fetchApiRoomDetail, id, cancelPendingDetail]);
 
   useEffect(() => {
     if (appMode !== "api" || !currentUser) {
       return;
     }
     void loadRoomDetail();
-  }, [appMode, currentUser, loadRoomDetail]);
+    return () => {
+      cancelPendingDetail();
+    };
+  }, [appMode, currentUser, loadRoomDetail, cancelPendingDetail]);
 
   // Efface immédiatement l'ancien résultat de disponibilité si la salle, la date, l'heure ou le fuseau change
   useEffect(() => {
-    availabilityAbortRef.current?.abort();
-    availabilitySeqRef.current += 1;
+    cancelPendingAvailability();
     setApiAvailability(null);
     setAvailabilityError(null);
     setAvailabilityLoading(false);
-  }, [id, dateValue, timeValue, timezoneOffset]);
+  }, [id, dateValue, timeValue, timezoneOffset, cancelPendingAvailability]);
 
   useEffect(() => {
     return () => {
-      availabilityAbortRef.current?.abort();
+      cancelPendingDetail();
+      cancelPendingAvailability();
     };
-  }, []);
+  }, [cancelPendingDetail, cancelPendingAvailability]);
 
   const room = appMode === "api" ? apiRoom : getRoomById(id) ?? null;
 
@@ -196,15 +216,17 @@ function RoomDetailContent({ id }: { id: string }) {
       checkNow
     );
     if (error || !iso) {
+      cancelPendingAvailability();
+      setAvailabilityLoading(false);
       setApiAvailability(null);
       setAvailabilityError(error ?? "Date de début invalide.");
       return;
     }
 
-    availabilityAbortRef.current?.abort();
+    cancelPendingAvailability();
     const controller = new AbortController();
     availabilityAbortRef.current = controller;
-    const mySeq = ++availabilitySeqRef.current;
+    const mySeq = availabilitySeqRef.current;
 
     setAvailabilityLoading(true);
     setAvailabilityError(null);
@@ -215,11 +237,13 @@ function RoomDetailContent({ id }: { id: string }) {
       if (availabilitySeqRef.current !== mySeq) {
         return;
       }
+      availabilityAbortRef.current = null;
       setApiAvailability(result);
     } catch (err) {
       if (isAbortError(err) || availabilitySeqRef.current !== mySeq) {
         return;
       }
+      availabilityAbortRef.current = null;
       if (err instanceof ApiBoundaryError) {
         if (err.status === 401 || err.code === "SESSION_EXPIRED") {
           return;
