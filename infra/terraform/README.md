@@ -1,5 +1,8 @@
 # Infrastructure Terraform — SmartCampus (`infra/terraform`)
 
+> **Note d'architecture (`SC-50`)** : ce répertoire racine historique (`infra/terraform/`) héberge le laboratoire Docker Nginx de démonstration (`kreuzwerker/docker`), conservé intact avec son état local indépendant.
+> L'infrastructure Terraform opérationnelle intégrée au projet SmartCampus Kubernetes (namespace `smartcampus-test`, PVC PostgreSQL `postgres-data`, intégration Kustomize et validation Jenkins) se trouve dans la nouvelle racine indépendante : **[`infra/terraform/environments/smartcampus-k8s/`](./environments/smartcampus-k8s/README.md)**.
+
 ## 1. Objectif de l'infrastructure
 
 Ce répertoire définit l'infrastructure locale Docker de démonstration SmartCampus en Infrastructure as Code (IaC) avec Terraform. Il permet de provisionner de manière reproductible les conteneurs web de laboratoire sans dépendre d'un abonnement cloud ni de ressources externes payantes.
