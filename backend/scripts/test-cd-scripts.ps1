@@ -377,6 +377,25 @@ if ($joined -match '\bauth\s+can-i\b') {
     if ($key -in $allowedExact) {
         # Verifier que les ressources namespaced ont bien -n smartcampus-test (ou labo simule)
         if ($key -in @("get namespaces/smartcampus-test", "get nodes", "list nodes") -or -not [string]::IsNullOrWhiteSpace($nsArg)) {
+            # Utiliser deux descripteurs natifs. Seule la requete cluster autorisee est modulee.
+            if ($key -eq "get namespaces/smartcampus-test") {
+                $warning = "Warning: resource 'namespaces' is not namespace scoped"
+                switch ($env:MOCK_CAN_I) {
+                    "warning-before" { [Console]::Error.WriteLine($warning) }
+                    "warning-after"  { [Console]::Out.WriteLine("yes"); [Console]::Error.WriteLine($warning); exit 0 }
+                    "no"             { Write-Output "no"; exit 0 }
+                    "empty"          { exit 0 }
+                    "yes-stderr"     { [Console]::Error.WriteLine("yes"); exit 0 }
+                    "conflict"       { Write-Output "no"; Write-Output "yes"; exit 0 }
+                    "extra"          { Write-Output "yes"; Write-Output "unexpected"; exit 0 }
+                    "nonzero"        { Write-Output "yes"; exit 2 }
+                    "unauthorized"   { [Console]::Error.WriteLine("Error from server (Unauthorized): private-marker"); exit 1 }
+                    "forbidden"      { [Console]::Error.WriteLine("Error from server (Forbidden): private-marker"); exit 1 }
+                    "timeout"        { [Console]::Error.WriteLine("context deadline exceeded: private-marker"); exit 1 }
+                    "unreachable"    { [Console]::Error.WriteLine("Unable to connect to the server: private-marker"); exit 1 }
+                    "mixed"          { [Console]::Error.WriteLine("no"); Write-Output "yes"; exit 0 }
+                }
+            }
             Write-Output "yes"
             exit 0
         }
@@ -884,6 +903,71 @@ try {
 
     Write-Output "=== D. Refus de deploiement & RBAC aligne (preuve de 0 ecriture cluster) ==="
 
+    # Verifier les flux sur le vrai processus de doublure, sans rejouer tout le plan pour chaque cas.
+    # Charger uniquement les deux fonctions testees, jamais le corps du script de deploiement.
+    & {
+        $parseErrors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($deployScript, [ref]$null, [ref]$parseErrors)
+        if ($parseErrors.Count) { throw "Syntaxe du script CD invalide" }
+        foreach ($name in @("Get-KubectlErrorCategory", "Invoke-KubectlCanI")) {
+            $fn = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $false)
+            Set-Item -Path "Function:local:$name" -Value $fn.Body.GetScriptBlock()
+        }
+
+        $savedPath = $env:PATH
+        $savedCase = $env:MOCK_CAN_I
+        try {
+            # Reproduire un autre kubectl plus loin dans le PATH, meme sur un agent sans Kubernetes.
+            $otherBin = Join-Path $tempRoot "second-bin"
+            New-Item -ItemType Directory -Path $otherBin -Force | Out-Null
+            $otherShim = Join-Path $otherBin (Split-Path -Leaf $kShim)
+            if ($IsLinux -or $IsMacOS) {
+                Set-Content -LiteralPath $otherShim -Value "#!/bin/sh`nexit 91" -Encoding ASCII
+                & chmod +x $otherShim
+            } else {
+                Set-Content -LiteralPath $otherShim -Value "@exit /b 91" -Encoding ASCII
+            }
+            $env:PATH = @($mockBin, $otherBin, $savedPath) -join [IO.Path]::PathSeparator
+            $candidates = @(Get-Command kubectl -CommandType Application -All -ErrorAction Stop)
+            if ($candidates[0].Source -ne $kShim) { throw "Doublure kubectl absente ou non prioritaire" }
+            Assert-CdCase "CD-CanI-Path Premiere doublure prioritaire" ($candidates.Source -contains $otherShim) "candidates=$($candidates.Count)"
+            $query = @("--context", "docker-desktop", "auth", "can-i", "get", "namespaces/smartcampus-test", "--request-timeout=15s")
+            # Scenario, decision, code du processus et categorie attendue.
+            $cases = @(
+                @("yes",            $true,  0, "Allowed"),
+                @("warning-before", $true,  0, "Allowed"),
+                @("warning-after",  $true,  0, "Allowed"),
+                @("no",             $false, 0, "Denied"),
+                @("empty",          $false, 0, "OtherError"),
+                @("yes-stderr",     $false, 0, "OtherError"),
+                @("conflict",       $false, 0, "OtherError"),
+                @("extra",          $false, 0, "OtherError"),
+                @("mixed",          $false, 0, "OtherError"),
+                @("nonzero",        $false, 2, "OtherError"),
+                @("unauthorized",   $false, 1, "Forbidden"),
+                @("forbidden",      $false, 1, "Forbidden"),
+                @("timeout",        $false, 1, "Timeout"),
+                @("unreachable",    $false, 1, "ClusterUnreachable")
+            )
+            foreach ($case in $cases) {
+                $env:MOCK_CAN_I = $case[0]
+                $result = Invoke-KubectlCanI -Arguments $query
+                $ok = $result.Allowed -eq $case[1] -and $result.ExitCode -eq $case[2] -and $result.Category -eq $case[3] -and
+                      ($result | ConvertTo-Json) -notmatch 'private-marker'
+                Assert-CdCase "CD-CanI-$($case[0])" $ok "exit=$($result.ExitCode) category=$($result.Category)"
+            }
+            $env:MOCK_CAN_I = $null
+            foreach ($denied in @("get namespaces/default", "patch deployments.apps/postgres", "create pods", "list secrets")) {
+                $argsDeny = @("--context", "docker-desktop", "-n", "smartcampus-test", "auth", "can-i") + $denied.Split(' ') + "--request-timeout=15s"
+                $result = Invoke-KubectlCanI -Arguments $argsDeny
+                Assert-CdCase "CD-CanI-Refus $denied" (-not $result.Allowed -and $result.ExitCode -eq 1 -and $result.Category -eq "Denied") "exit=$($result.ExitCode)"
+            }
+        } finally {
+            $env:PATH = $savedPath
+            $env:MOCK_CAN_I = $savedCase
+        }
+    }
+
     $badCtxContract = Join-Path $tempRoot "bad-ctx.contract.json"
     @{ namespace_name = "smartcampus-test"; postgres_pvc_name = "postgres-data"; storage_class_name = "hostpath"; environment = "test"; kubernetes_context = "minikube" } | ConvertTo-Json | Set-Content $badCtxContract -Encoding UTF8
     $kLogR1 = Join-Path $tempRoot "k-r1.log"
@@ -948,7 +1032,7 @@ try {
     $prevRel1 = Join-Path $tempRoot "prev-rel-1.json"
     $planOut  = Join-Path $tempRoot "plan-1.json"
     $dPlan = Invoke-PsIsolated -ScriptPath $deployScript -UseMockBin $true -EnvOverrides @{
-        MOCK_K_LOG = $kLogPlan; MOCK_K_STATE = $clusterStateFile
+        MOCK_K_LOG = $kLogPlan; MOCK_K_STATE = $clusterStateFile; MOCK_CAN_I = "warning-before"
         MOCK_RENDER_IMAGE = $imgV1; MOCK_RENDER_NS = "smartcampus-test"; MOCK_RENDER_SHA = $shaV1; MOCK_RENDER_BUILD = "3"; MOCK_RENDER_DIGEST = $digV1; MOCK_RENDER_OP = "op-v1"
     } -Arguments @(
         "-ContractPath", $realContract, "-DeployImageRef", $imgV1, "-ExpectedPodDigest", $digV1, "-GitCommitSha", $shaV1, "-SourceCiBuildNumber", "3",
@@ -964,6 +1048,11 @@ try {
     $hasWrongExecCanI  = ($planLogTxt -match 'auth can-i create pods/exec')
     $hasCreatePods     = ($planLogTxt -match 'auth can-i create pods\s+--request-timeout')
     Assert-CdCase "CD-30B-RBAC-1 Commandes can-i exactes (pvc/postgres-data, pods --subresource=exec, 0 generique, 0 create pods)" ($hasNamedPvcCanI -and (-not $hasGenericPvcCanI) -and $hasSubresExecCanI -and (-not $hasWrongExecCanI) -and (-not $hasCreatePods)) "namedPvc=$hasNamedPvcCanI subExec=$hasSubresExecCanI wrongExec=$hasWrongExecCanI"
+
+    $canIRequests = @($planLogTxt -split "`r?`n" | Where-Object { $_ -match '\bauth can-i\b' })
+    $distinct = @($canIRequests | Select-Object -Unique)
+    $invalid = @($canIRequests | Where-Object { $_ -notmatch '--context docker-desktop\b' -or $_ -notmatch '--request-timeout=15s\b' })
+    Assert-CdCase "CD-CanI-Plan 14 droits distincts, avertissement sur stderr" ($distinct.Count -eq 14 -and $canIRequests.Count -eq 14 -and $invalid.Count -eq 0) "queries=$($canIRequests.Count)"
 
     # 30B RBAC-2 : -SkipFlywayCheck ne demande pas pods/exec, marque UNVERIFIED_SKIPPED (jamais masque en succes)
     $kLogSkipFw = Join-Path $tempRoot "k-skipfw.log"
@@ -1110,7 +1199,7 @@ try {
                     if ($created -and -not $cancelled) { $status = 409; $bodyOut = '{"error":"conflict"}' }
                     else {
                         $created = $true; $cancelled = $false
-                        $dtS = [DateTimeOffset]::Parse([string]$inJson.startAt)
+                        $dtS = [DateTimeOffset]$inJson.startAt
                         $savedStart = $dtS.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
                         $savedEnd   = $dtS.AddHours(168).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
                         $status = 201
@@ -1358,6 +1447,19 @@ try {
                  ($deployActive -notmatch 'AllowInitialSecretCreation') -and
                  ($imgActive -notmatch '& docker build' -and $imgActive -notmatch '"build"')
     Assert-CdCase "CD-Hygiene-1 Syntaxe PS5.1 (10 scripts), DRY_RUN_ONLY=true defaut, 0 cluster-admin, input+timeout, 0 docker build" $hygieneOk "syntaxErrs=$($syntaxErrors.Count)"
+
+    # XStream lit les choix Jenkins comme une liste de chaines, sans tableau Java imbrique.
+    # Le lecteur XML .NET accepte XML 1.0 uniquement. Ignorer la declaration XML 1.1 de Jenkins.
+    $jobTemplate = [xml]($jobXmlText -replace '^<\?xml[^>]*\?>', '')
+    $definitions = $jobTemplate.SelectSingleNode('/flow-definition/properties/hudson.model.ParametersDefinitionProperty/parameterDefinitions')
+    $choicesOk = $definitions.ChildNodes.Count -eq 9
+    foreach ($choice in @('TARGET_ENV', 'DELIVERY_MODE')) {
+        $options = $definitions.SelectSingleNode("hudson.model.ChoiceParameterDefinition[name='$choice']/choices")
+        $expected = if ($choice -eq 'TARGET_ENV') { 'smartcampus-test' } else { 'local-docker-desktop,registry' }
+        $choicesOk = $choicesOk -and $null -ne $options -and -not $options.HasAttributes -and
+                     $options.SelectNodes('*[not(self::string)]').Count -eq 0 -and ($options.string -join ',') -ceq $expected
+    }
+    Assert-CdCase "CD-XML-Choices Listes Jenkins exactes et sans classe Java interne" $choicesOk "parameters=$($definitions.ChildNodes.Count)"
 
     # Non-regression RBAC Kubernetes : roleRef.apiGroup = rbac.authorization.k8s.io (sans /v1) et apiVersion conserve /v1
     $rbacDocs = @($rbacActive -split '(?m)^---\s*$' | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
