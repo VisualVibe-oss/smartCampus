@@ -22,6 +22,7 @@ param(
     [string]$PostgresPvcName = "",
     [string]$KubernetesContext = "",
     [switch]$RenderOnly,
+    [switch]$AllowInitialSecretCreation,
     [string]$OutputYamlPath = "",
     [int]$PostgresRolloutTimeoutSeconds = 180,
     [int]$BackendRolloutTimeoutSeconds = 240
@@ -40,6 +41,70 @@ function Resolve-TerraformBinary {
         if ($cmd) { return $cmd.Source }
     }
     throw "Binaire 'terraform' introuvable dans le PATH."
+}
+
+function Invoke-NativeCapture {
+    param(
+        [string]$FilePath,
+        [string[]]$Arguments
+    )
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & $FilePath @Arguments 2>&1
+        $code = $LASTEXITCODE
+    } catch {
+        $out = @($_.Exception.Message)
+        $code = 127
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    $text = (($out | ForEach-Object { "$_" }) -join "`n").Trim()
+    return [PSCustomObject]@{
+        ExitCode = $code
+        Output   = $text
+    }
+}
+
+function Get-KubectlErrorCategory {
+    param([string]$OutputText)
+    if ([string]::IsNullOrWhiteSpace($OutputText)) {
+        return "OtherError"
+    }
+    if ($OutputText -match '(?i)NotFound|not found') {
+        return "NotFound"
+    }
+    if ($OutputText -match '(?i)AlreadyExists|already exists') {
+        return "AlreadyExists"
+    }
+    if ($OutputText -match '(?i)Forbidden|is forbidden|Unauthorized|cannot get resource') {
+        return "Forbidden"
+    }
+    if ($OutputText -match '(?i)timed out|timeout|context deadline exceeded|i/o timeout') {
+        return "Timeout"
+    }
+    if ($OutputText -match '(?i)connection refused|was refused|Unable to connect to the server|no such host|dial tcp|x509:|TLS handshake|EOF') {
+        return "ClusterUnreachable"
+    }
+    return "OtherError"
+}
+
+function New-PrivateTempDirectory {
+    $dirPath = Join-Path ([System.IO.Path]::GetTempPath()) ("sc-k8s-secret-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $dirPath -Force | Out-Null
+    if ($IsLinux -or $IsMacOS) {
+        Invoke-NativeOutputChecked -FilePath "chmod" -Arguments @("700", $dirPath) -Description "chmod 700" | Out-Null
+    } else {
+        $acl = Get-Acl -LiteralPath $dirPath
+        $acl.SetAccessRuleProtection($true, $false)
+        $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            $currentUser, "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow"
+        )
+        $acl.SetAccessRule($rule)
+        Set-Acl -LiteralPath $dirPath -AclObject $acl
+    }
+    return $dirPath
 }
 
 function Invoke-NativeOutputChecked {
@@ -228,37 +293,101 @@ if ($pvcPhase -ne "Bound") {
 }
 Write-Output "[PASS] Infrastructure Terraform prete : namespace=$Namespace (Active), pvc=$PostgresPvcName (Bound)"
 
-# 9. Creer le Secret PostgreSQL propre au laboratoire s'il n'existe pas (sans jamais l'afficher)
-$prevPref = $ErrorActionPreference
-$ErrorActionPreference = 'Continue'
-& kubectl --context $KubernetesContext -n $Namespace get secret smartcampus-db-secret *> $null
-$secretExists = ($LASTEXITCODE -eq 0)
-$ErrorActionPreference = $prevPref
+# 9. Verification securisee du Secret PostgreSQL (jamais de creation aveugle sur erreur ou base existante)
+$secretCheck = Invoke-NativeCapture -FilePath "kubectl" -Arguments @(
+    "--context", $KubernetesContext, "-n", $Namespace,
+    "get", "secret", "smartcampus-db-secret",
+    "--request-timeout=15s", "-o", "name"
+)
 
-if ($secretExists) {
-    Write-Output "[PASS] Secret 'smartcampus-db-secret' deja present dans '$Namespace' (conserve sans rotation destructive)."
+if ($secretCheck.ExitCode -eq 0) {
+    Write-Output "[PASS] Secret 'smartcampus-db-secret' deja present dans '$Namespace' (conserve integralement sans modification ni affichage)."
 } else {
-    $tmpSecretFile = Join-Path ([System.IO.Path]::GetTempPath()) ("sc-k8s-secret-" + [Guid]::NewGuid().ToString("N") + ".env")
-    try {
-        $generatedPw = New-RandomPassword -ByteLength 24
-        # Ecrire le fichier temporaire sans BOM, ACL restreintes, puis supprimer dans finally
-        [System.IO.File]::WriteAllText($tmpSecretFile, "SPRING_DATASOURCE_PASSWORD=$generatedPw`n", (New-Object System.Text.UTF8Encoding($false)))
-        Set-PrivateFileAcl -Path $tmpSecretFile
-        $secretYaml = Invoke-NativeOutputChecked -FilePath "kubectl" -Arguments @(
-            "--context", $KubernetesContext, "-n", $Namespace,
-            "create", "secret", "generic", "smartcampus-db-secret",
-            "--from-env-file=$tmpSecretFile",
-            "--dry-run=client", "-o", "yaml"
-        ) -Description "kubectl create secret dry-run"
-        $secretYaml | & kubectl --context $KubernetesContext -n $Namespace apply -f - | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "Echec de creation du secret Kubernetes smartcampus-db-secret (exit=$LASTEXITCODE)"
+    $secretErrCat = Get-KubectlErrorCategory -OutputText $secretCheck.Output
+    switch ($secretErrCat) {
+        "Forbidden" {
+            throw "ERREUR RBAC (Forbidden) : acces refuse lors de la lecture du Secret 'smartcampus-db-secret' dans '$Namespace' : $($secretCheck.Output)"
         }
-        Write-Output "[PASS] Secret 'smartcampus-db-secret' cree de maniere securisee dans '$Namespace' (valeur non affichee)."
-    } finally {
-        $generatedPw = $null
-        if (Test-Path -LiteralPath $tmpSecretFile) {
-            Remove-Item -LiteralPath $tmpSecretFile -Force -ErrorAction SilentlyContinue
+        "Timeout" {
+            throw "ERREUR TIMEOUT : delai depasse lors de la lecture du Secret 'smartcampus-db-secret' dans '$Namespace' : $($secretCheck.Output)"
+        }
+        "ClusterUnreachable" {
+            throw "ERREUR CLUSTER INACCESSIBLE : impossible de joindre le cluster '$KubernetesContext' lors de la lecture du Secret 'smartcampus-db-secret' : $($secretCheck.Output)"
+        }
+        "NotFound" {
+            # Absence reellement confirmee par l'API Kubernetes : verifier si l'infrastructure est deja initialisee
+            $pgDeployCheck = Invoke-NativeCapture -FilePath "kubectl" -Arguments @(
+                "--context", $KubernetesContext, "-n", $Namespace,
+                "get", "deployment", "postgres",
+                "--request-timeout=15s", "-o", "name"
+            )
+            $pgDeployExists = $false
+            if ($pgDeployCheck.ExitCode -eq 0) {
+                $pgDeployExists = $true
+            } else {
+                $depCat = Get-KubectlErrorCategory -OutputText $pgDeployCheck.Output
+                if ($depCat -ne "NotFound") {
+                    throw "ERREUR VERIFICATION INFRASTRUCTURE ($depCat) : impossible de verifier si deployment/postgres existe dans '$Namespace' : $($pgDeployCheck.Output)"
+                }
+            }
+
+            $pgPodsCheck = Invoke-NativeCapture -FilePath "kubectl" -Arguments @(
+                "--context", $KubernetesContext, "-n", $Namespace,
+                "get", "pods", "-l", "app=postgres",
+                "--request-timeout=15s", "-o", "name"
+            )
+            if ($pgPodsCheck.ExitCode -ne 0) {
+                $podCat = Get-KubectlErrorCategory -OutputText $pgPodsCheck.Output
+                throw "ERREUR VERIFICATION INFRASTRUCTURE ($podCat) : impossible de verifier les pods postgres dans '$Namespace' : $($pgPodsCheck.Output)"
+            }
+            $pgPodsExist = -not [string]::IsNullOrWhiteSpace($pgPodsCheck.Output)
+
+            if ($pgDeployExists -or $pgPodsExist) {
+                throw "SECURITE : Secret 'smartcampus-db-secret' absent dans '$Namespace' alors qu'une infrastructure PostgreSQL existe deja (deployment/postgres ou pod(s) postgres detectes). Creation automatique REFUSEE pour eviter toute desynchronisation avec les donnees existantes sur le PVC '$PostgresPvcName'. Recuperez le Secret depuis votre coffre-fort/sauvegarde ou suivez la procedure de rotation dans docs/k8s/README.md."
+            }
+
+            if (-not $AllowInitialSecretCreation) {
+                throw "SECURITE : Secret 'smartcampus-db-secret' absent dans '$Namespace'. Par defaut, la generation automatique d'un nouveau mot de passe est refusee afin de proteger une eventuelle base PostgreSQL deja initialisee sur le PVC '$PostgresPvcName'. Pour un nouveau laboratoire strictement vide, relancez explicitement avec -AllowInitialSecretCreation. Si le Secret d'une base existante est perdu, restaurez-le depuis votre coffre-fort (voir docs/k8s/README.md)."
+            }
+
+            # Mode explicite de premiere initialisation sur laboratoire vide : creation atomique sans ecrasement
+            $tmpSecretDir = New-PrivateTempDirectory
+            $tmpSecretFile = Join-Path $tmpSecretDir "secret.env"
+            $generatedPw = $null
+            try {
+                $generatedPw = New-RandomPassword -ByteLength 24
+                [System.IO.File]::WriteAllText($tmpSecretFile, "SPRING_DATASOURCE_PASSWORD=$generatedPw`n", (New-Object System.Text.UTF8Encoding($false)))
+                Set-PrivateFileAcl -Path $tmpSecretFile
+
+                $createRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments @(
+                    "--context", $KubernetesContext, "-n", $Namespace,
+                    "create", "secret", "generic", "smartcampus-db-secret",
+                    "--from-env-file=$tmpSecretFile",
+                    "--request-timeout=15s"
+                )
+                if ($createRes.ExitCode -eq 0) {
+                    Write-Output "[PASS] Secret 'smartcampus-db-secret' cree de maniere atomique et securisee dans '$Namespace' (premiere initialisation, valeur non affichee)."
+                } else {
+                    $createCat = Get-KubectlErrorCategory -OutputText $createRes.Output
+                    if ($createCat -eq "AlreadyExists") {
+                        Write-Output "[WARN] Creation concurrente detectee : le Secret 'smartcampus-db-secret' existe deja dans '$Namespace' et est conserve integralement sans ecrasement."
+                    } else {
+                        throw "ERREUR CREATION SECRET ($createCat) : echec de creation de 'smartcampus-db-secret' dans '$Namespace' (exit=$($createRes.ExitCode)) : $($createRes.Output)"
+                    }
+                }
+            } finally {
+                $generatedPw = $null
+                if (Test-Path -LiteralPath $tmpSecretFile) {
+                    try { [System.IO.File]::WriteAllText($tmpSecretFile, "", (New-Object System.Text.UTF8Encoding($false))) } catch {}
+                    Remove-Item -LiteralPath $tmpSecretFile -Force -ErrorAction SilentlyContinue
+                }
+                if (Test-Path -LiteralPath $tmpSecretDir) {
+                    Remove-Item -LiteralPath $tmpSecretDir -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+        default {
+            throw "ERREUR KUBECTL ($secretErrCat) : echec inattendu lors de la lecture du Secret 'smartcampus-db-secret' dans '$Namespace' (exit=$($secretCheck.ExitCode)) : $($secretCheck.Output)"
         }
     }
 }

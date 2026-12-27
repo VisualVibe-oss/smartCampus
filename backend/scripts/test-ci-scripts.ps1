@@ -337,6 +337,23 @@ exit /b 0
     $t4 = Invoke-TfValidateIsolated -TargetTfDir $tfWithState
     Assert-TestCase "TF-4 Presence de terraform.tfstate refusee" ($t4.ExitCode -ne 0 -and $t4.Output -match 'terraform\.tfstate') "exit=$($t4.ExitCode)"
 
+    Write-Output "=== D. Tests securite Secret PostgreSQL et garde-fous Terraform destroy (test-deploy-terraform-lab.ps1) ==="
+    $deployTestScript = Join-Path $ScriptsDir "test-deploy-terraform-lab.ps1"
+    if (-not (Test-Path -LiteralPath $deployTestScript)) {
+        Assert-TestCase "M29B Suite test-deploy-terraform-lab.ps1" $false "script introuvable: $deployTestScript"
+    } else {
+        $prevPref = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $m29bOut = & $pwshExeTf -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $deployTestScript -WorkspaceRoot $repoRoot 2>&1
+            $m29bCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevPref
+        }
+        $m29bOut | ForEach-Object { Write-Output "$_" }
+        Assert-TestCase "M29B Suite complete gestion Secret + garde-fous destroy (10/10)" ($m29bCode -eq 0) "exit=$m29bCode"
+    }
+
     Write-Output "=== Bilan tests automatises CI : $passed PASS, $failed FAIL ==="
     if ($failed -gt 0) {
         foreach ($f in $failures) { Write-Error "Echec test CI : $f" }
