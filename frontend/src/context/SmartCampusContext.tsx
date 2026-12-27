@@ -62,6 +62,9 @@ export interface SmartCampusContextValue {
   publicRooms: RoomCatalogueResponse[];
   adminRooms: RoomResponse[];
   myReservations: ReservationResponse[];
+  myReservationsLoaded: boolean;
+  myReservationsLoading: boolean;
+  myReservationsError: { kind: "error" | "forbidden"; message: string } | null;
   adminReservations: AdminReservationResponse[];
   loginWithCredentials: (email: string, password: string) => Promise<UserResponse>;
   loginAsDemoProfile: (profileKey: DemoProfileKey) => Promise<UserResponse>;
@@ -78,6 +81,16 @@ export interface SmartCampusContextValue {
     startAtIso: string,
     signal?: AbortSignal
   ) => Promise<RoomAvailabilityResponse>;
+  fetchApiMyReservations: (
+    signal?: AbortSignal,
+    options?: { silentOnError?: boolean }
+  ) => Promise<ReservationResponse[]>;
+  createApiReservation: (
+    roomId: string,
+    startAtIso: string,
+    signal?: AbortSignal
+  ) => Promise<ReservationResponse>;
+  cancelApiReservation: (id: string, signal?: AbortSignal) => Promise<ReservationResponse>;
   logout: () => Promise<void>;
   clearSessionExpiredNotice: () => void;
   getRoomById: (id: string) => RoomResponse | undefined;
@@ -182,9 +195,18 @@ export function SmartCampusProvider({
   // Cache de session (en mémoire uniquement, purgé sur déconnexion / expiration)
   const [apiEquipments, setApiEquipments] = useState<EquipmentSummary[]>([]);
   const [knownApiBuildings, setKnownApiBuildings] = useState<string[]>([]);
+  const [apiMyReservations, setApiMyReservations] = useState<ReservationResponse[]>([]);
+  const [apiMyReservationsLoaded, setApiMyReservationsLoaded] = useState<boolean>(false);
+  const [apiMyReservationsLoading, setApiMyReservationsLoading] = useState<boolean>(false);
+  const [apiMyReservationsError, setApiMyReservationsError] = useState<{
+    kind: "error" | "forbidden";
+    message: string;
+  } | null>(null);
 
   // Compteur monotone empêchant toute réponse tardive de restaurer une ancienne session.
   const uiSessionGenRef = useRef<number>(0);
+  const myReservationsSeqRef = useRef<number>(0);
+  const myReservationsAbortRef = useRef<AbortController | null>(null);
 
   const [hydrated, setHydrated] = useState<boolean>(() => {
     if (process.env.NODE_ENV === "production" || !isDemoActive) {
@@ -219,8 +241,15 @@ export function SmartCampusProvider({
   }, []);
 
   const clearSessionPrivateCaches = useCallback(() => {
+    myReservationsSeqRef.current += 1;
+    myReservationsAbortRef.current?.abort();
+    myReservationsAbortRef.current = null;
     setApiEquipments([]);
     setKnownApiBuildings([]);
+    setApiMyReservations([]);
+    setApiMyReservationsLoaded(false);
+    setApiMyReservationsLoading(false);
+    setApiMyReservationsError(null);
   }, []);
 
   const invalidateApiSessionState = useCallback(
@@ -465,6 +494,153 @@ export function SmartCampusProvider({
       }
     },
     [handleApiReadError]
+  );
+
+  const fetchApiMyReservations = useCallback(
+    async (
+      externalSignal?: AbortSignal,
+      options?: { silentOnError?: boolean }
+    ): Promise<ReservationResponse[]> => {
+      const silentOnError = options?.silentOnError === true;
+      const client = clientRef.current!;
+      const genAtStart = uiSessionGenRef.current;
+      myReservationsAbortRef.current?.abort();
+      const controller = new AbortController();
+      myReservationsAbortRef.current = controller;
+      const mySeq = ++myReservationsSeqRef.current;
+
+      const onExternalAbort = () => controller.abort();
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          controller.abort();
+        } else {
+          externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+        }
+      }
+
+      if (!silentOnError) {
+        setApiMyReservationsLoading(true);
+        setApiMyReservationsError(null);
+      }
+
+      try {
+        const list = await client.fetchMyReservations(controller.signal);
+        if (uiSessionGenRef.current !== genAtStart || myReservationsSeqRef.current !== mySeq) {
+          throw new ApiBoundaryError("Requête obsolète.", 401, "UNAUTHORIZED");
+        }
+        myReservationsAbortRef.current = null;
+        const ownedList = apiUser ? list.filter((item) => item.userId === apiUser.id) : list;
+        setApiMyReservations(ownedList);
+        setApiMyReservationsLoaded(true);
+        setApiMyReservationsError(null);
+        return ownedList;
+      } catch (error) {
+        const isAbort =
+          (error instanceof DOMException && error.name === "AbortError") ||
+          (error instanceof Error && error.name === "AbortError");
+        if (isAbort || myReservationsSeqRef.current !== mySeq || uiSessionGenRef.current !== genAtStart) {
+          throw error;
+        }
+        myReservationsAbortRef.current = null;
+        if (error instanceof ApiBoundaryError) {
+          if (error.status === 401 || error.code === "SESSION_EXPIRED") {
+            return handleApiReadError(error, genAtStart);
+          }
+          if (!silentOnError) {
+            if (error.status === 403 || error.code === "FORBIDDEN") {
+              setApiMyReservationsError({ kind: "forbidden", message: error.message });
+            } else {
+              setApiMyReservationsError({ kind: "error", message: error.message });
+            }
+          }
+          throw error;
+        }
+        if (!silentOnError) {
+          const message = "Impossible de charger tes réservations pour le moment.";
+          setApiMyReservationsError({ kind: "error", message });
+        }
+        throw error;
+      } finally {
+        externalSignal?.removeEventListener("abort", onExternalAbort);
+        if (
+          myReservationsSeqRef.current === mySeq &&
+          uiSessionGenRef.current === genAtStart
+        ) {
+          setApiMyReservationsLoading(false);
+        }
+      }
+    },
+    [apiUser, handleApiReadError]
+  );
+
+  const createApiReservation = useCallback(
+    async (
+      roomId: string,
+      startAtIso: string,
+      signal?: AbortSignal
+    ): Promise<ReservationResponse> => {
+      const client = clientRef.current!;
+      const genAtStart = uiSessionGenRef.current;
+      try {
+        const created = await client.createReservation(
+          { roomId, startAt: startAtIso },
+          signal
+        );
+        if (uiSessionGenRef.current !== genAtStart) {
+          throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
+        }
+        setApiMyReservations((prev) => {
+          const withoutDup = prev.filter((item) => item.id !== created.id);
+          return [created, ...withoutDup];
+        });
+        setApiMyReservationsLoaded(true);
+        setApiMyReservationsError(null);
+        void fetchApiMyReservations(undefined, { silentOnError: true }).catch(() => {
+          // La réservation créée est déjà intégrée localement ; une erreur réseau transitoire de rafraîchissement n'efface pas l'état confirmé.
+        });
+        return created;
+      } catch (error) {
+        return handleApiReadError(error, genAtStart);
+      }
+    },
+    [fetchApiMyReservations, handleApiReadError]
+  );
+
+  const cancelApiReservation = useCallback(
+    async (id: string, signal?: AbortSignal): Promise<ReservationResponse> => {
+      const client = clientRef.current!;
+      const genAtStart = uiSessionGenRef.current;
+      try {
+        const updated = await client.cancelReservation(id, signal);
+        if (uiSessionGenRef.current !== genAtStart) {
+          throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
+        }
+        setApiMyReservations((prev) => {
+          const exists = prev.some((item) => item.id === updated.id);
+          return exists
+            ? prev.map((item) => (item.id === updated.id ? updated : item))
+            : [updated, ...prev];
+        });
+        setApiMyReservationsLoaded(true);
+        void fetchApiMyReservations(undefined, { silentOnError: true }).catch(() => {
+          // La réservation annulée est déjà mise à jour avec la réponse serveur ; une erreur réseau de rafraîchissement n'efface pas l'écran.
+        });
+        return updated;
+      } catch (error) {
+        if (
+          error instanceof ApiBoundaryError &&
+          error.status === 409 &&
+          uiSessionGenRef.current === genAtStart
+        ) {
+          // Modification concurrente (révocation / annulation / expiration) : resynchronise la liste depuis le serveur.
+          void fetchApiMyReservations(undefined, { silentOnError: true }).catch(() => {
+            // Non bloquant : l'erreur 409 reste remontée au composant appelant.
+          });
+        }
+        return handleApiReadError(error, genAtStart);
+      }
+    },
+    [fetchApiMyReservations, handleApiReadError]
   );
 
   const logout = useCallback(async (): Promise<void> => {
@@ -746,29 +922,32 @@ export function SmartCampusProvider({
   }, [isDemoActive, dataset, currentUser]);
 
   const myReservations = useMemo<ReservationResponse[]>(() => {
-    if (process.env.NODE_ENV === "production" || !isDemoActive || !dataset || !currentUser) {
-      return [];
+    if (process.env.NODE_ENV !== "production" && isDemoActive) {
+      if (!dataset || !currentUser) {
+        return [];
+      }
+      return dataset.reservations
+        .filter((res) => res.userId === currentUser.id)
+        .map((res) => ({
+          id: res.id,
+          roomId: res.roomId,
+          roomCode: res.roomCode,
+          roomName: res.roomName,
+          roomBuilding: res.roomBuilding,
+          userId: res.userId,
+          startAt: res.startAt,
+          endAt: res.endAt,
+          status: res.status,
+          displayStatus: computeDisplayStatus(res.status, res.endAt, now),
+          createdAt: res.createdAt,
+          cancelledAt: res.cancelledAt,
+          revokedBy: res.revokedBy,
+          revokedAt: res.revokedAt,
+          revocationReason: res.revocationReason,
+        }));
     }
-    return dataset.reservations
-      .filter((res) => res.userId === currentUser.id)
-      .map((res) => ({
-        id: res.id,
-        roomId: res.roomId,
-        roomCode: res.roomCode,
-        roomName: res.roomName,
-        roomBuilding: res.roomBuilding,
-        userId: res.userId,
-        startAt: res.startAt,
-        endAt: res.endAt,
-        status: res.status,
-        displayStatus: computeDisplayStatus(res.status, res.endAt, now),
-        createdAt: res.createdAt,
-        cancelledAt: res.cancelledAt,
-        revokedBy: res.revokedBy,
-        revokedAt: res.revokedAt,
-        revocationReason: res.revocationReason,
-      }));
-  }, [isDemoActive, dataset, currentUser, now]);
+    return currentUser ? apiMyReservations : [];
+  }, [isDemoActive, dataset, currentUser, now, apiMyReservations]);
 
   const adminReservations = useMemo<AdminReservationResponse[]>(() => {
     if (
@@ -809,6 +988,9 @@ export function SmartCampusProvider({
       publicRooms,
       adminRooms,
       myReservations,
+      myReservationsLoaded: isDemoActive ? true : apiMyReservationsLoaded,
+      myReservationsLoading: isDemoActive ? false : apiMyReservationsLoading,
+      myReservationsError: isDemoActive ? null : apiMyReservationsError,
       adminReservations,
       loginWithCredentials,
       loginAsDemoProfile,
@@ -818,6 +1000,9 @@ export function SmartCampusProvider({
       fetchApiEquipments,
       fetchApiRoomDetail,
       fetchApiRoomAvailability,
+      fetchApiMyReservations,
+      createApiReservation,
+      cancelApiReservation,
       logout,
       clearSessionExpiredNotice,
       getRoomById,
@@ -842,6 +1027,9 @@ export function SmartCampusProvider({
       publicRooms,
       adminRooms,
       myReservations,
+      apiMyReservationsLoaded,
+      apiMyReservationsLoading,
+      apiMyReservationsError,
       adminReservations,
       loginWithCredentials,
       loginAsDemoProfile,
@@ -851,6 +1039,9 @@ export function SmartCampusProvider({
       fetchApiEquipments,
       fetchApiRoomDetail,
       fetchApiRoomAvailability,
+      fetchApiMyReservations,
+      createApiReservation,
+      cancelApiReservation,
       logout,
       clearSessionExpiredNotice,
       getRoomById,

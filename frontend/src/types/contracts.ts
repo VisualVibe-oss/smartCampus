@@ -73,6 +73,11 @@ export interface RoomAvailabilityResponse {
   status: RoomAvailabilityStatus;
 }
 
+export interface ReservationCreateRequest {
+  roomId: string;
+  startAt: string;
+}
+
 export interface ReservationResponse {
   id: string;
   roomId: string;

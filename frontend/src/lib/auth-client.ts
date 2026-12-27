@@ -5,6 +5,11 @@ import {
 } from "@/lib/api-boundary";
 import type { AuthProtocolMode } from "@/lib/env";
 import {
+  buildReservationCreatePayload,
+  parseReservationList,
+  parseReservationResponse,
+} from "@/lib/reservations-api";
+import {
   buildRoomSearchQueryParams,
   parseEquipmentList,
   parseRoomAvailability,
@@ -17,6 +22,8 @@ import type {
   EquipmentSummary,
   LoginRequest,
   LoginResponse,
+  ReservationCreateRequest,
+  ReservationResponse,
   Role,
   RoomAvailabilityResponse,
   RoomCatalogueResponse,
@@ -408,7 +415,9 @@ export class SmartCampusAuthClient {
     const generationAtStart = this.sessionGeneration;
 
     if (!this.hasActiveToken()) {
-      if (this.protocol === "jwt" && isSafeRead && this.accessToken !== null) {
+      // Avant l'envoi initial, un jeton JWT expiré peut être renouvelé proprement via cookie HttpOnly
+      // sans jamais rejouer une mutation déjà envoyée après un HTTP 401.
+      if (this.protocol === "jwt" && this.accessToken !== null) {
         await this.refreshJwtSession();
       } else {
         this.clearSession();
@@ -567,6 +576,47 @@ export class SmartCampusAuthClient {
       await this.throwMappedError(response, "Impossible de vérifier la disponibilité de la salle.");
     }
     return parseRoomAvailability(await response.json());
+  }
+
+  async fetchMyReservations(signal?: AbortSignal): Promise<ReservationResponse[]> {
+    const response = await this.authenticatedRequest("/api/reservations/me", {
+      method: "GET",
+      signal,
+    });
+    if (!response.ok) {
+      await this.throwMappedError(response, "Impossible de charger tes réservations.");
+    }
+    return parseReservationList(await response.json());
+  }
+
+  async createReservation(
+    request: ReservationCreateRequest,
+    signal?: AbortSignal
+  ): Promise<ReservationResponse> {
+    const strictPayload = buildReservationCreatePayload(request.roomId, request.startAt);
+    const response = await this.authenticatedRequest("/api/reservations", {
+      method: "POST",
+      body: JSON.stringify(strictPayload),
+      signal,
+    });
+    if (!response.ok) {
+      await this.throwMappedError(response, "Impossible de créer cette réservation.");
+    }
+    return parseReservationResponse(await response.json());
+  }
+
+  async cancelReservation(id: string, signal?: AbortSignal): Promise<ReservationResponse> {
+    const response = await this.authenticatedRequest(
+      `/api/reservations/${encodeURIComponent(id)}/cancel`,
+      {
+        method: "PATCH",
+        signal,
+      }
+    );
+    if (!response.ok) {
+      await this.throwMappedError(response, "Impossible d'annuler cette réservation.");
+    }
+    return parseReservationResponse(await response.json());
   }
 
   async logout(): Promise<void> {

@@ -116,6 +116,9 @@ describe("Intégration UI en mode API réel (SC-68 / SC-71..SC-73 / SC-75)", () 
       if (url.endsWith("/api/auth/me")) {
         return jsonResponse(REAL_STUDENT);
       }
+      if (url.endsWith("/api/reservations/me")) {
+        return jsonResponse([]);
+      }
       return jsonResponse({}, 404);
     });
 
@@ -133,7 +136,11 @@ describe("Intégration UI en mode API réel (SC-68 / SC-71..SC-73 / SC-75)", () 
     );
 
     expect(screen.getByRole("heading", { name: "Bonjour, Étudiant" })).toBeInTheDocument();
-    expect(screen.getByTestId("api-reservations-unavailable")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByTestId("dashboard-personal-stats")).toBeInTheDocument();
+      expect(screen.getByTestId("dash-stat-total")).toHaveTextContent("0");
+    });
+    expect(screen.getByText("Aucune réservation à venir")).toBeInTheDocument();
     expect(screen.queryByText("Salle INFO-101")).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Administration" })).not.toBeInTheDocument();
 

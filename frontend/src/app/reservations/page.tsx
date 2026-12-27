@@ -1,11 +1,25 @@
 "use client";
 
-import React, { Suspense, useEffect, useId, useMemo, useState } from "react";
+import React, { Suspense, useEffect, useId, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { Ban, CheckCircle2, Eye } from "lucide-react";
+import {
+  AlertCircle,
+  Ban,
+  CheckCircle2,
+  Eye,
+  RefreshCw,
+  RotateCcw,
+  Search,
+} from "lucide-react";
 import { AppShell } from "@/components/AppShell";
 import { ModalDialog } from "@/components/ModalDialog";
-import { ApiUnavailableState, EmptyState, LoadingPageSkeleton } from "@/components/StateView";
+import {
+  AccessDeniedState,
+  EmptyState,
+  ErrorState,
+  LoadingPageSkeleton,
+} from "@/components/StateView";
 import { ReservationStatusBadge } from "@/components/StatusBadge";
 import { useSmartCampus } from "@/context/SmartCampusContext";
 import { ApiBoundaryError } from "@/lib/api-boundary";
@@ -14,108 +28,358 @@ import {
   formatDateTime,
   formatShortDate,
   formatTime,
+  getRoleLabel,
   resolveReservationEndAt,
 } from "@/lib/format";
-import type { ReservationDisplayStatus, ReservationResponse } from "@/types/contracts";
+import {
+  classifyReservation,
+  computePersonalReservationStats,
+  filterPersonalReservations,
+  getTemporalPhaseLabel,
+  resolveEffectiveDisplayStatus,
+  type ReservationListFilter,
+  type ReservationSortOrder,
+} from "@/lib/reservations-api";
+import type { ReservationResponse } from "@/types/contracts";
 
-type StatusFilter = "ALL" | ReservationDisplayStatus;
+const FILTER_TABS: readonly { key: ReservationListFilter; label: string }[] = [
+  { key: "ALL", label: "Historique complet" },
+  { key: "UPCOMING", label: "À venir" },
+  { key: "ONGOING", label: "En cours" },
+  { key: "COMPLETED", label: "Terminées" },
+  { key: "CANCELLED", label: "Annulées" },
+  { key: "REVOKED", label: "Révoquées" },
+];
 
 function MyReservationsContent() {
   const searchParams = useSearchParams();
-  const { appMode, currentUser, myReservations, now, cancelMyReservation } = useSmartCampus();
+  const {
+    appMode,
+    currentUser,
+    myReservations,
+    myReservationsLoaded,
+    myReservationsLoading,
+    myReservationsError,
+    now,
+    fetchApiMyReservations,
+    cancelApiReservation,
+    cancelMyReservation,
+  } = useSmartCampus();
 
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>("ALL");
+  const [statusFilter, setStatusFilter] = useState<ReservationListFilter>("ALL");
+  const [searchQuery, setSearchQuery] = useState<string>("");
+  const [sortOrder, setSortOrder] = useState<ReservationSortOrder>("start_desc");
   const [detailTarget, setDetailTarget] = useState<ReservationResponse | null>(null);
   const [cancelTarget, setCancelTarget] = useState<ReservationResponse | null>(null);
+  const [cancelling, setCancelling] = useState<boolean>(false);
   const [feedback, setFeedback] = useState<{ type: "success" | "error"; text: string } | null>(
     null
   );
 
-  const filterSelectId = useId();
+  const cancelInFlightRef = useRef<boolean>(false);
+  const selectedAppliedRef = useRef<string | null>(null);
 
+  const searchInputId = useId();
+  const filterSelectId = useId();
+  const sortSelectId = useId();
+
+  // Chargement réel GET /api/reservations/me en mode API
   useEffect(() => {
-    if (appMode !== "demo") {
+    if (appMode !== "api" || !currentUser) {
       return;
     }
+    const controller = new AbortController();
+    void fetchApiMyReservations(controller.signal).catch(() => {
+      // Erreur exposée de manière centralisée via myReservationsError (ou 401 -> redirection login)
+    });
+    return () => controller.abort();
+  }, [appMode, currentUser, fetchApiMyReservations]);
+
+  // Ouverture directe de la fiche détail si ?selected=<id> est présent dans l'URL
+  useEffect(() => {
     const selectedId = searchParams.get("selected");
-    if (!selectedId) {
+    if (!selectedId || selectedAppliedRef.current === selectedId) {
       return;
     }
     const found = myReservations.find((item) => item.id === selectedId);
     if (found) {
+      selectedAppliedRef.current = selectedId;
       setDetailTarget(found);
     }
-  }, [appMode, searchParams, myReservations]);
+  }, [searchParams, myReservations]);
 
-  const filteredReservations = useMemo(() => {
-    if (statusFilter === "ALL") {
-      return myReservations;
-    }
-    return myReservations.filter((item) => item.displayStatus === statusFilter);
-  }, [myReservations, statusFilter]);
-
-  const handleConfirmCancel = () => {
-    if (!cancelTarget) {
+  // Synchronise detailTarget si la liste a été rafraîchie depuis le serveur
+  useEffect(() => {
+    if (!detailTarget) {
       return;
     }
+    const updated = myReservations.find((item) => item.id === detailTarget.id);
+    if (updated && updated !== detailTarget) {
+      setDetailTarget(updated);
+    }
+  }, [myReservations, detailTarget]);
+
+  const stats = useMemo(
+    () => computePersonalReservationStats(myReservations, now),
+    [myReservations, now]
+  );
+
+  const filteredReservations = useMemo(
+    () =>
+      filterPersonalReservations(myReservations, {
+        filter: statusFilter,
+        search: searchQuery,
+        sort: sortOrder,
+        now,
+      }),
+    [myReservations, statusFilter, searchQuery, sortOrder, now]
+  );
+
+  const hasActiveFilters = statusFilter !== "ALL" || searchQuery.trim().length > 0;
+
+  const handleResetFilters = () => {
+    setStatusFilter("ALL");
+    setSearchQuery("");
+    setSortOrder("start_desc");
+  };
+
+  const handleRefresh = () => {
+    if (appMode !== "api" || myReservationsLoading) {
+      return;
+    }
+    setFeedback(null);
+    void fetchApiMyReservations().catch(() => {
+      // Erreur portée par myReservationsError
+    });
+  };
+
+  const handleConfirmCancel = async () => {
+    if (!cancelTarget || cancelInFlightRef.current || cancelling) {
+      return;
+    }
+    const targetId = cancelTarget.id;
+
+    if (appMode === "demo") {
+      try {
+        const updated = cancelMyReservation(targetId);
+        setCancelTarget(null);
+        if (detailTarget?.id === updated.id) {
+          setDetailTarget(updated);
+        }
+        setFeedback({
+          type: "success",
+          text: `La réservation de la salle ${updated.roomCode} a été annulée. Ton accueil et ta liste sont à jour.`,
+        });
+      } catch (error) {
+        const message =
+          error instanceof ApiBoundaryError
+            ? error.message
+            : "Impossible d'annuler cette réservation.";
+        setFeedback({ type: "error", text: message });
+        setCancelTarget(null);
+      }
+      return;
+    }
+
+    cancelInFlightRef.current = true;
+    setCancelling(true);
+    setFeedback(null);
+
     try {
-      const updated = cancelMyReservation(cancelTarget.id);
+      const updated = await cancelApiReservation(targetId);
       setCancelTarget(null);
       if (detailTarget?.id === updated.id) {
         setDetailTarget(updated);
       }
       setFeedback({
         type: "success",
-        text: `La réservation de la salle ${updated.roomCode} a été annulée. Ton accueil et ta liste sont à jour.`,
+        text: `La réservation de la salle ${updated.roomCode} a été annulée et le créneau est libéré.`,
       });
     } catch (error) {
-      const message =
-        error instanceof ApiBoundaryError
-          ? error.message
-          : "Impossible d'annuler cette réservation.";
-      setFeedback({ type: "error", text: message });
       setCancelTarget(null);
+      if (error instanceof ApiBoundaryError) {
+        if (error.status === 401 || error.code === "SESSION_EXPIRED") {
+          return;
+        }
+        setFeedback({ type: "error", text: error.message });
+      } else {
+        setFeedback({
+          type: "error",
+          text: "Impossible d'annuler cette réservation pour le moment.",
+        });
+      }
+    } finally {
+      cancelInFlightRef.current = false;
+      setCancelling(false);
+    }
+  };
+
+  const countForTab = (key: ReservationListFilter): number => {
+    switch (key) {
+      case "ALL":
+        return stats.total;
+      case "CONFIRMED":
+        return stats.activeConfirmed;
+      case "UPCOMING":
+        return stats.upcoming;
+      case "ONGOING":
+        return stats.ongoing;
+      case "COMPLETED":
+        return stats.completed;
+      case "CANCELLED":
+        return stats.cancelled;
+      case "REVOKED":
+        return stats.revoked;
     }
   };
 
   return (
     <AppShell pageTitle="Mes réservations">
       <div className="page-header">
-        <h1 className="page-title">Mes réservations</h1>
-        <p className="page-subtitle">
-          Suis tes créneaux personnels de 168 heures, consulte leurs détails ou annule une
-          réservation confirmée encore active.
-        </p>
+        <div className="card-header-row">
+          <div>
+            <h1 className="page-title">Mes réservations</h1>
+            <p className="page-subtitle">
+              Suis tes créneaux personnels de 168 heures, consulte ton historique complet ou annule
+              une réservation confirmée encore active.
+            </p>
+          </div>
+          {appMode === "api" ? (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={handleRefresh}
+              disabled={myReservationsLoading}
+              data-testid="refresh-reservations-btn"
+            >
+              <RefreshCw size={14} aria-hidden="true" />
+              <span>{myReservationsLoading ? "Actualisation…" : "Actualiser"}</span>
+            </button>
+          ) : null}
+        </div>
       </div>
 
-      {appMode === "api" ? (
-        <ApiUnavailableState
-          title="Réservations personnelles indisponibles en mode API"
-          description="Le chargement de tes réservations et l'annulation côté Spring Boot (SC-112) seront branchés dans une mission ultérieure. Aucune donnée de démonstration n'est affichée."
-          endpointHint="GET /api/reservations/me · PATCH /api/reservations/{id}/cancel"
+      {feedback ? (
+        <div
+          className={`alert ${feedback.type === "success" ? "alert-success" : "alert-error"}`}
+          role={feedback.type === "error" ? "alert" : "status"}
+          aria-live="polite"
+          data-testid="reservations-feedback"
+        >
+          {feedback.type === "success" ? (
+            <CheckCircle2
+              size={18}
+              aria-hidden="true"
+              style={{ flexShrink: 0, marginTop: 1 }}
+            />
+          ) : (
+            <AlertCircle
+              size={18}
+              aria-hidden="true"
+              style={{ flexShrink: 0, marginTop: 1 }}
+            />
+          )}
+          <span>{feedback.text}</span>
+        </div>
+      ) : null}
+
+      {appMode === "api" && myReservationsError?.kind === "forbidden" ? (
+        <AccessDeniedState
+          roleLabel={currentUser ? getRoleLabel(currentUser.role) : "Membre"}
+          serverMessage={myReservationsError.message}
         />
+      ) : appMode === "api" && myReservationsError?.kind === "error" ? (
+        <ErrorState
+          title="Impossible de charger tes réservations"
+          description={myReservationsError.message}
+          onRetry={handleRefresh}
+          retryLabel="Réessayer"
+        />
+      ) : appMode === "api" && myReservationsLoading && !myReservationsLoaded ? (
+        <section
+          className="card card-pad"
+          role="status"
+          aria-busy="true"
+          aria-label="Chargement de tes réservations"
+        >
+          <p style={{ fontWeight: 600 }}>Chargement de tes réservations…</p>
+          <div style={{ marginTop: 16, display: "flex", flexDirection: "column", gap: 12 }}>
+            <div className="skeleton-line" style={{ width: "45%" }} />
+            <div className="skeleton-line" style={{ width: "100%", height: 42 }} />
+            <div className="skeleton-line" style={{ width: "100%", height: 42 }} />
+          </div>
+        </section>
       ) : (
         <>
-          {feedback ? (
-            <div
-              className={`alert ${feedback.type === "success" ? "alert-success" : "alert-error"}`}
-              role={feedback.type === "error" ? "alert" : "status"}
-              aria-live="polite"
-            >
-              <CheckCircle2
-                size={18}
-                aria-hidden="true"
-                style={{ flexShrink: 0, marginTop: 1 }}
-              />
-              <span>{feedback.text}</span>
+          <section
+            className="stats-kpi-grid"
+            aria-label="Synthèse de mes réservations"
+            data-testid="reservations-kpi-grid"
+          >
+            <div className="kpi-tile">
+              <span className="kpi-label">Actives (à venir / en cours)</span>
+              <span className="kpi-value" data-testid="kpi-active-count">
+                {stats.activeConfirmed}
+              </span>
             </div>
-          ) : null}
+            <div className="kpi-tile">
+              <span className="kpi-label">À venir</span>
+              <span className="kpi-value" data-testid="kpi-upcoming-count">
+                {stats.upcoming}
+              </span>
+            </div>
+            <div className="kpi-tile">
+              <span className="kpi-label">Terminées</span>
+              <span className="kpi-value" data-testid="kpi-completed-count">
+                {stats.completed}
+              </span>
+            </div>
+            <div className="kpi-tile">
+              <span className="kpi-label">Annulées / Révoquées</span>
+              <span className="kpi-value" data-testid="kpi-closed-count">
+                {stats.cancelled + stats.revoked}
+              </span>
+            </div>
+          </section>
 
           <section className="card" aria-label="Liste de mes réservations">
+            <div className="tabs-bar" role="tablist" aria-label="Catégories de réservations" style={{ padding: "0 16px" }}>
+              {FILTER_TABS.map((tab) => (
+                <button
+                  key={tab.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={statusFilter === tab.key}
+                  className="tab-btn"
+                  onClick={() => setStatusFilter(tab.key)}
+                  data-testid={`res-tab-${tab.key.toLowerCase()}`}
+                >
+                  <span>{tab.label}</span>
+                  <span className="cell-secondary" style={{ marginTop: 0 }}>
+                    ({countForTab(tab.key)})
+                  </span>
+                </button>
+              ))}
+            </div>
+
             <div className="toolbar">
-              <div style={{ fontWeight: 600, fontSize: 14, color: "var(--sc-ink)" }}>
-                {filteredReservations.length} réservation
-                {filteredReservations.length > 1 ? "s" : ""}
+              <div className="toolbar-search">
+                <label htmlFor={searchInputId} className="sr-only">
+                  Rechercher par salle ou bâtiment
+                </label>
+                <div className="input-wrap">
+                  <span className="input-icon" aria-hidden="true">
+                    <Search size={16} />
+                  </span>
+                  <input
+                    id={searchInputId}
+                    type="search"
+                    className="input has-left-icon"
+                    placeholder="Rechercher par salle ou bâtiment…"
+                    value={searchQuery}
+                    onChange={(event) => setSearchQuery(event.target.value)}
+                  />
+                </div>
               </div>
 
               <div className="toolbar-filters">
@@ -127,31 +391,64 @@ function MyReservationsContent() {
                   className="select"
                   style={{ minWidth: 190 }}
                   value={statusFilter}
-                  onChange={(event) => setStatusFilter(event.target.value as StatusFilter)}
+                  onChange={(event) => setStatusFilter(event.target.value as ReservationListFilter)}
                   aria-label="Filtrer par statut"
                 >
                   <option value="ALL">Tous les statuts</option>
-                  <option value="CONFIRMED">Confirmée</option>
+                  <option value="CONFIRMED">Confirmée (actives)</option>
+                  <option value="UPCOMING">À venir</option>
+                  <option value="ONGOING">En cours</option>
                   <option value="COMPLETED">Terminée</option>
                   <option value="CANCELLED">Annulée</option>
                   <option value="REVOKED">Révoquée</option>
                 </select>
+
+                <label htmlFor={sortSelectId} className="sr-only">
+                  Trier les réservations
+                </label>
+                <select
+                  id={sortSelectId}
+                  className="select"
+                  style={{ minWidth: 205 }}
+                  value={sortOrder}
+                  onChange={(event) => setSortOrder(event.target.value as ReservationSortOrder)}
+                  aria-label="Trier les réservations"
+                >
+                  <option value="start_desc">Début : plus récentes</option>
+                  <option value="start_asc">Début : plus proches / anciennes</option>
+                  <option value="created_desc">Création : plus récentes</option>
+                </select>
+
+                {hasActiveFilters ? (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={handleResetFilters}
+                  >
+                    <RotateCcw size={14} aria-hidden="true" />
+                    <span>Réinitialiser</span>
+                  </button>
+                ) : null}
               </div>
             </div>
 
             {filteredReservations.length === 0 ? (
               <EmptyState
-                title="Aucune réservation à afficher"
+                title={
+                  myReservations.length === 0
+                    ? "Aucune réservation enregistrée"
+                    : "Aucune réservation à afficher"
+                }
                 description={
-                  statusFilter === "ALL"
-                    ? "Tu n'as encore aucune réservation enregistrée pour ce profil."
-                    : "Aucune réservation ne correspond au statut sélectionné."
+                  myReservations.length === 0
+                    ? "Tu n'as encore aucune réservation enregistrée pour ce compte. Explore le catalogue pour réserver une salle."
+                    : "Aucune réservation ne correspond aux filtres ou à la recherche sélectionnés."
                 }
                 actionLabel={
-                  statusFilter === "ALL" ? "Trouver une salle" : "Afficher tous les statuts"
+                  myReservations.length === 0 ? "Trouver une salle" : "Afficher tout l'historique"
                 }
-                actionHref={statusFilter === "ALL" ? "/rooms" : undefined}
-                onAction={statusFilter === "ALL" ? undefined : () => setStatusFilter("ALL")}
+                actionHref={myReservations.length === 0 ? "/rooms" : undefined}
+                onAction={myReservations.length === 0 ? undefined : handleResetFilters}
               />
             ) : (
               <>
@@ -172,8 +469,11 @@ function MyReservationsContent() {
                           reservation.startAt,
                           reservation.endAt
                         );
+                        const effectiveStatus = resolveEffectiveDisplayStatus(reservation, now);
+                        const category = classifyReservation(reservation, now);
                         const cancellable =
                           currentUser !== null &&
+                          effectiveStatus === "CONFIRMED" &&
                           canCancelReservation(reservation, currentUser.id, now);
                         return (
                           <tr key={reservation.id} data-testid={`my-res-row-${reservation.id}`}>
@@ -184,6 +484,11 @@ function MyReservationsContent() {
                               <p className="cell-secondary">
                                 Bâtiment {reservation.roomBuilding}
                               </p>
+                              {effectiveStatus === "REVOKED" && reservation.revocationReason ? (
+                                <p className="cell-secondary" style={{ color: "var(--sc-danger-fg)" }}>
+                                  Motif : {reservation.revocationReason}
+                                </p>
+                              ) : null}
                             </td>
                             <td className="cell-nowrap">
                               <p className="cell-primary">
@@ -196,7 +501,14 @@ function MyReservationsContent() {
                               <p className="cell-secondary">{formatTime(resolvedEnd)}</p>
                             </td>
                             <td>
-                              <ReservationStatusBadge status={reservation.displayStatus} />
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                <ReservationStatusBadge status={effectiveStatus} />
+                                {category === "ONGOING" || category === "UPCOMING" ? (
+                                  <span className="badge-phase">
+                                    {getTemporalPhaseLabel(category)}
+                                  </span>
+                                ) : null}
+                              </div>
                             </td>
                             <td>
                               <div
@@ -240,11 +552,18 @@ function MyReservationsContent() {
                       reservation.startAt,
                       reservation.endAt
                     );
+                    const effectiveStatus = resolveEffectiveDisplayStatus(reservation, now);
+                    const category = classifyReservation(reservation, now);
                     const cancellable =
                       currentUser !== null &&
+                      effectiveStatus === "CONFIRMED" &&
                       canCancelReservation(reservation, currentUser.id, now);
                     return (
-                      <article key={reservation.id} className="mobile-record-card">
+                      <article
+                        key={reservation.id}
+                        className="mobile-record-card"
+                        data-testid={`my-res-card-${reservation.id}`}
+                      >
                         <div className="mobile-record-head">
                           <div style={{ minWidth: 0 }}>
                             <p className="cell-primary">
@@ -252,7 +571,12 @@ function MyReservationsContent() {
                             </p>
                             <p className="cell-secondary">Bâtiment {reservation.roomBuilding}</p>
                           </div>
-                          <ReservationStatusBadge status={reservation.displayStatus} />
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <ReservationStatusBadge status={effectiveStatus} />
+                            {category === "ONGOING" || category === "UPCOMING" ? (
+                              <span className="badge-phase">{getTemporalPhaseLabel(category)}</span>
+                            ) : null}
+                          </div>
                         </div>
 
                         <div className="mobile-record-meta">
@@ -265,6 +589,12 @@ function MyReservationsContent() {
                             <p className="cell-primary">{formatDateTime(resolvedEnd)}</p>
                           </div>
                         </div>
+
+                        {effectiveStatus === "REVOKED" && reservation.revocationReason ? (
+                          <p className="cell-secondary" style={{ color: "var(--sc-danger-fg)" }}>
+                            Motif de révocation : {reservation.revocationReason}
+                          </p>
+                        ) : null}
 
                         <div className="mobile-record-actions">
                           <button
@@ -292,10 +622,10 @@ function MyReservationsContent() {
                 </div>
 
                 <div className="table-footer">
-                  <span>
+                  <span data-testid="reservations-visible-count">
                     {filteredReservations.length} réservation
                     {filteredReservations.length > 1 ? "s" : ""} affichée
-                    {filteredReservations.length > 1 ? "s" : ""}
+                    {filteredReservations.length > 1 ? "s" : ""} sur {myReservations.length}
                   </span>
                   <span>Durée réglementaire : 168 heures écoulées</span>
                 </div>
@@ -318,7 +648,17 @@ function MyReservationsContent() {
                 <div className="modal-summary-box">
                   <div className="modal-summary-row">
                     <span className="cell-secondary">Statut</span>
-                    <ReservationStatusBadge status={detailTarget.displayStatus} />
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <ReservationStatusBadge
+                        status={resolveEffectiveDisplayStatus(detailTarget, now)}
+                      />
+                      {classifyReservation(detailTarget, now) === "ONGOING" ||
+                      classifyReservation(detailTarget, now) === "UPCOMING" ? (
+                        <span className="badge-phase">
+                          {getTemporalPhaseLabel(classifyReservation(detailTarget, now))}
+                        </span>
+                      ) : null}
+                    </div>
                   </div>
                   <div className="modal-summary-row">
                     <span className="cell-secondary">Début</span>
@@ -357,7 +697,16 @@ function MyReservationsContent() {
                 </div>
 
                 <div className="modal-actions">
-                  {currentUser && canCancelReservation(detailTarget, currentUser.id, now) ? (
+                  <Link
+                    href={`/rooms/${encodeURIComponent(detailTarget.roomId)}`}
+                    className="btn btn-secondary"
+                    onClick={() => setDetailTarget(null)}
+                  >
+                    Voir la salle
+                  </Link>
+                  {currentUser &&
+                  resolveEffectiveDisplayStatus(detailTarget, now) === "CONFIRMED" &&
+                  canCancelReservation(detailTarget, currentUser.id, now) ? (
                     <button
                       type="button"
                       className="btn btn-danger-outline"
@@ -385,8 +734,12 @@ function MyReservationsContent() {
           <ModalDialog
             open={cancelTarget !== null}
             title="Confirmer l'annulation"
-            description="Cette action marque la réservation comme annulée. Elle ne pourra plus être rétablie."
-            onClose={() => setCancelTarget(null)}
+            description="Cette action marque la réservation comme annulée et libère immédiatement la salle. Elle est irréversible."
+            onClose={() => {
+              if (!cancelling) {
+                setCancelTarget(null);
+              }
+            }}
           >
             {cancelTarget ? (
               <>
@@ -396,6 +749,10 @@ function MyReservationsContent() {
                     <strong>
                       {cancelTarget.roomCode} · {cancelTarget.roomName}
                     </strong>
+                  </div>
+                  <div className="modal-summary-row">
+                    <span className="cell-secondary">Bâtiment</span>
+                    <span>Bâtiment {cancelTarget.roomBuilding}</span>
                   </div>
                   <div className="modal-summary-row">
                     <span className="cell-secondary">Début</span>
@@ -415,6 +772,7 @@ function MyReservationsContent() {
                   <button
                     type="button"
                     className="btn btn-secondary"
+                    disabled={cancelling}
                     onClick={() => setCancelTarget(null)}
                   >
                     Conserver
@@ -422,9 +780,12 @@ function MyReservationsContent() {
                   <button
                     type="button"
                     className="btn btn-danger-solid"
-                    onClick={handleConfirmCancel}
+                    disabled={cancelling}
+                    aria-busy={cancelling}
+                    onClick={() => void handleConfirmCancel()}
+                    data-testid="confirm-cancel-btn"
                   >
-                    Confirmer l&apos;annulation
+                    {cancelling ? "Annulation en cours…" : "Confirmer l'annulation"}
                   </button>
                 </div>
               </>

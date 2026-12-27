@@ -93,7 +93,8 @@ test.describe("Intégration réelle Next.js ↔ Spring Boot (mode opaque par dé
     await expect(page.getByTestId("sidebar-user-name")).toHaveText(ACCOUNTS.student.expectedName);
     await expect(page.getByTestId("sidebar-user-role")).toHaveText(ACCOUNTS.student.expectedRole);
     await expect(page.getByRole("link", { name: "Administration", exact: true })).toHaveCount(0);
-    await expect(page.getByTestId("api-reservations-unavailable")).toBeVisible();
+    await expect(page.getByTestId("dashboard-personal-stats")).toBeVisible();
+    await expect(page.getByTestId("dashboard-next-reservation")).toBeVisible();
     await assertNoBrowserStorageTokens(page);
 
     // 3) Appel réel GET /api/auth/me -> HTTP 200
@@ -379,6 +380,243 @@ test.describe("Intégration réelle Next.js ↔ Spring Boot (mode opaque par dé
       "Indisponible (désactivée)"
     );
     await maybeCapture(page, "ui03-real-room-unavailable-1440.png");
+
+    await assertNoBrowserStorageTokens(page);
+    await page.getByRole("button", { name: "Déconnexion" }).click();
+    await expect(page).toHaveURL(/\/login$/);
+  });
+
+  test("UI-04 Parcours complet réservations réelles : création 168 h, adjacent, conflit concurrent 409, dashboard, Mes réservations, annulation, libération de créneau, isolation 2 comptes et responsive", async ({
+    page,
+    request,
+  }) => {
+    // Récupère l'UUID réel de SCI-101 et ADM-201 via l'API
+    const adminLoginRes = await request.post("/api/auth/login", {
+      data: { email: ACCOUNTS.admin.email, password: ACCOUNTS.admin.password },
+    });
+    expect(adminLoginRes.status()).toBe(200);
+    const adminToken = ((await adminLoginRes.json()) as { token: string }).token;
+
+    const adminRoomsRes = await request.get("/api/admin/rooms", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    expect(adminRoomsRes.status()).toBe(200);
+    const allRooms = (await adminRoomsRes.json()) as Array<{
+      id: string;
+      code: string;
+      active: boolean;
+    }>;
+    const sci101 = allRooms.find((r) => r.code === "SCI-101");
+    expect(sci101).toBeDefined();
+    await request.post("/api/auth/logout", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+
+    // 1) Connexion STUDENT et création d'une réservation réelle de 168 h depuis la fiche SCI-101
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto("/login");
+    await page.getByLabel("Adresse e-mail", { exact: true }).fill(ACCOUNTS.student.email);
+    await page.getByLabel("Mot de passe", { exact: true }).fill(ACCOUNTS.student.password);
+    await page.getByRole("button", { name: "Se connecter" }).click();
+    await expect(page).toHaveURL(/\/$/);
+
+    await page.getByRole("link", { name: "Trouver une salle" }).click();
+    await expect(page).toHaveURL(/\/rooms$/);
+    await page
+      .getByTestId("room-card-SCI-101")
+      .getByRole("link", { name: "Voir la fiche et la disponibilité" })
+      .click();
+    await expect(page).toHaveURL(new RegExp(`/rooms/${sci101!.id}`));
+
+    // Créneau A : [2027-08-02T08:00:00Z, 2027-08-09T08:00:00Z)
+    await page.getByLabel("Date de début").fill("2027-08-02");
+    await page.getByLabel("Heure de début").fill("08:00");
+    await page.getByLabel("Fuseau horaire explicite").selectOption("Z");
+    await expect(page.getByTestId("preview-end")).toContainText("9 août 2027");
+
+    await page.getByTestId("check-availability-btn").click();
+    await expect(page.getByTestId("availability-result-box")).toContainText("Disponible (libre)");
+
+    await page.getByTestId("open-booking-modal-btn").click();
+    const bookingDialog = page.getByRole("dialog");
+    await expect(bookingDialog).toContainText("Confirmer la réservation");
+    await expect(bookingDialog).toContainText("168 heures écoulées");
+
+    const createReqPromise = page.waitForRequest(
+      (req) => req.url().endsWith("/api/reservations") && req.method() === "POST"
+    );
+    const createResPromise = page.waitForResponse(
+      (res) => res.url().endsWith("/api/reservations") && res.request().method() === "POST"
+    );
+    await page.getByTestId("confirm-booking-btn").click();
+
+    const createReq = await createReqPromise;
+    const rawPayload = JSON.parse(createReq.postData() ?? "{}") as Record<string, unknown>;
+    expect(Object.keys(rawPayload).sort()).toEqual(["roomId", "startAt"]);
+    expect(rawPayload).toEqual({
+      roomId: sci101!.id,
+      startAt: "2027-08-02T08:00:00Z",
+    });
+
+    const createRes = await createResPromise;
+    expect(createRes.status()).toBe(201);
+    const createdA = (await createRes.json()) as {
+      id: string;
+      startAt: string;
+      endAt: string;
+      status: string;
+    };
+    expect(createdA.status).toBe("CONFIRMED");
+    expect(Date.parse(createdA.endAt) - Date.parse(createdA.startAt)).toBe(168 * 60 * 60 * 1000);
+
+    await expect(page.getByTestId("booking-success-banner")).toContainText(
+      "Réservation confirmée pour SCI-101"
+    );
+    // Disponibilité automatiquement rafraîchie en Occupée
+    await expect(page.getByTestId("availability-result-box")).toContainText("Occupée");
+    await maybeCapture(page, "ui04-real-room-booked-1440.png");
+
+    // 2) Créneau adjacent exact [2027-08-09T08:00:00Z, 2027-08-16T08:00:00Z) -> accepté (201)
+    await page.getByLabel("Date de début").fill("2027-08-09");
+    await page.getByLabel("Heure de début").fill("08:00");
+    await page.getByTestId("check-availability-btn").click();
+    await expect(page.getByTestId("availability-result-box")).toContainText("Disponible (libre)");
+    await page.getByTestId("open-booking-modal-btn").click();
+    const adjacentResPromise = page.waitForResponse(
+      (res) => res.url().endsWith("/api/reservations") && res.request().method() === "POST"
+    );
+    await page.getByTestId("confirm-booking-btn").click();
+    const adjacentRes = await adjacentResPromise;
+    expect(adjacentRes.status()).toBe(201);
+    const createdAdjacent = (await adjacentRes.json()) as { id: string };
+
+    // 3) Tableau de bord réel (/) : statistiques personnelles et prochaine réservation
+    await page.getByRole("link", { name: "Accueil" }).first().click();
+    await expect(page).toHaveURL(/\/$/);
+    await expect(page.getByTestId("dashboard-next-reservation")).toContainText("Salle SCI-101");
+    await expect(page.getByTestId("dash-stat-active")).toHaveText("2");
+    await maybeCapture(page, "ui04-real-dashboard-1440.png");
+
+    for (const vp of [
+      { name: "mobile-360", width: 360, height: 800 },
+      { name: "tablet-768", width: 768, height: 1024 },
+      { name: "desktop-1440", width: 1440, height: 900 },
+    ] as const) {
+      await page.setViewportSize({ width: vp.width, height: vp.height });
+      await assertNoHorizontalOverflow(page, `/ dashboard UI-04 @ ${vp.name}`);
+      if (vp.name === "mobile-360") {
+        await maybeCapture(page, "ui04-real-dashboard-360.png");
+      }
+    }
+
+    // 4) Page Mes réservations (/reservations) : consultation, filtres, responsive et annulation réelle
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.getByRole("link", { name: "Mes réservations" }).first().click();
+    await expect(page).toHaveURL(/\/reservations$/);
+    await expect(page.getByTestId(`my-res-row-${createdA.id}`)).toBeVisible();
+    await expect(page.getByTestId(`my-res-row-${createdAdjacent.id}`)).toBeVisible();
+    await maybeCapture(page, "ui04-real-reservations-1440.png");
+
+    for (const vp of [
+      { name: "mobile-360", width: 360, height: 800 },
+      { name: "tablet-768", width: 768, height: 1024 },
+      { name: "desktop-1440", width: 1440, height: 900 },
+    ] as const) {
+      await page.setViewportSize({ width: vp.width, height: vp.height });
+      await assertNoHorizontalOverflow(page, `/reservations UI-04 @ ${vp.name}`);
+      if (vp.name === "mobile-360") {
+        await maybeCapture(page, "ui04-real-reservations-360.png");
+      }
+    }
+
+    // Annule la réservation A (2027-08-02) via la modale de confirmation
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page
+      .getByTestId(`my-res-row-${createdA.id}`)
+      .getByRole("button", { name: "Annuler" })
+      .click();
+    const cancelResPromise = page.waitForResponse(
+      (res) =>
+        res.url().includes(`/api/reservations/${createdA.id}/cancel`) &&
+        res.request().method() === "PATCH"
+    );
+    await page.getByTestId("confirm-cancel-btn").click();
+    const cancelRes = await cancelResPromise;
+    expect(cancelRes.status()).toBe(200);
+
+    await expect(page.getByTestId("reservations-feedback")).toContainText("annulée");
+    await expect(page.getByTestId(`my-res-row-${createdA.id}`)).toContainText("Annulée");
+    await expect(page.getByTestId("kpi-active-count")).toHaveText("1");
+
+    // 5) Contrôle réel de propriété (STAFF -> 403 sur annulation d'autrui) + conflit concurrent réel (1×201, 1×409)
+    const [studentApiLogin, staffApiLogin] = await Promise.all([
+      request.post("/api/auth/login", {
+        data: { email: ACCOUNTS.student.email, password: ACCOUNTS.student.password },
+      }),
+      request.post("/api/auth/login", {
+        data: { email: ACCOUNTS.staff.email, password: ACCOUNTS.staff.password },
+      }),
+    ]);
+    const studentApiToken = ((await studentApiLogin.json()) as { token: string }).token;
+    const staffApiToken = ((await staffApiLogin.json()) as { token: string }).token;
+
+    // STAFF ne peut pas annuler la réservation de STUDENT -> HTTP 403
+    const forbiddenCancelRes = await request.patch(
+      `/api/reservations/${createdAdjacent.id}/cancel`,
+      { headers: { Authorization: `Bearer ${staffApiToken}` } }
+    );
+    expect(forbiddenCancelRes.status()).toBe(403);
+
+    // Deux réservations réellement concurrentes sur le même créneau [2027-09-01, +168 h) -> exactement 1×201 et 1×409
+    const [raceStudent, raceStaff] = await Promise.all([
+      request.post("/api/reservations", {
+        headers: { Authorization: `Bearer ${studentApiToken}` },
+        data: { roomId: sci101!.id, startAt: "2027-09-01T08:00:00Z" },
+      }),
+      request.post("/api/reservations", {
+        headers: { Authorization: `Bearer ${staffApiToken}` },
+        data: { roomId: sci101!.id, startAt: "2027-09-01T08:00:00Z" },
+      }),
+    ]);
+    expect([raceStudent.status(), raceStaff.status()].sort((a, b) => a - b)).toEqual([201, 409]);
+
+    await Promise.all([
+      request.post("/api/auth/logout", { headers: { Authorization: `Bearer ${studentApiToken}` } }),
+      request.post("/api/auth/logout", { headers: { Authorization: `Bearer ${staffApiToken}` } }),
+    ]);
+
+    // 6) Déconnexion STUDENT -> connexion STAFF : isolation totale + reprise du créneau libéré (2027-08-02)
+    await page.getByRole("button", { name: "Déconnexion" }).click();
+    await expect(page).toHaveURL(/\/login$/);
+
+    await page.getByLabel("Adresse e-mail", { exact: true }).fill(ACCOUNTS.staff.email);
+    await page.getByLabel("Mot de passe", { exact: true }).fill(ACCOUNTS.staff.password);
+    await page.getByRole("button", { name: "Se connecter" }).click();
+    await expect(page).toHaveURL(/\/$/);
+
+    // STAFF ne voit aucune réservation de STUDENT sur /reservations
+    await page.getByRole("link", { name: "Mes réservations" }).first().click();
+    await expect(page).toHaveURL(/\/reservations$/);
+    await expect(page.getByTestId(`my-res-row-${createdA.id}`)).toHaveCount(0);
+    await expect(page.getByTestId(`my-res-row-${createdAdjacent.id}`)).toHaveCount(0);
+
+    // Le créneau annulé par STUDENT (2027-08-02) est bien libéré et réservable par STAFF !
+    await page.getByRole("link", { name: "Catalogue des salles" }).click();
+    await page
+      .getByTestId("room-card-SCI-101")
+      .getByRole("link", { name: "Voir la fiche et la disponibilité" })
+      .click();
+    await page.getByLabel("Date de début").fill("2027-08-02");
+    await page.getByLabel("Heure de début").fill("08:00");
+    await page.getByTestId("check-availability-btn").click();
+    await expect(page.getByTestId("availability-result-box")).toContainText("Disponible (libre)");
+    await page.getByTestId("open-booking-modal-btn").click();
+    const staffBookPromise = page.waitForResponse(
+      (res) => res.url().endsWith("/api/reservations") && res.request().method() === "POST"
+    );
+    await page.getByTestId("confirm-booking-btn").click();
+    const staffBookRes = await staffBookPromise;
+    expect(staffBookRes.status()).toBe(201);
 
     await assertNoBrowserStorageTokens(page);
     await page.getByRole("button", { name: "Déconnexion" }).click();
