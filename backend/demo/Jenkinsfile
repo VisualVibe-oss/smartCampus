@@ -1,7 +1,14 @@
 // ==============================================================================
 // SmartCampus — Pipeline Jenkins d'integration continue backend (SC-27 / SC-28)
 // Script Path conserve : backend/demo/Jenkinsfile
-// Aucune publication externe ni deploiement n'est active a ce stade (Mission 28).
+// Aucune publication externe ni deploiement n'est active a ce stade (Mission 28/28B).
+//
+// SECURITE DES BUILDS NON FIABLES :
+// L'isolation de securite contre les forks/PR non approuvees DOIT etre appliquee
+// au niveau de la configuration Jenkins (jobs limites aux branches de confiance,
+// decouverte de forks desactivee sur le controleur built-in, ou agent isole dedie).
+// Toute verification dans ce Jenkinsfile (ex. CHANGE_FORK) n'est qu'un garde-fou
+// secondaire de defense en profondeur et ne constitue jamais une frontiere d'isolation.
 // ==============================================================================
 
 pipeline {
@@ -31,6 +38,7 @@ pipeline {
     environment {
         SMARTCAMPUS_IMAGE_NAME = 'smartcampus-backend'
         CI_ARTIFACTS_DIR       = 'ci-artifacts'
+        JUNIT_BASELINE_FILE    = 'backend/scripts/junit-baseline.json'
     }
 
     stages {
@@ -40,6 +48,15 @@ pipeline {
             }
             steps {
                 script {
+                    env.COMPOSE_INITIALIZED = 'false'
+
+                    // Garde-fou secondaire uniquement (la vraie isolation repose sur la config Jenkins)
+                    boolean isForkPr = (env.CHANGE_FORK != null && env.CHANGE_FORK.trim() != '')
+                    boolean isIsolatedAgent = (env.ISOLATED_CI_AGENT == 'true')
+                    if (isForkPr && !isIsolatedAgent) {
+                        error("SECURITE : Refus d'executer une PR issue d'un fork externe sur un controleur non isole. Configurez un agent isole dedie et une politique de confiance Jenkins.")
+                    }
+
                     // Nettoyer les bilans d'un build precedent avant de generer ceux de cette execution
                     if (isUnix()) {
                         sh "rm -rf \"${env.CI_ARTIFACTS_DIR}\" && mkdir -p \"${env.CI_ARTIFACTS_DIR}\""
@@ -60,19 +77,14 @@ pipeline {
                         'backend/Dockerfile',
                         'compose.yaml',
                         'backend/demo/pom.xml',
-                        'backend/demo/Jenkinsfile'
+                        'backend/demo/Jenkinsfile',
+                        env.JUNIT_BASELINE_FILE
                     ]
                     for (String reqFile : requiredRootFiles) {
                         if (!fileExists(reqFile)) {
                             error("Checkout invalide : fichier attendu introuvable a la racine du workspace : ${reqFile}")
                         }
                     }
-
-                    // Detection d'une PR issue d'un fork externe non fiable :
-                    // pas de secrets, pas d'acces au demon Docker personnel, aucun deploiement.
-                    boolean isForkPr = (env.CHANGE_FORK != null && env.CHANGE_FORK.trim() != '')
-                    boolean isIsolatedAgent = (env.ISOLATED_CI_AGENT == 'true')
-                    env.IS_UNTRUSTED_PR = (isForkPr && !isIsolatedAgent) ? 'true' : 'false'
 
                     if (isUnix()) {
                         env.GIT_FULL_SHA   = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
@@ -88,9 +100,19 @@ pipeline {
                         error("SHA Git complet invalide : '${env.GIT_FULL_SHA}'")
                     }
 
+                    // Nom de projet Compose strictement unique incluant le job, le numero de build et le SHA
+                    def rawJob = (env.JOB_NAME ?: 'job').toLowerCase()
+                    def jobSlug = rawJob.replaceAll('[^a-z0-9]+', '-').replaceAll('(^-+|-+$)', '')
+                    if (jobSlug.length() > 24) {
+                        jobSlug = jobSlug.substring(0, 24).replaceAll('-+$', '')
+                    }
+                    if (!jobSlug) {
+                        jobSlug = 'job'
+                    }
+
                     env.SMARTCAMPUS_IMAGE_TAG = "sha-${env.GIT_FULL_SHA}"
                     env.SMARTCAMPUS_IMAGE_REF = "${env.SMARTCAMPUS_IMAGE_NAME}:${env.SMARTCAMPUS_IMAGE_TAG}"
-                    env.COMPOSE_PROJECT_NAME  = "smartcampus-ci-b${env.BUILD_NUMBER}-${env.GIT_SHORT_SHA}".toLowerCase()
+                    env.COMPOSE_PROJECT_NAME  = "smartcampus-ci-${jobSlug}-b${env.BUILD_NUMBER}-${env.GIT_SHORT_SHA}".toLowerCase()
 
                     def tmpBase = env.WORKSPACE_TMP ?: (isUnix() ? '/tmp' : env.TEMP)
                     env.COMPOSE_ENV_FILE = isUnix()
@@ -98,28 +120,40 @@ pipeline {
                         : "${tmpBase}\\${env.COMPOSE_PROJECT_NAME}.env"
 
                     echo "=== Revision retenue ==="
+                    echo "Job           : ${env.JOB_NAME} (#${env.BUILD_NUMBER})"
                     echo "Commit SHA    : ${env.GIT_FULL_SHA} (${env.GIT_SHORT_SHA})"
                     echo "Build Date    : ${env.BUILD_DATE_UTC}"
                     echo "Image Target  : ${env.SMARTCAMPUS_IMAGE_REF}"
                     echo "Compose Proj  : ${env.COMPOSE_PROJECT_NAME}"
-                    echo "Untrusted PR  : ${env.IS_UNTRUSTED_PR}"
                     echo "Failure Drill : ${params.RUN_CONTROLLED_FAILURE_DRILL == true}"
                 }
             }
         }
 
-        stage('2. Prerequisites & Environment') {
+        stage('2. Prerequisites & CI Script Self-Tests') {
             options {
                 timeout(time: 5, unit: 'MINUTES')
             }
             steps {
                 script {
-                    def skipDockerFlag = (env.IS_UNTRUSTED_PR == 'true') ? '-SkipDockerChecks' : ''
-                    def skipDockerSh   = (env.IS_UNTRUSTED_PR == 'true') ? 'true' : 'false'
-                    runCiStep(
+                    // Sur Linux, pwsh (PowerShell 7+) est explicitement obligatoire et verifie ici
+                    if (isUnix()) {
+                        sh '''
+                            if ! command -v pwsh >/dev/null 2>&1; then
+                                echo "ERREUR : pwsh (PowerShell 7+) est requis sur les agents Linux pour executer les scripts CI communs backend/scripts/ci-*.ps1." >&2
+                                exit 1
+                            fi
+                        '''
+                    }
+
+                    runPsScript(
                         'backend/scripts/ci-check-prereqs.ps1',
-                        "-WorkspaceRoot \"${env.WORKSPACE}\" -OutputJson \"${env.CI_ARTIFACTS_DIR}/prereqs-summary.json\" ${skipDockerFlag}".trim(),
-                        "sh backend/scripts/ci-linux.sh prereqs ${skipDockerSh}"
+                        "-WorkspaceRoot \"${env.WORKSPACE}\" -OutputJson \"${env.CI_ARTIFACTS_DIR}/prereqs-summary.json\""
+                    )
+
+                    runPsScript(
+                        'backend/scripts/test-ci-scripts.ps1',
+                        "-ScriptsDir \"${env.WORKSPACE}/backend/scripts\""
                     )
                 }
             }
@@ -132,29 +166,21 @@ pipeline {
             steps {
                 script {
                     boolean failureDrill = (params.RUN_CONTROLLED_FAILURE_DRILL == true)
-                    boolean runPostgresIt = (!failureDrill && env.IS_UNTRUSTED_PR != 'true')
 
-                    def mavenArgsSh = ''
                     if (failureDrill) {
                         echo "=== MODE ECHEC VOLONTAIRE CONTROLE ACTIVE (SC-28) ==="
-                        mavenArgsSh = '-B clean verify -Pci-failure-drill -Dsmartcampus.ci.injectFailure=true'
-                    } else if (runPostgresIt) {
-                        mavenArgsSh = '-B clean verify -Ppostgres-it'
-                    } else {
-                        echo "=== MODE PR NON FIABLE : execution H2 uniquement (sans acces demon Docker) ==="
-                        mavenArgsSh = '-B clean verify'
                     }
 
-                    def mavenExitCode = 0
                     try {
                         if (isUnix()) {
+                            def mavenArgsSh = failureDrill
+                                ? '-B clean verify -Pci-failure-drill -Dsmartcampus.ci.injectFailure=true'
+                                : '-B clean verify -Ppostgres-it'
                             sh "cd backend/demo && chmod +x ./mvnw && ./mvnw ${mavenArgsSh}"
                         } else {
                             def psArrayLiteral = failureDrill
                                 ? '@("-B", "clean", "verify", "-Pci-failure-drill", "-Dsmartcampus.ci.injectFailure=true")'
-                                : (runPostgresIt
-                                    ? '@("-B", "clean", "verify", "-Ppostgres-it")'
-                                    : '@("-B", "clean", "verify")')
+                                : '@("-B", "clean", "verify", "-Ppostgres-it")'
                             powershell """
                                 \$ErrorActionPreference = 'Continue'
                                 Set-Location -LiteralPath (Join-Path \$env:WORKSPACE 'backend\\demo')
@@ -167,9 +193,6 @@ pipeline {
                                 }
                             """
                         }
-                    } catch (err) {
-                        mavenExitCode = 1
-                        throw err
                     } finally {
                         // Publie systematiquement les rapports JUnit XML, y compris en cas d'echec
                         junit(
@@ -179,39 +202,30 @@ pipeline {
                         )
                     }
 
-                    // Verification stricte : refuse rapports manquants, echecs, erreurs, skipped et double comptage H2
-                    def requireFailsafePs = runPostgresIt ? '-RequireFailsafe' : ''
-                    def requireFailsafeSh = runPostgresIt ? 'true' : 'false'
-                    runCiStep(
+                    // Controle strict contre la reference minimale centralisee (232 H2 + 163 PG17 = 395)
+                    runPsScript(
                         'backend/scripts/ci-verify-junit.ps1',
-                        "-TargetDir \"backend/demo/target\" ${requireFailsafePs} -OutputJson \"${env.CI_ARTIFACTS_DIR}/junit-summary.json\"".trim(),
-                        "sh backend/scripts/ci-linux.sh verify-junit backend/demo/target ${requireFailsafeSh}"
+                        "-TargetDir \"backend/demo/target\" -RequireFailsafe -BaselineFile \"${env.JUNIT_BASELINE_FILE}\" -OutputJson \"${env.CI_ARTIFACTS_DIR}/junit-summary.json\""
                     )
                 }
             }
         }
 
         stage('4. Docker Build & Image Verification') {
-            when {
-                expression { env.IS_UNTRUSTED_PR != 'true' }
-            }
             options {
                 timeout(time: 10, unit: 'MINUTES')
             }
             steps {
                 script {
-                    runCiStep(
+                    runPsScript(
                         'backend/scripts/ci-build-and-verify-image.ps1',
-                        "-ImageName \"${env.SMARTCAMPUS_IMAGE_NAME}\" -ImageTag \"${env.SMARTCAMPUS_IMAGE_TAG}\" -VcsRef \"${env.GIT_FULL_SHA}\" -BuildDateUtc \"${env.BUILD_DATE_UTC}\" -WorkspaceRoot \"${env.WORKSPACE}\" -OutputJson \"${env.CI_ARTIFACTS_DIR}/docker-image-summary.json\" -ImageIdFile \"${env.CI_ARTIFACTS_DIR}/image-id.txt\"",
-                        "sh backend/scripts/ci-linux.sh build-verify-image \"${env.SMARTCAMPUS_IMAGE_NAME}\" \"${env.GIT_FULL_SHA}\" \"${env.BUILD_DATE_UTC}\""
+                        "-ImageName \"${env.SMARTCAMPUS_IMAGE_NAME}\" -ImageTag \"${env.SMARTCAMPUS_IMAGE_TAG}\" -VcsRef \"${env.GIT_FULL_SHA}\" -BuildDateUtc \"${env.BUILD_DATE_UTC}\" -WorkspaceRoot \"${env.WORKSPACE}\" -OutputJson \"${env.CI_ARTIFACTS_DIR}/docker-image-summary.json\" -ImageIdFile \"${env.CI_ARTIFACTS_DIR}/image-id.txt\""
                     )
 
-                    if (fileExists("${env.CI_ARTIFACTS_DIR}/image-id.txt")) {
-                        env.BUILT_IMAGE_ID = readFile("${env.CI_ARTIFACTS_DIR}/image-id.txt").trim()
-                    } else if (isUnix()) {
-                        env.BUILT_IMAGE_ID = sh(script: "docker image inspect --format '{{.Id}}' \"${env.SMARTCAMPUS_IMAGE_REF}\"", returnStdout: true).trim()
+                    if (!fileExists("${env.CI_ARTIFACTS_DIR}/image-id.txt")) {
+                        error("Fichier image-id.txt introuvable apres construction Docker.")
                     }
-
+                    env.BUILT_IMAGE_ID = readFile("${env.CI_ARTIFACTS_DIR}/image-id.txt").trim()
                     if (!env.BUILT_IMAGE_ID) {
                         error("Image ID introuvable apres construction Docker.")
                     }
@@ -221,18 +235,15 @@ pipeline {
         }
 
         stage('5. Docker Compose Isolated Smoke Test') {
-            when {
-                expression { env.IS_UNTRUSTED_PR != 'true' }
-            }
             options {
                 timeout(time: 6, unit: 'MINUTES')
             }
             steps {
                 script {
-                    runCiStep(
+                    env.COMPOSE_INITIALIZED = 'true'
+                    runPsScript(
                         'backend/scripts/ci-compose-smoke.ps1',
-                        "-ProjectName \"${env.COMPOSE_PROJECT_NAME}\" -ImageName \"${env.SMARTCAMPUS_IMAGE_NAME}\" -ImageTag \"${env.SMARTCAMPUS_IMAGE_TAG}\" -ExpectedImageId \"${env.BUILT_IMAGE_ID}\" -EnvFilePath \"${env.COMPOSE_ENV_FILE}\" -WorkspaceRoot \"${env.WORKSPACE}\" -OutputJson \"${env.CI_ARTIFACTS_DIR}/compose-smoke-summary.json\"",
-                        "pwsh -NoProfile -NonInteractive -File backend/scripts/ci-compose-smoke.ps1 -ProjectName \"${env.COMPOSE_PROJECT_NAME}\" -ImageName \"${env.SMARTCAMPUS_IMAGE_NAME}\" -ImageTag \"${env.SMARTCAMPUS_IMAGE_TAG}\" -ExpectedImageId \"${env.BUILT_IMAGE_ID}\" -EnvFilePath \"${env.COMPOSE_ENV_FILE}\" -WorkspaceRoot \"${env.WORKSPACE}\" -OutputJson \"${env.CI_ARTIFACTS_DIR}/compose-smoke-summary.json\""
+                        "-ProjectName \"${env.COMPOSE_PROJECT_NAME}\" -ImageName \"${env.SMARTCAMPUS_IMAGE_NAME}\" -ImageTag \"${env.SMARTCAMPUS_IMAGE_TAG}\" -ExpectedImageId \"${env.BUILT_IMAGE_ID}\" -EnvFilePath \"${env.COMPOSE_ENV_FILE}\" -WorkspaceRoot \"${env.WORKSPACE}\" -OutputJson \"${env.CI_ARTIFACTS_DIR}/compose-smoke-summary.json\""
                     )
                 }
             }
@@ -268,7 +279,6 @@ pipeline {
   "imageRef": "${env.SMARTCAMPUS_IMAGE_REF}",
   "imageId": "${env.BUILT_IMAGE_ID ?: 'not-built'}",
   "composeProject": "${env.COMPOSE_PROJECT_NAME}",
-  "untrustedPr": ${env.IS_UNTRUSTED_PR == 'true'},
   "controlledFailureDrill": ${params.RUN_CONTROLLED_FAILURE_DRILL == true},
   "frontendModulePresent": ${fileExists('frontend/package.json') || fileExists('package.json')},
   "externalPublishEnabled": false,
@@ -285,17 +295,24 @@ pipeline {
     post {
         always {
             script {
-                // Nettoie EXCLUSIVEMENT le projet Compose ephemere et le fichier .env temporaire de ce build
-                if (env.COMPOSE_PROJECT_NAME) {
+                // Ne lance le nettoyage Docker que si l'etape Compose a reellement ete initialisee
+                if (env.COMPOSE_INITIALIZED == 'true' && env.COMPOSE_PROJECT_NAME) {
                     try {
-                        runCiStep(
+                        runPsScript(
                             'backend/scripts/ci-compose-cleanup.ps1',
-                            "-ProjectName \"${env.COMPOSE_PROJECT_NAME}\" -EnvFilePath \"${env.COMPOSE_ENV_FILE ?: ''}\" -WorkspaceRoot \"${env.WORKSPACE}\"",
-                            "sh backend/scripts/ci-linux.sh compose-cleanup \"${env.COMPOSE_PROJECT_NAME}\" \"${env.COMPOSE_ENV_FILE ?: ''}\""
+                            "-ProjectName \"${env.COMPOSE_PROJECT_NAME}\" -EnvFilePath \"${env.COMPOSE_ENV_FILE ?: ''}\" -WorkspaceRoot \"${env.WORKSPACE}\""
                         )
                     } catch (cleanupErr) {
-                        echo "AVERTISSEMENT nettoyage Compose ephemere : ${cleanupErr.message}"
+                        echo "[CLEANUP FAILURE] Echec ou nettoyage incomplet pour ${env.COMPOSE_PROJECT_NAME} : ${cleanupErr.message}"
+                        // Conserve l'erreur initiale si le build etait deja FAILURE/ABORTED ;
+                        // sinon passe le build au minimum en UNSTABLE (jamais de faux vert).
+                        def currentRes = currentBuild.currentResult
+                        if (currentRes != 'FAILURE' && currentRes != 'ABORTED') {
+                            currentBuild.result = 'UNSTABLE'
+                        }
                     }
+                } else {
+                    echo "Compose non initialise pour ce build — aucun nettoyage Docker necessaire."
                 }
 
                 // Archive uniquement les bilans JSON non sensibles (jamais .env, secrets ni dump d'environnement)
@@ -309,20 +326,19 @@ pipeline {
         failure {
             echo "PIPELINE EN ECHEC — Toutes les etapes aval (build image, test Compose, publication/livraison) restent bloquees."
         }
+        unstable {
+            echo "PIPELINE INSTABLE — Verifiez les rapports ou le nettoyage Docker Compose."
+        }
         success {
-            echo "PIPELINE VERT — Commit ${env.GIT_FULL_SHA} valide (Maven H2 + PostgreSQL 17, Docker durci, Compose isole)."
+            echo "PIPELINE VERT — Commit ${env.GIT_FULL_SHA} valide (Maven H2 + PostgreSQL 17 >= 395, Docker durci, Compose isole et nettoye)."
         }
     }
 }
 
-def runCiStep(String psScript, String psArgs, String shFallback) {
+def runPsScript(String psScript, String psArgs) {
     if (isUnix()) {
         sh """
-            if command -v pwsh >/dev/null 2>&1; then
-                pwsh -NoProfile -NonInteractive -File "${psScript}" ${psArgs}
-            else
-                ${shFallback}
-            fi
+            pwsh -NoProfile -NonInteractive -File "${psScript}" ${psArgs}
         """
     } else {
         def winScript = psScript.replace('/', '\\')
