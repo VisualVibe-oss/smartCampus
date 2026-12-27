@@ -49,10 +49,6 @@ export function addReservationDuration(startIso: string): string {
   return new Date(startMs + RESERVATION_DURATION_MS).toISOString();
 }
 
-/**
- * Résout la date de fin en privilégiant toujours la valeur fournie par le contrat
- * backend, avec calcul à +168 heures écoulées en repli.
- */
 export function resolveReservationEndAt(startAt: string, contractEndAt?: string | null): string {
   if (contractEndAt && !Number.isNaN(Date.parse(contractEndAt))) {
     return contractEndAt;
@@ -60,10 +56,6 @@ export function resolveReservationEndAt(startAt: string, contractEndAt?: string 
   return addReservationDuration(startAt);
 }
 
-/**
- * Miroir exact de ReservationDisplayStatus.from() côté Spring Boot :
- * COMPLETED est dérivé en lecture lorsque CONFIRMED et endAt <= now.
- */
 export function computeDisplayStatus(
   persistedStatus: ReservationStatus,
   endAtIso: string,
@@ -79,10 +71,6 @@ export function computeDisplayStatus(
   return now.getTime() >= endMs ? "COMPLETED" : "CONFIRMED";
 }
 
-/**
- * Miroir des règles métier de ReservationService.cancel() :
- * seul le titulaire peut annuler une réservation CONFIRMED non échue (now < endAt).
- */
 export function canCancelReservation(
   reservation: Pick<ReservationResponse, "userId" | "status" | "endAt">,
   currentUserId: string,
@@ -97,10 +85,6 @@ export function canCancelReservation(
   return now.getTime() < Date.parse(reservation.endAt);
 }
 
-/**
- * Miroir des règles métier de ReservationService.revoke() :
- * seul un ADMIN peut révoquer une réservation CONFIRMED non échue (now < endAt).
- */
 export function canRevokeReservation(
   reservation: Pick<AdminReservationResponse, "status" | "endAt">,
   currentUserRole: Role,
@@ -133,6 +117,33 @@ export function formatTime(iso: string): string {
 
 export function formatDateTime(iso: string): string {
   return `${formatShortDate(iso)} à ${formatTime(iso)}`;
+}
+
+function parseTimezoneOffsetMinutes(offset: string): number {
+  if (offset === "Z") {
+    return 0;
+  }
+  const match = /^([+-])(\d{2}):(\d{2})$/.exec(offset);
+  if (!match) {
+    return 0;
+  }
+  const sign = match[1] === "-" ? -1 : 1;
+  return sign * (Number(match[2]) * 60 + Number(match[3]));
+}
+
+/**
+ * Formate un instant ISO serveur dans le fuseau explicite choisi (`Z`, `+01:00`, `+02:00`),
+ * en mentionnant toujours ce fuseau pour éviter toute ambiguïté.
+ */
+export function formatDateTimeInExplicitZone(iso: string, timezoneOffset: string): string {
+  const utcMs = Date.parse(iso);
+  if (Number.isNaN(utcMs)) {
+    return iso;
+  }
+  const offsetMinutes = parseTimezoneOffsetMinutes(timezoneOffset);
+  const shiftedIso = new Date(utcMs + offsetMinutes * 60 * 1000).toISOString();
+  const zoneLabel = timezoneOffset === "Z" ? "UTC" : `UTC${timezoneOffset}`;
+  return `${formatShortDate(shiftedIso)} à ${formatTime(shiftedIso)} (${zoneLabel})`;
 }
 
 export function formatDateRange(startIso: string, endIso: string): string {
@@ -217,21 +228,24 @@ export function getAvailabilityMeta(status: RoomAvailabilityStatus): {
   switch (status) {
     case "AVAILABLE":
       return {
-        label: "Disponible",
+        label: "Disponible (libre)",
         tone: "confirmed",
-        description: "Aucun créneau confirmé ne chevauche cette fenêtre de 168 heures.",
+        description:
+          "Salle active sans réservation confirmée qui chevauche l'intervalle [début, fin) de 168 heures.",
       };
     case "OCCUPIED":
       return {
         label: "Occupée",
         tone: "revoked",
-        description: "Une réservation confirmée chevauche déjà cette période de 168 heures.",
+        description:
+          "Au moins une réservation confirmée chevauche déjà cet intervalle [début, fin) de 168 heures.",
       };
     case "UNAVAILABLE":
       return {
-        label: "Indisponible",
+        label: "Indisponible (désactivée)",
         tone: "cancelled",
-        description: "Cette salle est actuellement désactivée et n'accepte plus de réservation.",
+        description:
+          "Cette salle est actuellement désactivée par l'administration et ne peut pas être réservée.",
       };
   }
 }

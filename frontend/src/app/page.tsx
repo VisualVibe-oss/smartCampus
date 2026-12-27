@@ -199,22 +199,27 @@ export default function HomePage() {
 
             <div style={{ marginTop: 18, display: "flex", flexDirection: "column", gap: 12 }}>
               <p style={{ fontSize: 14.5, color: "var(--sc-text-secondary)" }}>
-                Les données de réservations personnelles (<code>GET /api/reservations/me</code>) et
-                le catalogue des salles (<code>GET /api/rooms</code>) ne sont pas encore raccordés
-                dans cette étape d&apos;authentification.
+                Le <strong>catalogue des salles</strong>, les filtres de recherche et la
+                consultation des disponibilités 168 h (<code>GET /api/rooms</code>) sont
+                raccordés à Spring Boot.
               </p>
               <p style={{ fontSize: 13.5, color: "var(--sc-text-secondary)" }}>
-                Aucune salle ou réservation de démonstration n&apos;est affichée sous une identité
-                réelle.
+                Les réservations personnelles (<code>GET /api/reservations/me</code>) seront
+                raccordées dans une mission dédiée : aucune réservation fictive n&apos;est affichée
+                sous une identité réelle.
               </p>
-              {currentUser?.role === "ADMIN" ? (
-                <div style={{ marginTop: 4 }}>
-                  <Link href="/admin" className="btn btn-primary btn-sm">
+              <div style={{ marginTop: 4, display: "flex", gap: 10, flexWrap: "wrap" }}>
+                <Link href="/rooms" className="btn btn-primary btn-sm">
+                  <Search size={15} aria-hidden="true" />
+                  <span>Explorer le catalogue</span>
+                </Link>
+                {currentUser?.role === "ADMIN" ? (
+                  <Link href="/admin" className="btn btn-secondary btn-sm">
                     <ShieldCheck size={15} aria-hidden="true" />
-                    <span>Accéder à l&apos;administration</span>
+                    <span>Administration</span>
                   </Link>
-                </div>
-              ) : null}
+                ) : null}
+              </div>
             </div>
           </section>
         </div>

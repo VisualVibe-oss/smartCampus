@@ -1,6 +1,6 @@
-# SmartCampus — Frontend Next.js (UI-01 & UI-02)
+# SmartCampus — Frontend Next.js (UI-01, UI-02 & UI-03)
 
-Interface web responsive en français construite avec **Next.js App Router** et **TypeScript strict**, raccordée à l'authentification réelle Spring Boot (`SC-68`, `SC-71` à `SC-73`, `SC-75`).
+Interface web responsive en français construite avec **Next.js App Router** et **TypeScript strict**, raccordée à l'authentification réelle Spring Boot (`SC-68`, `SC-71` à `SC-73`, `SC-75`) ainsi qu'au catalogue réel des salles, filtres combinables et vérification de disponibilité 168 h (`SC-22/SC-82`, `SC-24/SC-85`, `SC-25/SC-89`).
 
 ## Prérequis et commandes
 
@@ -52,7 +52,8 @@ Aucune clé privée, aucun mot de passe et aucun jeton ne doivent être placés 
   - `200 OK` pour `ADMIN` ;
   - `403 Forbidden` pour `STUDENT` et `STAFF` : affiche l'écran `Accès refusé` **sans fermer la session** ;
   - `401 Unauthorized` : efface l'état local et redirige vers `/login?reason=expired`.
-- En mode API, les pages métier non encore branchées (`GET /api/rooms`, `GET /api/reservations/me`, tableaux admin CRUD) affichent un état explicite d'indisponibilité et **n'affichent jamais de données de démonstration sous une identité réelle**.
+- En mode API, les écrans **Catalogue des salles** (`GET /api/rooms`, `GET /api/equipment`), **Fiche salle** (`GET /api/rooms/{id}`) et **Disponibilité 168 h** (`GET /api/rooms/{id}/availability?startAt=<ISO-8601-avec-fuseau>`) sont raccordés en lecture seule (la consultation ne bloque jamais un créneau).
+- Les pages métier non encore branchées (`GET /api/reservations/me`, tableaux admin CRUD) affichent un état explicite d'indisponibilité et **n'affichent jamais de données de démonstration sous une identité réelle**.
 
 ## Exécuter la validation E2E contre un backend Spring Boot isolé
 

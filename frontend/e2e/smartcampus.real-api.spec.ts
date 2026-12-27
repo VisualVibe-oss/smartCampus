@@ -102,7 +102,6 @@ test.describe("Intégration réelle Next.js ↔ Spring Boot (mode opaque par dé
     const meResp = await meRespPromise;
     expect(meResp.status()).toBe(200);
     await expect(page.getByTestId("me-verification-feedback")).toContainText("Étudiant Démo");
-    await maybeCapture(page, "ui02-real-home-student-1440.png");
 
     // 4) Rechargement complet en mode opaque -> redirection /login?next=%2Fadmin puis connexion STUDENT -> vrai 403 serveur sur /admin
     await page.goto("/admin");
@@ -126,7 +125,6 @@ test.describe("Intégration réelle Next.js ↔ Spring Boot (mode opaque par dé
     await expect(page).toHaveURL(/\/admin$/);
     await expect(page.getByTestId("access-denied-view")).toBeVisible();
     await expect(page.getByText("403 · Accès refusé")).toBeVisible();
-    await maybeCapture(page, "ui02-real-admin-403-student-1440.png");
 
     // La session reste active après le 403 : retour à l'accueil toujours connecté !
     await page.getByRole("link", { name: "Retour à l'accueil" }).click();
@@ -142,13 +140,11 @@ test.describe("Intégration réelle Next.js ↔ Spring Boot (mode opaque par dé
     expect(logoutResp.status()).toBe(204);
     await expect(page).toHaveURL(/\/login$/);
 
-    // L'ancien jeton (capturé avant logout) est désormais refusé par Spring Boot (401)
     const oldTokenCheck = await request.get("/api/auth/me", {
       headers: { Authorization: `Bearer ${capturedToken}` },
     });
     expect(oldTokenCheck.status()).toBe(401);
 
-    // Retour sur une page protégée -> redirigé vers /login
     await page.goto("/");
     await expect(page).toHaveURL(/\/login/);
   });
@@ -170,7 +166,12 @@ test.describe("Intégration réelle Next.js ↔ Spring Boot (mode opaque par dé
     await expect(page.getByTestId("access-denied-view")).toBeVisible();
     await expect(page.getByTestId("sidebar-user-name")).toHaveText(ACCOUNTS.staff.expectedName);
     await expect(page.getByTestId("sidebar-user-role")).toHaveText(ACCOUNTS.staff.expectedRole);
-    await expect(page.getByRole("link", { name: "Administration" })).toHaveCount(0);
+    await expect(page.getByRole("link", { name: "Administration", exact: true })).toHaveCount(0);
+
+    // STAFF accède normalement au catalogue réel des salles (GET /api/rooms -> 200)
+    await page.getByRole("link", { name: "Catalogue des salles" }).click();
+    await expect(page).toHaveURL(/\/rooms$/);
+    await expect(page.getByTestId("rooms-result-count")).toContainText("10 salles actives");
 
     await page.getByRole("button", { name: "Déconnexion" }).click();
     await expect(page).toHaveURL(/\/login$/);
@@ -194,27 +195,192 @@ test.describe("Intégration réelle Next.js ↔ Spring Boot (mode opaque par dé
     await expect(page).toHaveURL(/\/$/);
     await expect(page.getByTestId("sidebar-user-name")).toHaveText(ACCOUNTS.admin.expectedName);
     await expect(page.getByTestId("sidebar-user-role")).toHaveText(ACCOUNTS.admin.expectedRole);
-    await expect(page.getByRole("link", { name: "Administration", exact: true })).toBeVisible();
+    const mainNav = page.getByRole("navigation", { name: "Navigation principale" });
+    await expect(mainNav.getByRole("link", { name: "Administration", exact: true })).toBeVisible();
 
     const adminProbePromise = page.waitForResponse((res) => res.url().includes("/api/admin/rooms"));
-    await page.getByRole("link", { name: "Administration", exact: true }).click();
+    await mainNav.getByRole("link", { name: "Administration", exact: true }).click();
     const adminProbe = await adminProbePromise;
     expect(adminProbe.status()).toBe(200);
 
     await expect(page).toHaveURL(/\/admin$/);
     await expect(page.getByTestId("admin-server-verified")).toBeVisible();
-    await maybeCapture(page, "ui02-real-admin-200-1440.png");
 
     for (const vp of viewports) {
       await page.setViewportSize({ width: vp.width, height: vp.height });
       await assertNoHorizontalOverflow(page, `/admin real API @ ${vp.name}`);
-      if (vp.name === "mobile-360") {
-        await maybeCapture(page, "ui02-real-admin-200-360.png");
-      }
     }
 
     await assertNoBrowserStorageTokens(page);
     await page.getByRole("button", { name: "Ouvrir le menu de navigation" }).click();
+    await page.getByRole("button", { name: "Déconnexion" }).click();
+    await expect(page).toHaveURL(/\/login$/);
+  });
+
+  test("UI-03 Catalogue réel, filtres combinés, retour fiche, 3 états de disponibilité (chevauchement + adjacent 168 h) et responsive", async ({
+    page,
+    request,
+  }) => {
+    // Préparation isolée sur la base H2 jetable uniquement :
+    // - récupère l'UUID de SCI-101 (active) et ADM-201 (désactivée) via l'API réelle
+    // - crée UNE réservation de test sur SCI-101 [2027-06-01T08:00:00Z, 2027-06-08T08:00:00Z)
+    //   afin de valider contre Spring Boot réel OCCUPIED (chevauchement) et AVAILABLE (adjacent)
+    const adminLoginRes = await request.post("/api/auth/login", {
+      data: { email: ACCOUNTS.admin.email, password: ACCOUNTS.admin.password },
+    });
+    expect(adminLoginRes.status()).toBe(200);
+    const adminToken = ((await adminLoginRes.json()) as { token: string }).token;
+
+    const adminRoomsRes = await request.get("/api/admin/rooms", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    expect(adminRoomsRes.status()).toBe(200);
+    const allRooms = (await adminRoomsRes.json()) as Array<{
+      id: string;
+      code: string;
+      active: boolean;
+    }>;
+    const sci101 = allRooms.find((r) => r.code === "SCI-101");
+    const adm201 = allRooms.find((r) => r.code === "ADM-201" && !r.active);
+    expect(sci101).toBeDefined();
+    expect(adm201).toBeDefined();
+
+    const seedRes = await request.post("/api/reservations", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+      data: { roomId: sci101!.id, startAt: "2027-06-01T08:00:00Z" },
+    });
+    expect([201, 409]).toContain(seedRes.status());
+
+    // Déconnecte le jeton de préparation
+    await request.post("/api/auth/logout", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+
+    // Parcours navigateur réel en tant que STUDENT
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto("/login");
+    await page.getByLabel("Adresse e-mail", { exact: true }).fill(ACCOUNTS.student.email);
+    await page.getByLabel("Mot de passe", { exact: true }).fill(ACCOUNTS.student.password);
+    await page.getByRole("button", { name: "Se connecter" }).click();
+    await expect(page).toHaveURL(/\/$/);
+
+    // Ouvre le catalogue par lien interne Next.js (conserve la session en mémoire)
+    const initialRoomsPromise = page.waitForResponse(
+      (res) => res.url().endsWith("/api/rooms") && res.status() === 200
+    );
+    await page.getByRole("link", { name: "Trouver une salle" }).click();
+    await initialRoomsPromise;
+    await expect(page).toHaveURL(/\/rooms$/);
+
+    // 10 salles actives, aucune salle désactivée (ADM-201 / INFO-201 absentes)
+    await expect(page.getByTestId("rooms-result-count")).toContainText("10 salles actives");
+    await expect(page.getByTestId("room-card-ADM-101")).toBeVisible();
+    await expect(page.getByTestId("room-card-SCI-301")).toBeVisible();
+    await expect(page.getByTestId("room-card-ADM-201")).toHaveCount(0);
+    await expect(page.getByTestId("room-card-INFO-201")).toHaveCount(0);
+
+    // Filtres combinés : bâtiment Sciences + capacité min 35 + équipement Projecteur
+    await page.getByLabel("Bâtiment", { exact: true }).selectOption("Sciences");
+    await page.getByLabel("Capacité minimale", { exact: true }).fill("35");
+    await page.getByLabel("Équipement", { exact: true }).selectOption({ label: "Projecteur" });
+    await page.getByRole("button", { name: "Filtrer" }).click();
+
+    await expect(page.getByTestId("rooms-result-count")).toContainText("2 salles actives");
+    await expect(page.getByTestId("room-card-SCI-101")).toBeVisible();
+    await expect(page.getByTestId("room-card-SCI-301")).toBeVisible();
+    await expect(page.getByTestId("room-card-ADM-101")).toHaveCount(0);
+    await maybeCapture(page, "ui03-real-catalogue-filtered-1440.png");
+
+    // Accès fiche SCI-101 + retour au catalogue en conservant les filtres
+    await page
+      .getByTestId("room-card-SCI-101")
+      .getByRole("link", { name: "Voir la fiche et la disponibilité" })
+      .click();
+    await expect(page).toHaveURL(new RegExp(`/rooms/${sci101!.id}`));
+    await expect(page.getByTestId("room-detail-card")).toContainText("Salle de cours Lavoisier");
+    await expect(page.getByTestId("room-detail-equipments")).toContainText("Projecteur");
+    await expect(page.getByText(/ne bloque pas le créneau/i)).toBeVisible();
+
+    // 1) Chevauchement réel [2027-06-03, 2027-06-10) vs [2027-06-01, 2027-06-08) -> OCCUPIED
+    await page.getByLabel("Date de début").fill("2027-06-03");
+    await page.getByLabel("Heure de début").fill("10:00");
+    await page.getByLabel("Fuseau horaire explicite").selectOption("Z");
+    const occPromise = page.waitForResponse(
+      (res) => res.url().includes("/availability?") && res.status() === 200
+    );
+    await page.getByTestId("check-availability-btn").click();
+    await occPromise;
+    await expect(page.getByTestId("availability-result-box")).toContainText("Occupée");
+    await maybeCapture(page, "ui03-real-room-occupied-1440.png");
+
+    // 2) Créneau adjacent exact [2027-06-08T08:00:00Z, 2027-06-15T08:00:00Z) -> efface l'ancien résultat puis AVAILABLE
+    await page.getByLabel("Date de début").fill("2027-06-08");
+    await expect(page.getByTestId("availability-result-box")).toHaveCount(0);
+    await page.getByLabel("Heure de début").fill("08:00");
+    const availPromise = page.waitForResponse(
+      (res) => res.url().includes("/availability?") && res.status() === 200
+    );
+    await page.getByTestId("check-availability-btn").click();
+    await availPromise;
+    await expect(page.getByTestId("availability-result-box")).toContainText("Disponible (libre)");
+    await expect(page.getByTestId("availability-end")).toContainText("15 juin 2027");
+    await maybeCapture(page, "ui03-real-room-available-1440.png");
+
+    // 3) Date passée -> erreur de validation explicite
+    await page.getByLabel("Date de début").fill("2020-01-01");
+    await page.getByTestId("check-availability-btn").click();
+    await expect(page.getByTestId("availability-error-banner")).toContainText("futur");
+
+    // Retour au catalogue -> les filtres Sciences + 35 + Projecteur sont conservés !
+    await page.getByTestId("back-to-catalogue").click();
+    await expect(page).toHaveURL(/\/rooms\?.*building=Sciences/);
+    await expect(page.getByLabel("Bâtiment")).toHaveValue("Sciences");
+    await expect(page.getByLabel("Capacité minimale")).toHaveValue("35");
+    await expect(page.getByTestId("rooms-result-count")).toContainText("2 salles actives");
+
+    // Recherche vide + réinitialisation (validation clavier Entrée)
+    const nameInput = page.getByLabel("Nom de salle");
+    await nameInput.fill("IntrouvableXYZ");
+    await nameInput.press("Enter");
+    await expect(page.getByText("Aucune salle ne correspond à ces critères")).toBeVisible();
+    await page.getByRole("button", { name: "Réinitialiser les filtres" }).first().click();
+    await expect(page.getByTestId("rooms-result-count")).toContainText("10 salles actives");
+
+    // Vérification responsive 360 / 768 / 1440 px sur /rooms
+    for (const vp of [
+      { name: "mobile-360", width: 360, height: 800 },
+      { name: "tablet-768", width: 768, height: 1024 },
+      { name: "desktop-1440", width: 1440, height: 900 },
+    ] as const) {
+      await page.setViewportSize({ width: vp.width, height: vp.height });
+      await assertNoHorizontalOverflow(page, `/rooms real API @ ${vp.name}`);
+      if (vp.name === "mobile-360") {
+        await maybeCapture(page, "ui03-real-catalogue-mobile-360.png");
+      }
+    }
+
+    // 4) Salle désactivée (ADM-201) -> accès par lien direct protégé -> connexion -> fiche Désactivée + UNAVAILABLE confirmé par Spring Boot
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`/rooms/${adm201!.id}`);
+    await expect(page).toHaveURL(new RegExp(`/login\\?next=%2Frooms%2F${adm201!.id}`));
+    await page.getByLabel("Adresse e-mail", { exact: true }).fill(ACCOUNTS.student.email);
+    await page.getByLabel("Mot de passe", { exact: true }).fill(ACCOUNTS.student.password);
+    await page.getByRole("button", { name: "Se connecter" }).click();
+    await expect(page).toHaveURL(new RegExp(`/rooms/${adm201!.id}$`));
+    await expect(page.getByTestId("room-inactive-banner")).toBeVisible();
+    await page.getByLabel("Date de début").fill("2027-06-15");
+    await page.getByLabel("Heure de début").fill("08:00");
+    const unavailPromise = page.waitForResponse(
+      (res) => res.url().includes("/availability?") && res.status() === 200
+    );
+    await page.getByTestId("check-availability-btn").click();
+    await unavailPromise;
+    await expect(page.getByTestId("availability-result-box")).toContainText(
+      "Indisponible (désactivée)"
+    );
+    await maybeCapture(page, "ui03-real-room-unavailable-1440.png");
+
+    await assertNoBrowserStorageTokens(page);
     await page.getByRole("button", { name: "Déconnexion" }).click();
     await expect(page).toHaveURL(/\/login$/);
   });
