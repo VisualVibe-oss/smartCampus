@@ -5,7 +5,9 @@ const PROD_PORT = Number(process.env.PLAYWRIGHT_PROD_PORT ?? 3011);
 const REAL_PORT = Number(process.env.PLAYWRIGHT_REAL_PORT ?? 3012);
 const FIXED_DEMO_NOW = process.env.NEXT_PUBLIC_DEMO_NOW ?? "2027-01-04T08:00:00.000Z";
 const REAL_API_TARGET = process.env.SMARTCAMPUS_API_INTERNAL_URL?.trim() || "";
+const REAL_USE_PROD = process.env.PLAYWRIGHT_REAL_USE_PROD === "true";
 const PROD_DIST_DIR = process.env.PLAYWRIGHT_PROD_DIST_DIR?.trim() || ".next";
+const REAL_PROD_DIST_DIR = process.env.PLAYWRIGHT_REAL_DIST_DIR?.trim() || PROD_DIST_DIR;
 
 const baseEnvWithoutInternalApi = { ...process.env };
 delete baseEnvWithoutInternalApi.SMARTCAMPUS_API_INTERNAL_URL;
@@ -66,17 +68,25 @@ if (REAL_API_TARGET) {
     },
   });
   webServer.push({
-    command: `npx next dev --hostname 127.0.0.1 --port ${REAL_PORT}`,
+    command: REAL_USE_PROD
+      ? `npx next start --hostname 127.0.0.1 --port ${REAL_PORT}`
+      : `npx next dev --hostname 127.0.0.1 --port ${REAL_PORT}`,
     url: `http://127.0.0.1:${REAL_PORT}/login`,
     reuseExistingServer: false,
     timeout: 120_000,
     stderr: "pipe",
-    env: {
-      ...process.env,
-      NEXT_DIST_DIR: ".next-real",
-      NEXT_PUBLIC_DEMO_MODE: "false",
-      SMARTCAMPUS_API_INTERNAL_URL: REAL_API_TARGET,
-    },
+    env: REAL_USE_PROD
+      ? {
+          ...process.env,
+          NEXT_DIST_DIR: REAL_PROD_DIST_DIR,
+          SMARTCAMPUS_API_INTERNAL_URL: REAL_API_TARGET,
+        }
+      : {
+          ...process.env,
+          NEXT_DIST_DIR: ".next-real",
+          NEXT_PUBLIC_DEMO_MODE: "false",
+          SMARTCAMPUS_API_INTERNAL_URL: REAL_API_TARGET,
+        },
   });
 }
 

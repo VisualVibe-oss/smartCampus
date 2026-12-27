@@ -15,6 +15,8 @@ export function ModalDialog({ open, title, description, onClose, children }: Mod
   const titleId = useId();
   const descriptionId = useId();
   const panelRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open) {
@@ -23,14 +25,14 @@ export function ModalDialog({ open, title, description, onClose, children }: Mod
     const previousFocus = document.activeElement as HTMLElement | null;
     const panel = panelRef.current;
     const focusable = panel?.querySelector<HTMLElement>(
-      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      'input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled]), [href], [tabindex]:not([tabindex="-1"])'
     );
     focusable?.focus();
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener("keydown", handleKeyDown);
@@ -39,7 +41,7 @@ export function ModalDialog({ open, title, description, onClose, children }: Mod
       window.removeEventListener("keydown", handleKeyDown);
       previousFocus?.focus?.();
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) {
     return null;

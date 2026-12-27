@@ -10,16 +10,11 @@ import {
   Power,
   RotateCcw,
   Search,
-  ShieldCheck,
 } from "lucide-react";
+import { AdminApiWorkspace } from "@/components/admin/AdminApiWorkspace";
 import { AppShell } from "@/components/AppShell";
 import { ModalDialog } from "@/components/ModalDialog";
-import {
-  AccessDeniedState,
-  ApiUnavailableState,
-  EmptyState,
-  ErrorState,
-} from "@/components/StateView";
+import { AccessDeniedState, EmptyState, ErrorState } from "@/components/StateView";
 import { ReservationStatusBadge, RoomActiveBadge } from "@/components/StatusBadge";
 import { useSmartCampus } from "@/context/SmartCampusContext";
 import { ApiBoundaryError, type AdminAccessCheckResult } from "@/lib/api-boundary";
@@ -310,28 +305,7 @@ export default function AdminDashboardPage() {
             onRetry={() => void runServerAdminCheck()}
           />
         ) : apiGuard.status === "authorized" ? (
-          <>
-            <div className="page-header">
-              <div className="card-header-row">
-                <h1 className="page-title">Gestion du campus</h1>
-                <span className="badge badge-confirmed" data-testid="admin-server-verified">
-                  <ShieldCheck size={14} aria-hidden="true" />
-                  <span>
-                    Accès ADMIN confirmé par le serveur (HTTP {apiGuard.result.status})
-                  </span>
-                </span>
-              </div>
-              <p className="page-subtitle">
-                Autorisation validée par Spring Boot sur <code>{apiGuard.result.endpoint}</code>.
-              </p>
-            </div>
-
-            <ApiUnavailableState
-              title="Tableaux d'administration métier à raccorder"
-              description="Le contrôle d'accès administrateur est actif côté serveur. Le chargement complet des réservations (SC-127), la révocation et l'édition des salles seront raccordés dans la prochaine mission sans afficher de données fictives."
-              endpointHint="GET /api/admin/reservations · PATCH /api/admin/reservations/{id}/revoke · PATCH /api/admin/rooms/{id}"
-            />
-          </>
+          <AdminApiWorkspace guardResult={apiGuard.result} />
         ) : null
       ) : (
         <>

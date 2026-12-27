@@ -622,4 +622,423 @@ test.describe("Intégration réelle Next.js ↔ Spring Boot (mode opaque par dé
     await page.getByRole("button", { name: "Déconnexion" }).click();
     await expect(page).toHaveURL(/\/login$/);
   });
+
+  test("UI-05 Administration réelle : RBAC, équipements (CRUD + 409), salles (création, PATCH minimal, désactivation/réactivation + maintien réservation), réservations (filtres + révocation visible titulaire + libération créneau) et responsive", async ({
+    page,
+    request,
+  }) => {
+    // Dates relatives dans le futur (aucune date fixe périmée)
+    const futureDate = new Date(Date.now() + 120 * 24 * 60 * 60 * 1000);
+    futureDate.setUTCHours(10, 0, 0, 0);
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const dateStr = `${futureDate.getUTCFullYear()}-${pad(futureDate.getUTCMonth() + 1)}-${pad(
+      futureDate.getUTCDate()
+    )}`;
+    const startAtIso = `${dateStr}T10:00:00Z`;
+    const uniqueSuffix = String(Date.now()).slice(-4);
+    const eqInitialName = `Oscilloscope UI05 ${uniqueSuffix}`;
+    const eqRenamedName = `Oscilloscope Pro ${uniqueSuffix}`;
+    const roomCode = `UI05-${uniqueSuffix}`;
+
+    // 1) Vérification RBAC serveur : STUDENT lit GET /api/equipment (200) mais est refusé (403) sur écritures et /api/admin/**
+    const studentLoginRes = await request.post("/api/auth/login", {
+      data: { email: ACCOUNTS.student.email, password: ACCOUNTS.student.password },
+    });
+    expect(studentLoginRes.status()).toBe(200);
+    const studentToken = ((await studentLoginRes.json()) as { token: string }).token;
+
+    const studentEqGet = await request.get("/api/equipment", {
+      headers: { Authorization: `Bearer ${studentToken}` },
+    });
+    expect(studentEqGet.status()).toBe(200);
+    const studentEqPost = await request.post("/api/equipment", {
+      headers: { Authorization: `Bearer ${studentToken}` },
+      data: { name: "Interdit" },
+    });
+    expect(studentEqPost.status()).toBe(403);
+    const studentAdminRes = await request.get("/api/admin/reservations", {
+      headers: { Authorization: `Bearer ${studentToken}` },
+    });
+    expect(studentAdminRes.status()).toBe(403);
+
+    // 2) Connexion ADMIN dans le navigateur -> /admin
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto("/login");
+    await page.getByLabel("Adresse e-mail", { exact: true }).fill(ACCOUNTS.admin.email);
+    await page.getByLabel("Mot de passe", { exact: true }).fill(ACCOUNTS.admin.password);
+    await page.getByRole("button", { name: "Se connecter" }).click();
+    await expect(page).toHaveURL(/\/$/);
+
+    await page
+      .getByRole("navigation", { name: "Navigation principale" })
+      .getByRole("link", { name: "Administration", exact: true })
+      .click();
+    await expect(page).toHaveURL(/\/admin$/);
+    await expect(page.getByTestId("admin-server-verified")).toHaveText("Espace administrateur");
+    // Aucun message technique sur le raccordement API ni badge HTTP 200
+    await expect(page.getByText(/HTTP 200/)).toHaveCount(0);
+    await expect(page.getByText(/Authentification raccordée/)).toHaveCount(0);
+    // Toutes les salles actives ET désactivées (ADM-201) sont visibles en administration
+    await expect(page.getByTestId("admin-room-row-SCI-101")).toBeVisible();
+    await expect(page.getByTestId("admin-room-row-ADM-201")).toBeVisible();
+
+    // Contrôle géométrique Salles à 1440 px : « Administration » et « Informatique » restent sur 1 ligne sans coupure en milieu de mot
+    const buildingMetrics1440 = await page.evaluate(() => {
+      const rows = Array.from(document.querySelectorAll<HTMLTableRowElement>(".admin-rooms-table tbody tr"));
+      return rows
+        .map((row) => {
+          const cell = row.cells[1];
+          if (!cell) return null;
+          const range = document.createRange();
+          range.selectNodeContents(cell);
+          const lineRects = Array.from(range.getClientRects()).filter((r) => r.width > 0 && r.height > 0);
+          const distinctTops = new Set(lineRects.map((r) => Math.round(r.top)));
+          return {
+            text: cell.textContent?.trim() ?? "",
+            lineCount: distinctTops.size,
+            scrollWidth: cell.scrollWidth,
+            clientWidth: cell.clientWidth,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null && ["Administration", "Informatique"].includes(x.text));
+    });
+    expect(buildingMetrics1440.length).toBeGreaterThan(0);
+    for (const cell of buildingMetrics1440) {
+      expect(cell.scrollWidth, `Débordement cellule bâtiment ${cell.text}`).toBeLessThanOrEqual(
+        cell.clientWidth + 1
+      );
+      expect(cell.lineCount, `Coupure multi-ligne sur ${cell.text}`).toBe(1);
+    }
+    await maybeCapture(page, "ui05b-real-admin-rooms-1440.png");
+
+    // 3) Onglet Équipements : création, doublon 409, renommage, conflit suppression 409 sur Projecteur
+    await page.getByTestId("admin-tab-equipments").click();
+    await expect(page.getByTestId("admin-add-equipment-btn")).toBeVisible();
+
+    await page.getByTestId("admin-add-equipment-btn").click();
+    await page.getByLabel("Nom de l'équipement").fill(eqInitialName);
+    const createEqResPromise = page.waitForResponse(
+      (res) => res.url().endsWith("/api/equipment") && res.request().method() === "POST"
+    );
+    await page.getByTestId("admin-eq-modal-submit").click();
+    const createEqRes = await createEqResPromise;
+    expect(createEqRes.status()).toBe(201);
+    const createdEq = (await createEqRes.json()) as { id: string; name: string };
+    await expect(page.getByTestId(`admin-eq-row-${createdEq.id}`)).toContainText(eqInitialName);
+
+    // Doublon 409
+    await page.getByTestId("admin-add-equipment-btn").click();
+    await page.getByLabel("Nom de l'équipement").fill(eqInitialName);
+    await page.getByTestId("admin-eq-modal-submit").click();
+    await expect(page.getByTestId("admin-eq-modal-error")).toContainText("déjà ce nom");
+    await page.getByRole("dialog").getByRole("button", { name: "Annuler" }).click();
+
+    // Renommage PUT /api/equipment/{id}
+    await page
+      .getByTestId(`admin-eq-row-${createdEq.id}`)
+      .getByRole("button", { name: "Renommer" })
+      .click();
+    await page.getByLabel("Nom de l'équipement").fill(eqRenamedName);
+    await page.getByTestId("admin-eq-modal-submit").click();
+    await expect(page.getByTestId(`admin-eq-row-${createdEq.id}`)).toContainText(eqRenamedName);
+    await maybeCapture(page, "ui05b-real-admin-equipments-1440.png");
+
+    // 4) Onglet Salles : création avec nouvel équipement, conflit suppression équipement 409, PATCH minimal, suppression équipement 204
+    await page.getByTestId("admin-tab-rooms").click();
+    await page.getByTestId("admin-add-room-btn").click();
+    const createRoomDialog = page.getByRole("dialog");
+    await createRoomDialog.getByLabel("Code salle").fill(roomCode);
+    await createRoomDialog.getByLabel("Nom de la salle").fill("Salle Validation UI05");
+    await createRoomDialog.getByLabel("Bâtiment").fill("Sciences");
+    await createRoomDialog.getByLabel("Capacité").fill("24");
+    await createRoomDialog.getByLabel(eqRenamedName).check();
+
+    const createRoomResPromise = page.waitForResponse(
+      (res) => res.url().endsWith("/api/admin/rooms") && res.request().method() === "POST"
+    );
+    await page.getByTestId("admin-room-modal-submit").click();
+    const createRoomRes = await createRoomResPromise;
+    expect(createRoomRes.status()).toBe(201);
+    const createdRoom = (await createRoomRes.json()) as { id: string; code: string };
+    await expect(page.getByTestId(`admin-room-row-${roomCode}`)).toBeVisible();
+
+    // Conflit suppression 409 tant que l'équipement est associé à la salle créée
+    await page.getByTestId("admin-tab-equipments").click();
+    await page
+      .getByTestId(`admin-eq-row-${createdEq.id}`)
+      .getByRole("button", { name: "Supprimer" })
+      .click();
+    await page.getByTestId("admin-confirm-delete-eq-btn").click();
+    await expect(page.getByTestId("admin-eq-delete-error")).toContainText("associé à une salle");
+    await page.getByRole("dialog").getByRole("button", { name: "Annuler" }).click();
+
+    // PATCH partiel minimal sur la salle : capacity 24 -> 36 et equipmentIds: []
+    await page.getByTestId("admin-tab-rooms").click();
+    await page
+      .getByTestId(`admin-room-row-${roomCode}`)
+      .getByRole("button", { name: "Modifier" })
+      .click();
+    const editRoomDialog = page.getByRole("dialog");
+    await editRoomDialog.getByLabel("Capacité").fill("36");
+    await editRoomDialog.getByLabel(eqRenamedName).uncheck();
+
+    const patchReqPromise = page.waitForRequest(
+      (req) => req.url().endsWith(`/api/admin/rooms/${createdRoom.id}`) && req.method() === "PATCH"
+    );
+    const patchResPromise = page.waitForResponse(
+      (res) => res.url().endsWith(`/api/admin/rooms/${createdRoom.id}`) && res.request().method() === "PATCH"
+    );
+    await page.getByTestId("admin-room-modal-submit").click();
+    const patchReq = await patchReqPromise;
+    expect(JSON.parse(patchReq.postData() ?? "{}")).toEqual({
+      capacity: 36,
+      equipmentIds: [],
+    });
+    expect((await patchResPromise).status()).toBe(200);
+    await expect(page.getByTestId(`admin-room-row-${roomCode}`)).toContainText("36 places");
+
+    // Maintenant que l'équipement n'est plus associé, sa suppression réussit (204)
+    await page.getByTestId("admin-tab-equipments").click();
+    await page
+      .getByTestId(`admin-eq-row-${createdEq.id}`)
+      .getByRole("button", { name: "Supprimer" })
+      .click();
+    await page.getByTestId("admin-confirm-delete-eq-btn").click();
+    await expect(page.getByTestId(`admin-eq-row-${createdEq.id}`)).toHaveCount(0);
+
+    // 5) STUDENT réserve la salle UI05-9xx, puis ADMIN la désactive :
+    //    - nouvelle réservation bloquée (400),
+    //    - réservation confirmée existante CONSERVÉE,
+    //    - réactivation rétablit la visibilité dans le catalogue
+    const studentBookRes = await request.post("/api/reservations", {
+      headers: { Authorization: `Bearer ${studentToken}` },
+      data: { roomId: createdRoom.id, startAt: startAtIso },
+    });
+    expect(studentBookRes.status()).toBe(201);
+    const studentReservation = (await studentBookRes.json()) as { id: string };
+
+    await page.getByTestId("admin-tab-rooms").click();
+    await page
+      .getByTestId(`admin-room-row-${roomCode}`)
+      .getByRole("button", { name: "Désactiver" })
+      .click();
+    await page.getByTestId("admin-confirm-toggle-room-btn").click();
+    await expect(page.getByTestId(`admin-room-row-${roomCode}`)).toContainText("Désactivée");
+
+    // Nouvelle réservation sur la salle désactivée -> refusée (400)
+    const blockedBookRes = await request.post("/api/reservations", {
+      headers: { Authorization: `Bearer ${studentToken}` },
+      data: {
+        roomId: createdRoom.id,
+        startAt: new Date(futureDate.getTime() + 14 * 24 * 60 * 60 * 1000).toISOString(),
+      },
+    });
+    expect(blockedBookRes.status()).toBe(400);
+
+    // Réservation existante conservée CONFIRMED
+    const existingResCheck = await request.get(`/api/reservations/${studentReservation.id}`, {
+      headers: { Authorization: `Bearer ${studentToken}` },
+    });
+    expect(existingResCheck.status()).toBe(200);
+    expect(((await existingResCheck.json()) as { status: string }).status).toBe("CONFIRMED");
+
+    // Réactivation -> réapparaît dans GET /api/rooms + bannière de succès qui doit disparaître au changement d'onglet
+    await page
+      .getByTestId(`admin-room-row-${roomCode}`)
+      .getByRole("button", { name: "Réactiver" })
+      .click();
+    await page.getByTestId("admin-confirm-toggle-room-btn").click();
+    await expect(page.getByTestId(`admin-room-row-${roomCode}`)).toContainText("Active");
+    await expect(page.getByTestId("admin-feedback")).toBeVisible();
+
+    // 6) Onglet Réservations : bannière Salles effacée + filtres clairs + Filtres avancés Période + révocation visible titulaire
+    await page.getByTestId("admin-tab-reservations").click();
+    await expect(page.getByTestId("admin-feedback")).toHaveCount(0);
+
+    await page.getByLabel("Salle").selectOption(createdRoom.id);
+    await expect(page.getByTestId("admin-selected-room-hint")).toContainText(roomCode);
+    await page.getByTestId("admin-res-filter-submit").click();
+    await expect(page.getByTestId(`admin-res-row-${studentReservation.id}`)).toBeVisible();
+    await maybeCapture(page, "ui05b-real-admin-reservations-1440.png");
+
+    // Vue desktop des filtres avancés ouverts (Période + explication + Statut brut + Titulaire)
+    await page.getByTestId("admin-res-advanced-toggle").click();
+    await expect(page.getByText("Période", { exact: true })).toBeVisible();
+    await expect(page.getByLabel("Date de début")).toBeVisible();
+    await expect(page.getByLabel("Heure de début")).toBeVisible();
+    await expect(page.getByLabel("Date de fin")).toBeVisible();
+    await expect(page.getByLabel("Heure de fin")).toBeVisible();
+    await expect(page.getByLabel("Fuseau horaire")).toBeVisible();
+    await expect(
+      page.getByText(/chevauchent la période choisie et exclut la borne de fin/i)
+    ).toBeVisible();
+    await maybeCapture(page, "ui05b-real-admin-filters-open-1440.png");
+    await page.getByTestId("admin-res-advanced-toggle").click();
+
+    await page
+      .getByTestId(`admin-res-row-${studentReservation.id}`)
+      .getByRole("button", { name: "Révoquer" })
+      .click();
+    await page
+      .getByRole("dialog")
+      .getByLabel("Motif de révocation (facultatif)")
+      .fill("Audit sécurité UI-05");
+    const revokeResPromise = page.waitForResponse(
+      (res) =>
+        res.url().endsWith(`/api/admin/reservations/${studentReservation.id}/revoke`) &&
+        res.request().method() === "PATCH"
+    );
+    await page.getByTestId("admin-confirm-revoke-btn").click();
+    expect((await revokeResPromise).status()).toBe(200);
+
+    // La ligne préserve le nom du titulaire et bascule en Révoquée avec le motif
+    const revokedRow = page.getByTestId(`admin-res-row-${studentReservation.id}`);
+    await expect(revokedRow).toContainText("Révoquée");
+    await expect(revokedRow).toContainText("Étudiant Démo");
+    await expect(revokedRow).toContainText("Audit sécurité UI-05");
+
+    // Vérifications géométriques & accessibilité à 360, 768 et 1440 px sur les 3 onglets
+    const assertAdminTabsGeometry = async (vpLabel: string, isMobile: boolean) => {
+      const tabChecks = await page.evaluate(() => {
+        const vw = document.documentElement.clientWidth;
+        const tablist = document.querySelector<HTMLElement>('[role="tablist"]');
+        const listRect = tablist?.getBoundingClientRect();
+        const tabs = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+        return tabs.map((tab) => {
+          const rect = tab.getBoundingClientRect();
+          const labelSpan = tab.querySelector("span");
+          const spanRect = labelSpan?.getBoundingClientRect();
+          return {
+            text: tab.textContent?.trim() ?? "",
+            left: rect.left,
+            right: rect.right,
+            height: rect.height,
+            scrollWidth: tab.scrollWidth,
+            clientWidth: tab.clientWidth,
+            spanScrollWidth: labelSpan?.scrollWidth ?? 0,
+            spanClientWidth: labelSpan?.clientWidth ?? 0,
+            spanRight: spanRect?.right ?? rect.right,
+            listRight: listRect?.right ?? vw,
+            viewportWidth: vw,
+          };
+        });
+      });
+
+      expect(tabChecks.map((t) => t.text)).toEqual(["Salles", "Réservations", "Équipements"]);
+      for (const tab of tabChecks) {
+        expect(tab.left, `Onglet ${tab.text} hors bord gauche @ ${vpLabel}`).toBeGreaterThanOrEqual(0);
+        expect(tab.right, `Onglet ${tab.text} dépasse viewport @ ${vpLabel}`).toBeLessThanOrEqual(
+          tab.viewportWidth + 1
+        );
+        expect(tab.right, `Onglet ${tab.text} dépasse tablist @ ${vpLabel}`).toBeLessThanOrEqual(
+          tab.listRight + 1
+        );
+        expect(tab.scrollWidth, `Onglet ${tab.text} tronqué @ ${vpLabel}`).toBeLessThanOrEqual(
+          tab.clientWidth + 1
+        );
+        expect(
+          tab.spanScrollWidth,
+          `Libellé ${tab.text} tronqué @ ${vpLabel}`
+        ).toBeLessThanOrEqual(tab.spanClientWidth + 1);
+        if (isMobile) {
+          expect(tab.height, `Zone tactile onglet ${tab.text} @ ${vpLabel}`).toBeGreaterThanOrEqual(
+            44
+          );
+        }
+      }
+    };
+
+    for (const vp of [
+      { name: "mobile-360", width: 360, height: 800, isMobile: true },
+      { name: "tablet-768", width: 768, height: 1024, isMobile: false },
+      { name: "desktop-1440", width: 1440, height: 900, isMobile: false },
+    ] as const) {
+      await page.setViewportSize({ width: vp.width, height: vp.height });
+      await assertAdminTabsGeometry(vp.name, vp.isMobile);
+      await assertNoHorizontalOverflow(page, `/admin Réservations @ ${vp.name}`);
+
+      // Vérifie qu'aucune heure (.time-nowrap, ex. "10 h 00") ne passe sur 2 lignes
+      const timeHeights = await page.evaluate(() =>
+        Array.from(document.querySelectorAll<HTMLElement>(".time-nowrap"))
+          .filter((el) => el.getBoundingClientRect().height > 0)
+          .map((el) => ({ text: el.textContent?.trim() ?? "", height: el.getBoundingClientRect().height }))
+      );
+      for (const item of timeHeights) {
+        expect(item.height, `Heure coupée "${item.text}" @ ${vp.name}`).toBeLessThanOrEqual(28);
+      }
+
+      if (vp.name === "mobile-360") {
+        // Sur mobile, filtres repliés par défaut avec indicateur du nombre d'actifs
+        const resToggle = page.getByTestId("admin-res-filters-toggle");
+        await expect(resToggle).toBeVisible();
+        await expect(resToggle).toHaveAttribute("aria-expanded", "false");
+        await expect(resToggle).toContainText("Filtres (1 actif)");
+        await maybeCapture(page, "ui05b-real-admin-reservations-360.png");
+
+        // Déplie filtres + filtres avancés sur mobile pour vérifier l'ergonomie et capturer
+        await resToggle.click();
+        await page.getByTestId("admin-res-advanced-toggle").click();
+        await assertNoHorizontalOverflow(page, "/admin Réservations filtres ouverts @ mobile-360");
+        await maybeCapture(page, "ui05b-real-admin-filters-open-360.png");
+        await page.getByTestId("admin-res-advanced-toggle").click();
+        await resToggle.click();
+      }
+
+      // Navigation clavier des onglets (ArrowLeft -> Salles, puis ArrowRight -> Réservations -> Équipements)
+      const resTab = page.getByTestId("admin-tab-reservations");
+      await resTab.focus();
+      await page.keyboard.press("ArrowLeft");
+      await expect(page.getByTestId("admin-tab-rooms")).toHaveAttribute("aria-selected", "true");
+      await assertNoHorizontalOverflow(page, `/admin Salles @ ${vp.name}`);
+      if (vp.name === "mobile-360") {
+        await maybeCapture(page, "ui05b-real-admin-rooms-360.png");
+      }
+
+      await page.keyboard.press("ArrowRight");
+      await page.keyboard.press("ArrowRight");
+      await expect(page.getByTestId("admin-tab-equipments")).toHaveAttribute("aria-selected", "true");
+      await assertNoHorizontalOverflow(page, `/admin Équipements @ ${vp.name}`);
+      if (vp.name === "mobile-360") {
+        await maybeCapture(page, "ui05b-real-admin-equipments-360.png");
+      }
+
+      await page.keyboard.press("ArrowLeft");
+      await expect(page.getByTestId("admin-tab-reservations")).toHaveAttribute("aria-selected", "true");
+    }
+
+    // 7) Côté titulaire (STUDENT) : voit la réservation Révoquée + motif ET le créneau est libéré (AVAILABLE)
+    await request.post("/api/auth/logout", {
+      headers: { Authorization: `Bearer ${studentToken}` },
+    });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.getByRole("button", { name: "Déconnexion" }).click();
+    await expect(page).toHaveURL(/\/login$/);
+
+    await page.getByLabel("Adresse e-mail", { exact: true }).fill(ACCOUNTS.student.email);
+    await page.getByLabel("Mot de passe", { exact: true }).fill(ACCOUNTS.student.password);
+    await page.getByRole("button", { name: "Se connecter" }).click();
+    await expect(page).toHaveURL(/\/$/);
+
+    await page.getByRole("link", { name: "Mes réservations" }).first().click();
+    await expect(page.getByTestId(`my-res-row-${studentReservation.id}`)).toContainText("Révoquée");
+    await expect(page.getByTestId(`my-res-row-${studentReservation.id}`)).toContainText(
+      "Audit sécurité UI-05"
+    );
+
+    // Vérifie la libération réelle du créneau sur la fiche salle
+    await page.getByRole("link", { name: "Catalogue des salles" }).click();
+    await page
+      .getByTestId(`room-card-${roomCode}`)
+      .getByRole("link", { name: "Voir la fiche et la disponibilité" })
+      .click();
+    await page.getByLabel("Date de début").fill(dateStr);
+    await page.getByLabel("Heure de début").fill("10:00");
+    await page.getByLabel("Fuseau horaire explicite").selectOption("Z");
+    await page.getByTestId("check-availability-btn").click();
+    await expect(page.getByTestId("availability-result-box")).toContainText("Disponible (libre)");
+
+    await assertNoBrowserStorageTokens(page);
+    await page.getByRole("button", { name: "Déconnexion" }).click();
+    await expect(page).toHaveURL(/\/login$/);
+  });
 });

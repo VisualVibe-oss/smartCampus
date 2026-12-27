@@ -1,6 +1,6 @@
-# SmartCampus — Frontend Next.js (UI-01 à UI-04)
+# SmartCampus — Frontend Next.js (UI-01 à UI-05)
 
-Interface web responsive en français construite avec **Next.js App Router** et **TypeScript strict**, raccordée à l'authentification réelle Spring Boot (`SC-68`, `SC-71` à `SC-73`, `SC-75`), au catalogue réel des salles et disponibilités 168 h (`SC-22/SC-82`, `SC-24/SC-85`, `SC-25/SC-89`), ainsi qu'à la création, consultation, filtrage et annulation réelle des réservations (`SC-34/SC-108`, `SC-35/SC-112`, `SC-36/SC-115`, `SC-37/SC-118`, `SC-119`).
+Interface web responsive en français construite avec **Next.js App Router** et **TypeScript strict**, raccordée à l'authentification réelle Spring Boot (`SC-68`, `SC-71` à `SC-73`, `SC-75`), au catalogue réel des salles et disponibilités 168 h (`SC-22/SC-82`, `SC-24/SC-85`, `SC-25/SC-89`), à la création, consultation, filtrage et annulation réelle des réservations (`SC-34/SC-108`, `SC-35/SC-112`, `SC-36/SC-115`, `SC-37/SC-118`, `SC-119`), ainsi qu'à l'administration réelle des salles, réservations et équipements (`SC-40` à `SC-43`, `SC-65`, `SC-121`, `SC-124`, `SC-127`, `SC-183` à `SC-185`, `SC-194`, `SC-197`).
 
 ## Prérequis et commandes
 
@@ -52,8 +52,8 @@ Aucune clé privée, aucun mot de passe et aucun jeton ne doivent être placés 
   - `200 OK` pour `ADMIN` ;
   - `403 Forbidden` pour `STUDENT` et `STAFF` : affiche l'écran `Accès refusé` **sans fermer la session** ;
   - `401 Unauthorized` : efface l'état local et redirige vers `/login?reason=expired`.
-- En mode API, les écrans **Catalogue des salles** (`GET /api/rooms`, `GET /api/equipment`), **Fiche salle** (`GET /api/rooms/{id}`), **Disponibilité 168 h** (`GET /api/rooms/{id}/availability?startAt=<ISO-8601-avec-fuseau>`), **Création de réservation** (`POST /api/reservations` avec `{ roomId, startAt }` uniquement), **Mes réservations & tableau de bord** (`GET /api/reservations/me`) et **Annulation** (`PATCH /api/reservations/{id}/cancel`) sont raccordés à Spring Boot.
-- Les tableaux d'administration CRUD (`UI-05` : `GET /api/admin/reservations`, `PATCH /api/admin/reservations/{id}/revoke`, `PATCH /api/admin/rooms/{id}`) affichent un état explicite d'indisponibilité tant qu'ils ne sont pas branchés et **n'affichent jamais de données de démonstration sous une identité réelle**.
+- En mode API, les écrans **Catalogue des salles** (`GET /api/rooms`, `GET /api/equipment`), **Fiche salle** (`GET /api/rooms/{id}`), **Disponibilité 168 h** (`GET /api/rooms/{id}/availability?startAt=<ISO-8601-avec-fuseau>`), **Création de réservation** (`POST /api/reservations` avec `{ roomId, startAt }` uniquement), **Mes réservations & tableau de bord** (`GET /api/reservations/me`), **Annulation** (`PATCH /api/reservations/{id}/cancel`) et **Administration** (`GET/POST /api/admin/rooms`, `PATCH /api/admin/rooms/{id}`, `GET /api/admin/reservations`, `PATCH /api/admin/reservations/{id}/revoke`, `GET/POST/PUT/DELETE /api/equipment`) sont raccordés à Spring Boot.
+- Aucune donnée de démonstration n'est jamais affichée sous une session réelle. La gestion des comptes utilisateurs reste hors périmètre.
 
 ## Exécuter la validation E2E contre un backend Spring Boot isolé
 

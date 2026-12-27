@@ -56,6 +56,19 @@ export interface RoomResponse {
   equipments: EquipmentSummary[];
 }
 
+export interface EquipmentRequest {
+  name: string;
+}
+
+export interface RoomCreateRequest {
+  code: string;
+  name: string;
+  building: string;
+  capacity: number;
+  active?: boolean;
+  equipmentIds: string[];
+}
+
 export interface RoomPatchRequest {
   code?: string;
   name?: string;
@@ -142,11 +155,16 @@ export const SPRING_BOOT_ENDPOINTS = {
   roomDetail: "GET /api/rooms/{id}",
   roomAvailability: "GET /api/rooms/{id}/availability?startAt=<ISO-8601>",
   equipmentList: "GET /api/equipment",
+  equipmentCreate: "POST /api/equipment",
+  equipmentUpdate: "PUT /api/equipment/{id}",
+  equipmentDelete: "DELETE /api/equipment/{id}",
   myReservations: "GET /api/reservations/me",
   createReservation: "POST /api/reservations",
   cancelReservation: "PATCH /api/reservations/{id}/cancel",
+  adminUsers: "GET /api/admin/users",
   adminReservations: "GET /api/admin/reservations",
   adminRevokeReservation: "PATCH /api/admin/reservations/{id}/revoke",
   adminRooms: "GET /api/admin/rooms",
+  adminCreateRoom: "POST /api/admin/rooms",
   adminPatchRoom: "PATCH /api/admin/rooms/{id}",
 } as const;
