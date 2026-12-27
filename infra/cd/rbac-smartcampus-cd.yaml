@@ -1,0 +1,132 @@
+# ==============================================================================
+# RBAC Kubernetes moindre privilege pour le job Jenkins SmartCampus-CD (SC-47)
+#
+# Principes de securite :
+#   - Aucun cluster-admin.
+#   - Droits d'ecriture strictement limites au Deployment "smartcampus" dans
+#     le namespace "smartcampus-test" uniquement.
+#   - Aucun droit de creation, modification, suppression ou rotation sur :
+#     Secrets, ConfigMaps, PersistentVolumeClaims, Deployment "postgres",
+#     Service "postgres" ni Namespace.
+#   - Lecture seule sur le Secret "smartcampus-db-secret" uniquement pour
+#     verifier sa presence (le pipeline CD n'affiche jamais ses donnees).
+#   - Lecture seule minimale sur le Namespace "smartcampus-test" et les Nodes
+#     pour verifier l'etat Active, les labels et le runtime (containerRuntimeVersion).
+#
+# Application manuelle par un administrateur cluster avant le premier deploiement :
+#   kubectl --context docker-desktop apply -f infra/cd/rbac-smartcampus-cd.yaml
+# ==============================================================================
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: smartcampus-cd-deployer
+  namespace: smartcampus-test
+  labels:
+    application: smartcampus
+    component: cd-deployer
+    managed-by: smartcampus-cd
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: smartcampus-cd-deployer-role
+  namespace: smartcampus-test
+  labels:
+    application: smartcampus
+    component: cd-deployer
+rules:
+  # Mise a jour ciblee UNIQUEMENT du Deployment applicatif backend "smartcampus"
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: ["smartcampus"]
+    verbs: ["get", "patch", "update"]
+  # Lecture seule des Deployments (pour controler postgres 1/1 et smartcampus 3/3)
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch"]
+  # Lecture seule des ReplicaSets (suivi rollout et historique de revisions)
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get", "list", "watch"]
+  # Lecture seule des Pods (verification 3/3 Ready, imageID, securityContext)
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  # Verification du Service smartcampus (port 80 -> 8080) et de ses Endpoints
+  - apiGroups: [""]
+    resources: ["services", "endpoints"]
+    verbs: ["get", "list"]
+  # Verification en lecture seule de la presence du ConfigMap smartcampus-config
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["smartcampus-config"]
+    verbs: ["get"]
+  # Verification en lecture seule de la presence du Secret smartcampus-db-secret (jamais list/create/update/delete)
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["smartcampus-db-secret"]
+    verbs: ["get"]
+  # Verification en lecture seule du PVC Terraform postgres-data (Bound + StorageClass)
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    resourceNames: ["postgres-data"]
+    verbs: ["get"]
+  # Port-forward lecture/smoke vers le Service smartcampus uniquement si necessaire
+  - apiGroups: [""]
+    resources: ["pods/portforward"]
+    verbs: ["create"]
+  # Lecture de la table flyway_schema_history via exec sur le pod postgres (optionnel : peut etre retire si controle Flyway externe)
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: smartcampus-cd-deployer-binding
+  namespace: smartcampus-test
+  labels:
+    application: smartcampus
+    component: cd-deployer
+subjects:
+  - kind: ServiceAccount
+    name: smartcampus-cd-deployer
+    namespace: smartcampus-test
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: smartcampus-cd-deployer-role
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: smartcampus-cd-cluster-readonly
+  labels:
+    application: smartcampus
+    component: cd-deployer
+rules:
+  # Lecture seule du namespace smartcampus-test (phase Active + labels Pod Security)
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    resourceNames: ["smartcampus-test"]
+    verbs: ["get"]
+  # Lecture seule des noeuds (verification du runtime Docker Desktop)
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: smartcampus-cd-cluster-readonly-binding
+  labels:
+    application: smartcampus
+    component: cd-deployer
+subjects:
+  - kind: ServiceAccount
+    name: smartcampus-cd-deployer
+    namespace: smartcampus-test
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: smartcampus-cd-cluster-readonly

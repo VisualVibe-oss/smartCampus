@@ -62,7 +62,8 @@ kubeconfig
 *.jks
 
 
-# Bilans locaux CI generes lors des essais (archives uniquement dans Jenkins)
+# Bilans locaux CI et CD generes lors des essais (archives uniquement dans Jenkins)
 ci-artifacts/
+cd-artifacts/
 
 **/photos/*

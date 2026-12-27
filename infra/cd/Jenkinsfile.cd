@@ -1,0 +1,427 @@
+// ==============================================================================
+// SmartCampus — Pipeline Jenkins de Livraison Continue (CD) Backend sur Kubernetes
+// Job recommande : SmartCampus-CD (distinct de SmartCampus-CI)
+// Script Path    : infra/cd/Jenkinsfile.cd (branche unique : */main)
+// Tickets Jira   : SC-47, SC-139, SC-140, SC-141, SC-142, SC-49
+//
+// GARANTIES DE SECURITE :
+//   - Seul un build final SUCCESS de SmartCampus-CI sur main de confiance peut
+//     alimenter la CD (verification cote serveur Jenkins + 5 artefacts CI).
+//   - Aucune reconstruction Docker en CD (exacte image validee par Compose).
+//   - Validation humaine explicite (input + timeout) AVANT toute ecriture cluster.
+//   - Verrou exclusif par cible (contexte + namespace) + anti-double-livraison.
+//   - Identifiants Jenkins distincts :
+//       * smartcampus-jenkins-ci-reader  (Username/Token lecture seule API CI)
+//       * smartcampus-k8s-cd-kubeconfig  (Secret file kubeconfig moindre privilege)
+//       * smartcampus-registry-creds     (Username/Password registre prive, optionnel)
+//       * smartcampus-smoke-test-user    (Username/Password compte test smoke, optionnel)
+//   - Aucun kubeconfig administrateur, aucun .tfstate, aucun secret dans les logs
+//     ni dans les artefacts archives.
+//   - Preserve integralement PostgreSQL, son PVC, smartcampus-db-secret,
+//     smartcampus-config, la salle TF-2901 et les migrations Flyway.
+// ==============================================================================
+
+pipeline {
+    agent { label 'smartcampus-cd || smartcampus-ci || built-in' }
+
+    options {
+        skipDefaultCheckout(true)
+        timestamps()
+        timeout(time: 30, unit: 'MINUTES')
+        buildDiscarder(logRotator(
+            numToKeepStr: '30',
+            daysToKeepStr: '60',
+            artifactNumToKeepStr: '20',
+            artifactDaysToKeepStr: '30'
+        ))
+        disableConcurrentBuilds(abortPrevious: false)
+    }
+
+    parameters {
+        string(
+            name: 'SOURCE_CI_JOB',
+            defaultValue: 'SmartCampus-CI',
+            description: 'Job CI source autorise (seul SmartCampus-CI est accepte).'
+        )
+        string(
+            name: 'SOURCE_CI_BUILD_NUMBER',
+            defaultValue: '',
+            description: 'Numero exact du dernier build SUCCESS de SmartCampus-CI a livrer.'
+        )
+        string(
+            name: 'EXPECTED_GIT_SHA',
+            defaultValue: '',
+            description: 'SHA Git complet (40 hex) attendu sur origin/main.'
+        )
+        string(
+            name: 'TARGET_CONTRACT_PATH',
+            defaultValue: 'infra/cd/contracts/smartcampus-test.contract.json',
+            description: 'Contrat cible filtre issu des 5 sorties Terraform non sensibles (jamais de .tfstate).'
+        )
+        choice(
+            name: 'DELIVERY_MODE',
+            choices: ['local-docker-desktop', 'registry'],
+            description: 'Mode image : local-docker-desktop (image locale verifiee) ou registry (registre prive autorise uniquement).'
+        )
+        string(
+            name: 'PRIVATE_REGISTRY_HOST',
+            defaultValue: '',
+            description: 'Hote du registre prive de test autorise (requis uniquement si DELIVERY_MODE=registry ; registres publics bloques).'
+        )
+        booleanParam(
+            name: 'DRY_RUN_ONLY',
+            defaultValue: false,
+            description: 'Execute tous les controles + --dry-run=server sans ecrire sur le cluster.'
+        )
+        booleanParam(
+            name: 'ALLOW_IDEMPOTENT_REDEPLOY',
+            defaultValue: false,
+            description: 'Autorise explicitement une re-livraison du meme build deja actif (false par defaut).'
+        )
+        booleanParam(
+            name: 'ENABLE_AUTO_ROLLBACK',
+            defaultValue: true,
+            description: 'Declenche un rollback applicatif garde par compatibilite Flyway en cas d echec du rollout.'
+        )
+        booleanParam(
+            name: 'RUN_POST_DEPLOY_SMOKE',
+            defaultValue: false,
+            description: 'Execute le controle HTTP fonctionnel via Service smartcampus:80 (requiert credential smartcampus-smoke-test-user).'
+        )
+    }
+
+    environment {
+        CD_ARTIFACTS_DIR     = 'cd-artifacts'
+        TRUSTED_CI_JOB       = 'SmartCampus-CI'
+        TRUSTED_REPO_SLUG    = 'VisualVibe-oss/smartCampus'
+        JUNIT_BASELINE_FILE  = 'backend/scripts/junit-baseline.json'
+    }
+
+    stages {
+        stage('1. Checkout Trusted Main & CI Provenance Gate') {
+            options {
+                timeout(time: 5, unit: 'MINUTES')
+            }
+            steps {
+                script {
+                    env.CD_LOCK_ACQUIRED     = 'false'
+                    env.CD_LOCK_OWNER        = "${env.JOB_NAME ?: 'SmartCampus-CD'}-b${env.BUILD_NUMBER ?: '0'}"
+                    env.CD_TARGET_CONTEXT    = ''
+                    env.CD_TARGET_NAMESPACE  = ''
+                    env.CD_APPROVER          = 'not-approved'
+                    env.CD_OUTCOME           = 'BLOCKED_PREFLIGHT'
+                    env.CD_ROLLBACK_EXECUTED = 'false'
+                    env.CD_SMOKE_STATUS      = 'SKIPPED'
+
+                    // Garde-fou secondaire contre tout contexte PR/fork
+                    if ((env.CHANGE_ID != null && env.CHANGE_ID.trim() != '') || (env.CHANGE_FORK != null && env.CHANGE_FORK.trim() != '')) {
+                        error("SECURITE CD : Execution interdite sur une Pull Request ou un fork.")
+                    }
+                    if (params.SOURCE_CI_JOB?.trim() != env.TRUSTED_CI_JOB) {
+                        error("REFUS CD : Seul le job source '${env.TRUSTED_CI_JOB}' est autorise (recu: '${params.SOURCE_CI_JOB}').")
+                    }
+                    if (!params.SOURCE_CI_BUILD_NUMBER?.trim() || !(params.SOURCE_CI_BUILD_NUMBER.trim() ==~ /^\d+$/)) {
+                        error("REFUS CD : SOURCE_CI_BUILD_NUMBER obligatoire et numerique.")
+                    }
+                    if (!params.EXPECTED_GIT_SHA?.trim() || !(params.EXPECTED_GIT_SHA.trim() ==~ /^[0-9a-f]{40}$/)) {
+                        error("REFUS CD : EXPECTED_GIT_SHA obligatoire (SHA complet 40 caracteres hex).")
+                    }
+
+                    // Nettoyer cd-artifacts/
+                    if (isUnix()) {
+                        sh "rm -rf \"${env.CD_ARTIFACTS_DIR}\" && mkdir -p \"${env.CD_ARTIFACTS_DIR}/source-ci\""
+                    } else {
+                        powershell """
+                            \$ErrorActionPreference = 'Stop'
+                            if (Test-Path -LiteralPath '${env.CD_ARTIFACTS_DIR}') {
+                                Remove-Item -LiteralPath '${env.CD_ARTIFACTS_DIR}' -Recurse -Force
+                            }
+                            New-Item -ItemType Directory -Path '${env.CD_ARTIFACTS_DIR}\\source-ci' -Force | Out-Null
+                        """
+                    }
+
+                    checkout scm
+
+                    if (isUnix()) {
+                        env.LATEST_MAIN_SHA = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
+                    } else {
+                        env.LATEST_MAIN_SHA = powershell(script: '$ErrorActionPreference="Stop"; (git rev-parse HEAD).Trim()', returnStdout: true).trim()
+                    }
+
+                    // Verification serveur cote Jenkins (jamais de confiance aux seuls parametres)
+                    withCredentials([usernamePassword(
+                        credentialsId: 'smartcampus-jenkins-ci-reader',
+                        usernameVariable: 'JENKINS_CI_READER_USER',
+                        passwordVariable: 'JENKINS_CI_READER_TOKEN'
+                    )]) {
+                        def jenkinsBase = (env.JENKINS_URL ?: 'http://localhost:8090').replaceAll('/+$', '')
+                        runPsScript(
+                            'backend/scripts/cd-fetch-jenkins-ci-build.ps1',
+                            "-JenkinsBaseUrl \"${jenkinsBase}\" -SourceJobName \"${params.SOURCE_CI_JOB.trim()}\" -SourceBuildNumber \"${params.SOURCE_CI_BUILD_NUMBER.trim()}\" -OutputArtifactsDir \"${env.CD_ARTIFACTS_DIR}/source-ci\" -MetadataOutJson \"${env.CD_ARTIFACTS_DIR}/jenkins-source-meta.json\""
+                        )
+                    }
+
+                    env.SOURCE_CI_BUILD_URL      = readJsonField("${env.CD_ARTIFACTS_DIR}/jenkins-source-meta.json", 'sourceBuildUrl')
+                    def metaJobName              = readJsonField("${env.CD_ARTIFACTS_DIR}/jenkins-source-meta.json", 'sourceJobName')
+                    def metaBuildNumber          = readJsonField("${env.CD_ARTIFACTS_DIR}/jenkins-source-meta.json", 'sourceBuildNumber')
+                    def metaLatestSuccess        = readJsonField("${env.CD_ARTIFACTS_DIR}/jenkins-source-meta.json", 'latestSuccessBuildNumber')
+                    def metaResult               = readJsonField("${env.CD_ARTIFACTS_DIR}/jenkins-source-meta.json", 'jenkinsBuildResult')
+                    def metaBranch               = readJsonField("${env.CD_ARTIFACTS_DIR}/jenkins-source-meta.json", 'jenkinsSourceBranch')
+                    def metaRepoUrl              = readJsonField("${env.CD_ARTIFACTS_DIR}/jenkins-source-meta.json", 'jenkinsSourceRepoUrl')
+
+                    runPsScript(
+                        'backend/scripts/cd-verify-ci-provenance.ps1',
+                        "-ArtifactsDir \"${env.CD_ARTIFACTS_DIR}/source-ci\" -ExpectedGitSha \"${params.EXPECTED_GIT_SHA.trim()}\" -LatestMainSha \"${env.LATEST_MAIN_SHA}\" -SourceJobName \"${metaJobName}\" -SourceBuildNumber \"${metaBuildNumber}\" -LatestSuccessBuildNumber \"${metaLatestSuccess}\" -ExpectedRepoSlug \"${env.TRUSTED_REPO_SLUG}\" -JenkinsBuildResult \"${metaResult}\" -JenkinsBuildIsBuilding \$false -JenkinsSourceBranch \"${metaBranch}\" -JenkinsSourceRepoUrl \"${metaRepoUrl}\" -BaselineFile \"${env.JUNIT_BASELINE_FILE}\" -OutputJson \"${env.CD_ARTIFACTS_DIR}/provenance-summary.json\""
+                    )
+
+                    // Lire le contrat cible pour connaitre contexte/namespace du verrou
+                    env.CD_TARGET_CONTEXT   = readJsonField(params.TARGET_CONTRACT_PATH.trim(), 'kubernetes_context')
+                    env.CD_TARGET_NAMESPACE = readJsonField(params.TARGET_CONTRACT_PATH.trim(), 'namespace_name')
+                }
+            }
+        }
+
+        stage('2. Target Lock & Image Traceability (No Rebuild)') {
+            options {
+                timeout(time: 5, unit: 'MINUTES')
+            }
+            steps {
+                script {
+                    // Acquisition du verrou exclusif par cible (libere garanti dans post/always)
+                    runPsScript(
+                        'backend/scripts/cd-target-lock.ps1',
+                        "-Action Acquire -KubernetesContext \"${env.CD_TARGET_CONTEXT}\" -Namespace \"${env.CD_TARGET_NAMESPACE}\" -OwnerId \"${env.CD_LOCK_OWNER}\""
+                    )
+                    env.CD_LOCK_ACQUIRED = 'true'
+
+                    if (params.DELIVERY_MODE == 'registry') {
+                        withCredentials([
+                            usernamePassword(
+                                credentialsId: 'smartcampus-registry-creds',
+                                usernameVariable: 'CD_REG_USER',
+                                passwordVariable: 'CD_REG_PASS'
+                            )
+                        ]) {
+                            runPsScript(
+                                'backend/scripts/cd-verify-image.ps1',
+                                "-DockerImageSummaryPath \"${env.CD_ARTIFACTS_DIR}/source-ci/docker-image-summary.json\" -ExpectedGitSha \"${params.EXPECTED_GIT_SHA.trim()}\" -KubernetesContext \"${env.CD_TARGET_CONTEXT}\" -DeliveryMode \"registry\" -PrivateRegistryHost \"${params.PRIVATE_REGISTRY_HOST.trim()}\" -RegistryUsername \"${env.CD_REG_USER}\" -RegistryPasswordEnvVar \"CD_REG_PASS\" -OutputJson \"${env.CD_ARTIFACTS_DIR}/image-traceability-summary.json\""
+                            )
+                        }
+                    } else {
+                        withCredentials([file(credentialsId: 'smartcampus-k8s-cd-kubeconfig', variable: 'CD_KUBECONFIG')]) {
+                            runPsScript(
+                                'backend/scripts/cd-verify-image.ps1',
+                                "-DockerImageSummaryPath \"${env.CD_ARTIFACTS_DIR}/source-ci/docker-image-summary.json\" -ExpectedGitSha \"${params.EXPECTED_GIT_SHA.trim()}\" -KubernetesContext \"${env.CD_TARGET_CONTEXT}\" -DeliveryMode \"local-docker-desktop\" -KubeconfigPath \"${env.CD_KUBECONFIG}\" -OutputJson \"${env.CD_ARTIFACTS_DIR}/image-traceability-summary.json\""
+                            )
+                        }
+                    }
+
+                    env.CD_DEPLOY_IMAGE_REF    = readJsonField("${env.CD_ARTIFACTS_DIR}/image-traceability-summary.json", 'deployImageRef')
+                    env.CD_EXPECTED_POD_DIGEST = readJsonField("${env.CD_ARTIFACTS_DIR}/image-traceability-summary.json", 'expectedPodDigest')
+                    env.CD_EXTERNAL_PUBLISHED  = readJsonField("${env.CD_ARTIFACTS_DIR}/image-traceability-summary.json", 'externalRegistryPublish')
+                }
+            }
+        }
+
+        stage('3. Target Contract, RBAC & Server-Side Dry-Run') {
+            options {
+                timeout(time: 5, unit: 'MINUTES')
+            }
+            steps {
+                script {
+                    def redeployFlag = (params.ALLOW_IDEMPOTENT_REDEPLOY == true) ? '-AllowIdempotentRedeploy' : ''
+                    withCredentials([file(credentialsId: 'smartcampus-k8s-cd-kubeconfig', variable: 'CD_KUBECONFIG')]) {
+                        runPsScript(
+                            'backend/scripts/cd-deploy-backend.ps1',
+                            "-ContractPath \"${params.TARGET_CONTRACT_PATH.trim()}\" -DeployImageRef \"${env.CD_DEPLOY_IMAGE_REF}\" -ExpectedPodDigest \"${env.CD_EXPECTED_POD_DIGEST}\" -GitCommitSha \"${params.EXPECTED_GIT_SHA.trim()}\" -SourceCiBuildNumber \"${params.SOURCE_CI_BUILD_NUMBER.trim()}\" -WorkspaceRoot \"${env.WORKSPACE}\" -KubeconfigPath \"${env.CD_KUBECONFIG}\" -PreviousReleasePath \"${env.CD_ARTIFACTS_DIR}/previous-release.json\" -OutputJson \"${env.CD_ARTIFACTS_DIR}/deploy-plan-summary.json\" -PlanOnly ${redeployFlag}"
+                        )
+                    }
+                    if (params.DRY_RUN_ONLY == true) {
+                        env.CD_OUTCOME = 'DRY_RUN_SUCCEEDED'
+                    }
+                }
+            }
+        }
+
+        stage('4. Human Approval Gate') {
+            when {
+                expression { return params.DRY_RUN_ONLY != true }
+            }
+            options {
+                timeout(time: 15, unit: 'MINUTES')
+            }
+            steps {
+                script {
+                    def planCtx      = readJsonField("${env.CD_ARTIFACTS_DIR}/deploy-plan-summary.json", 'kubernetesContext')
+                    def planNs       = readJsonField("${env.CD_ARTIFACTS_DIR}/deploy-plan-summary.json", 'namespace')
+                    def planPrevImg  = readJsonField("${env.CD_ARTIFACTS_DIR}/deploy-plan-summary.json", 'previousImageRef')
+                    def planPrevRev  = readJsonField("${env.CD_ARTIFACTS_DIR}/deploy-plan-summary.json", 'previousRevision')
+                    env.CD_APPROVER = input(
+                        id: 'cd-approval-gate',
+                        message: """Valider la livraison backend SmartCampus sur ${planCtx} / ${planNs} ?
+- Commit SHA        : ${params.EXPECTED_GIT_SHA.trim()}
+- Build CI source   : ${params.SOURCE_CI_JOB} #${params.SOURCE_CI_BUILD_NUMBER} (${env.SOURCE_CI_BUILD_URL})
+- Image cible       : ${env.CD_DEPLOY_IMAGE_REF} (${env.CD_EXPECTED_POD_DIGEST})
+- Image precedente  : ${planPrevImg} (rev=${planPrevRev})
+- Validation serveur: --dry-run=server PASS""",
+                        ok: 'Approuver le deploiement',
+                        submitterParameter: 'CD_APPROVER'
+                    )
+                    echo "Livraison approuvee par : ${env.CD_APPROVER}"
+                }
+            }
+        }
+
+        stage('5. Targeted Deployment & Rollout Verification') {
+            when {
+                expression { return params.DRY_RUN_ONLY != true }
+            }
+            options {
+                timeout(time: 8, unit: 'MINUTES')
+            }
+            steps {
+                script {
+                    def redeployFlag = (params.ALLOW_IDEMPOTENT_REDEPLOY == true) ? '-AllowIdempotentRedeploy' : ''
+                    try {
+                        withCredentials([file(credentialsId: 'smartcampus-k8s-cd-kubeconfig', variable: 'CD_KUBECONFIG')]) {
+                            runPsScript(
+                                'backend/scripts/cd-deploy-backend.ps1',
+                                "-ContractPath \"${params.TARGET_CONTRACT_PATH.trim()}\" -DeployImageRef \"${env.CD_DEPLOY_IMAGE_REF}\" -ExpectedPodDigest \"${env.CD_EXPECTED_POD_DIGEST}\" -GitCommitSha \"${params.EXPECTED_GIT_SHA.trim()}\" -SourceCiBuildNumber \"${params.SOURCE_CI_BUILD_NUMBER.trim()}\" -WorkspaceRoot \"${env.WORKSPACE}\" -KubeconfigPath \"${env.CD_KUBECONFIG}\" -PreviousReleasePath \"${env.CD_ARTIFACTS_DIR}/previous-release.json\" -OutputJson \"${env.CD_ARTIFACTS_DIR}/deploy-result-summary.json\" ${redeployFlag}"
+                            )
+                        }
+                        env.CD_OUTCOME = 'DEPLOY_SUCCEEDED'
+                    } catch (deployErr) {
+                        echo "[ECHEC DEPLOIEMENT] ${deployErr.message}"
+                        if (params.ENABLE_AUTO_ROLLBACK == true && fileExists("${env.CD_ARTIFACTS_DIR}/previous-release.json")) {
+                            env.CD_ROLLBACK_EXECUTED = 'true'
+                            try {
+                                withCredentials([file(credentialsId: 'smartcampus-k8s-cd-kubeconfig', variable: 'CD_KUBECONFIG')]) {
+                                    runPsScript(
+                                        'backend/scripts/cd-rollback-backend.ps1',
+                                        "-PreviousReleasePath \"${env.CD_ARTIFACTS_DIR}/previous-release.json\" -KubeconfigPath \"${env.CD_KUBECONFIG}\" -FailureReason \"Rollout failure\" -OutputJson \"${env.CD_ARTIFACTS_DIR}/rollback-summary.json\""
+                                    )
+                                }
+                                env.CD_OUTCOME = 'DEPLOY_FAILED_ROLLBACK_SUCCEEDED'
+                            } catch (rbErr) {
+                                env.CD_OUTCOME = 'DEPLOY_FAILED_ROLLBACK_BLOCKED_OR_FAILED'
+                                echo "[ROLLBACK BLOQUE OU ECHOUE] ${rbErr.message}"
+                            }
+                        } else {
+                            env.CD_OUTCOME = 'DEPLOY_FAILED_NO_ROLLBACK'
+                        }
+                        // Un deploiement echoue reste toujours FAILURE meme si le rollback a reussi
+                        error("Livraison echouee (outcome=${env.CD_OUTCOME}) : ${deployErr.message}")
+                    }
+                }
+            }
+        }
+
+        stage('6. Optional Post-Deploy HTTP Smoke') {
+            when {
+                expression { return params.DRY_RUN_ONLY != true && params.RUN_POST_DEPLOY_SMOKE == true && env.CD_OUTCOME == 'DEPLOY_SUCCEEDED' }
+            }
+            options {
+                timeout(time: 5, unit: 'MINUTES')
+            }
+            steps {
+                script {
+                    withCredentials([
+                        file(credentialsId: 'smartcampus-k8s-cd-kubeconfig', variable: 'CD_KUBECONFIG'),
+                        usernamePassword(
+                            credentialsId: 'smartcampus-smoke-test-user',
+                            usernameVariable: 'CD_SMOKE_EMAIL',
+                            passwordVariable: 'CD_SMOKE_PASSWORD'
+                        )
+                    ]) {
+                        runPsScript(
+                            'backend/scripts/cd-smoke-and-persistence.ps1',
+                            "-KubernetesContext \"${env.CD_TARGET_CONTEXT}\" -Namespace \"${env.CD_TARGET_NAMESPACE}\" -KubeconfigPath \"${env.CD_KUBECONFIG}\" -TestUserEmailEnvVar \"CD_SMOKE_EMAIL\" -TestUserPasswordEnvVar \"CD_SMOKE_PASSWORD\" -ExpectedRoomCode \"TF-2901\" -OutputJson \"${env.CD_ARTIFACTS_DIR}/http-smoke-summary.json\""
+                        )
+                    }
+                    env.CD_SMOKE_STATUS = 'PASSED'
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            script {
+                // Liberation garantie du verrou cible
+                if (env.CD_LOCK_ACQUIRED == 'true' && env.CD_TARGET_CONTEXT && env.CD_TARGET_NAMESPACE) {
+                    try {
+                        runPsScript(
+                            'backend/scripts/cd-target-lock.ps1',
+                            "-Action Release -KubernetesContext \"${env.CD_TARGET_CONTEXT}\" -Namespace \"${env.CD_TARGET_NAMESPACE}\" -OwnerId \"${env.CD_LOCK_OWNER}\""
+                        )
+                    } catch (lockErr) {
+                        echo "[WARN] Erreur liberation verrou CD : ${lockErr.message}"
+                    }
+                }
+
+                // Generer le bilan CD archivable non sensible
+                def finalResult = currentBuild.currentResult ?: 'SUCCESS'
+                def summaryJson = """{
+  "cdJobName": "${env.JOB_NAME ?: ''}",
+  "cdBuildNumber": "${env.BUILD_NUMBER ?: ''}",
+  "cdBuildUrl": "${env.BUILD_URL ?: ''}",
+  "sourceCiJob": "${params.SOURCE_CI_JOB ?: ''}",
+  "sourceCiBuildNumber": "${params.SOURCE_CI_BUILD_NUMBER ?: ''}",
+  "sourceCiBuildUrl": "${env.SOURCE_CI_BUILD_URL ?: ''}",
+  "gitCommitSha": "${params.EXPECTED_GIT_SHA ?: ''}",
+  "deliveryMode": "${params.DELIVERY_MODE ?: ''}",
+  "externalRegistryPublish": ${env.CD_EXTERNAL_PUBLISHED == 'true'},
+  "deployImageRef": "${env.CD_DEPLOY_IMAGE_REF ?: ''}",
+  "expectedPodDigest": "${env.CD_EXPECTED_POD_DIGEST ?: ''}",
+  "targetContext": "${env.CD_TARGET_CONTEXT ?: ''}",
+  "targetNamespace": "${env.CD_TARGET_NAMESPACE ?: ''}",
+  "dryRunOnly": ${params.DRY_RUN_ONLY == true},
+  "approver": "${env.CD_APPROVER ?: 'not-approved'}",
+  "outcome": "${env.CD_OUTCOME ?: 'UNKNOWN'}",
+  "rollbackExecuted": ${env.CD_ROLLBACK_EXECUTED == 'true'},
+  "httpSmokeStatus": "${env.CD_SMOKE_STATUS ?: 'SKIPPED'}",
+  "jenkinsResult": "${finalResult}"
+}
+"""
+                writeFile file: "${env.CD_ARTIFACTS_DIR}/cd-delivery-summary.json", text: summaryJson, encoding: 'UTF-8'
+
+                // Archive uniquement les bilans JSON non sensibles (jamais kubeconfig, secrets ni tfstate)
+                archiveArtifacts(
+                    artifacts: "${env.CD_ARTIFACTS_DIR}/*.json",
+                    allowEmptyArchive: true,
+                    fingerprint: false
+                )
+            }
+        }
+    }
+}
+
+def readJsonField(String jsonPath, String fieldName) {
+    if (isUnix()) {
+        return sh(
+            script: "pwsh -NoProfile -NonInteractive -Command \"\$o = Get-Content -LiteralPath '${jsonPath}' -Raw | ConvertFrom-Json; Write-Output ([string]\$o.'${fieldName}')\"",
+            returnStdout: true
+        ).trim()
+    } else {
+        def winPath = jsonPath.replace('/', '\\')
+        return powershell(
+            script: "\$ErrorActionPreference='Stop'; \$o = Get-Content -LiteralPath '${winPath}' -Raw | ConvertFrom-Json; Write-Output ([string]\$o.'${fieldName}')",
+            returnStdout: true
+        ).trim()
+    }
+}
+
+def runPsScript(String psScript, String psArgs) {
+    if (isUnix()) {
+        sh """
+            pwsh -NoProfile -NonInteractive -File "${psScript}" ${psArgs}
+        """
+    } else {
+        def winScript = psScript.replace('/', '\\')
+        powershell """
+            \$ErrorActionPreference = 'Stop'
+            & ".\\${winScript}" ${psArgs}
+            if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
+        """
+    }
+}

@@ -1,0 +1,40 @@
+<?xml version='1.1' encoding='UTF-8'?>
+<!--
+  Modele reproductible de configuration du job Jenkins "SmartCampus-CD" (SC-47 / SC-141)
+  - Job strictement separe de SmartCampus-CI et SmartCampus-CI-Validation.
+  - Pointe exclusivement sur */main et infra/cd/Jenkinsfile.cd.
+  - Aucun declencheur Poll SCM ni webhook PR : declenchement manuel ou handoff controle depuis SmartCampus-CI.
+  - Aucun secret ni token dans ce fichier.
+-->
+<flow-definition plugin="workflow-job">
+  <actions/>
+  <description>Livraison continue (CD) du backend SmartCampus sur Kubernetes (docker-desktop / smartcampus-test). Valide strictement la provenance de SmartCampus-CI sur main, exige une approbation humaine avant ecriture et preserve PostgreSQL/PVC/Secrets.</description>
+  <keepDependencies>false</keepDependencies>
+  <properties>
+    <org.jenkinsci.plugins.workflow.job.properties.DisableConcurrentBuildsJobProperty>
+      <abortPrevious>false</abortPrevious>
+    </org.jenkinsci.plugins.workflow.job.properties.DisableConcurrentBuildsJobProperty>
+  </properties>
+  <definition class="org.jenkinsci.plugins.workflow.cps.CpsScmFlowDefinition" plugin="workflow-cps">
+    <scm class="hudson.plugins.git.GitSCM" plugin="git">
+      <configVersion>2</configVersion>
+      <userRemoteConfigs>
+        <hudson.plugins.git.UserRemoteConfig>
+          <url>https://github.com/VisualVibe-oss/smartCampus.git</url>
+        </hudson.plugins.git.UserRemoteConfig>
+      </userRemoteConfigs>
+      <branches>
+        <hudson.plugins.git.BranchSpec>
+          <name>*/main</name>
+        </hudson.plugins.git.BranchSpec>
+      </branches>
+      <doGenerateSubmoduleConfigurations>false</doGenerateSubmoduleConfigurations>
+      <submoduleCfg class="empty-list"/>
+      <extensions/>
+    </scm>
+    <scriptPath>infra/cd/Jenkinsfile.cd</scriptPath>
+    <lightweight>true</lightweight>
+  </definition>
+  <triggers/>
+  <disabled>false</disabled>
+</flow-definition>
