@@ -1145,7 +1145,7 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
                 {appliedRoomFilterCount > 0
                   ? `Filtres (${appliedRoomFilterCount} actif${appliedRoomFilterCount > 1 ? "s" : ""})`
                   : hasUnappliedRoomChanges
-                    ? "Filtres (non appliqués)"
+                    ? "Filtres (modifiés)"
                     : "Filtres"}
               </span>
               {showRoomFilters ? (
@@ -1524,7 +1524,7 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
                 {appliedResFilterCount > 0
                   ? `Filtres (${appliedResFilterCount} actif${appliedResFilterCount > 1 ? "s" : ""})`
                   : hasUnappliedResChanges
-                    ? "Filtres (non appliqués)"
+                    ? "Filtres (modifiés)"
                     : "Filtres"}
               </span>
               {showResFilters ? (

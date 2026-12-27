@@ -424,7 +424,7 @@ describe("Finition UI-06 — dialogues clavier, menu mobile, formulations et lis
       // Replie le panneau mobile : distingue explicitement critères saisis non appliqués vs filtres appliqués + affiche l'erreur !
       await user.click(screen.getByTestId("admin-res-filters-toggle"));
       expect(screen.getByTestId("admin-res-filters-toggle")).toHaveTextContent(
-        "Filtres (non appliqués)"
+        "Filtres (modifiés)"
       );
       expect(screen.getByTestId("admin-res-collapsed-summary")).toHaveTextContent(
         "Aucun filtre appliqué · Critères saisis non appliqués"
