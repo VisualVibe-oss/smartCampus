@@ -1,0 +1,13 @@
+# Fichier volontairement nomme "Kustomization" (sans extension .yaml) afin que :
+#   1) Le mode autonome historique "kubectl apply -f k8s/" continue de fonctionner
+#      a l'identique sans lire ce fichier ;
+#   2) Kustomize ("kubectl kustomize k8s/" et l'overlay "infra/k8s/terraform-lab")
+#      puisse composer les manifestes sans aucune duplication.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - configmap.yaml
+  - postgres.yaml
+  - deployment.yaml
+  - service.yaml

@@ -1,0 +1,34 @@
+# ==============================================================================
+# Overlay Kustomize pour le mode integre Terraform + Kubernetes (SC-50)
+#
+# Separation stricte des responsabilites :
+#   - Terraform (infra/terraform/environments/smartcampus-k8s) gere le Namespace
+#     et le PersistentVolumeClaim "postgres-data".
+#   - Cet overlay reutilise les manifestes applicatifs de k8s/ sans duplication,
+#     supprime le PVC du rendu applicatif ($patch: delete) pour eviter tout
+#     conflit d'administration Terraform/kubectl, et conserve integralement :
+#     ConfigMap, reference Secret, Deployment/Service PostgreSQL, Deployment/Service
+#     Spring Boot (3 replicas, sondes Actuator, ressources CPU/RAM, securityContext).
+#
+# Important : utiliser infra/k8s/scripts/deploy-terraform-lab.ps1 pour injecter
+# dynamiquement le namespace issu de Terraform et une reference d'image Docker
+# reelle (refuse sha-replace-me).
+# ==============================================================================
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: smartcampus-test
+
+resources:
+  - ../../../k8s
+
+patches:
+  - target:
+      kind: PersistentVolumeClaim
+      name: postgres-data
+    patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: postgres-data
