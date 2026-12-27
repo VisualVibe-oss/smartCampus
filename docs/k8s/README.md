@@ -132,7 +132,7 @@ Utiliser à la place l'overlay Kustomize dédié [`infra/k8s/terraform-lab/kusto
 
 - `k8s/Kustomization` (sans extension `.yaml`) préserve intégralement le mode autonome `kubectl apply -f k8s/` tout en permettant à Kustomize de composer les manifestes sans duplication.
 - L'overlay `infra/k8s/terraform-lab` supprime `PersistentVolumeClaim/postgres-data` (`$patch: delete`) pour réutiliser le PVC provisionné par Terraform.
-- Le script `deploy-terraform-lab.ps1` lit `terraform output -json`, interdit `sha-replace-me` et `:latest`, crée le Secret `smartcampus-db-secret` s'il n'existe pas (sans jamais l'afficher), et déploie PostgreSQL puis Spring Boot (`3` réplicas, sondes Actuator, ressources et `securityContext` préservés).
+- Le script `deploy-terraform-lab.ps1` lit `terraform output -json`, interdit `sha-replace-me` et `:latest`, conserve intégralement tout Secret `smartcampus-db-secret` existant, refuse par défaut toute recréation de Secret sur une infrastructure existante ou en cas d'erreur `kubectl` (`Forbidden`, `Timeout`, cluster inaccessible), n'autorise la création atomique initiale qu'avec `-AllowInitialSecretCreation` sur un laboratoire neuf et vide (sans jamais afficher la valeur ni écraser en cas de course `AlreadyExists`), et déploie PostgreSQL puis Spring Boot (`3` réplicas, sondes Actuator, ressources et `securityContext` préservés).
 
 Voir [`infra/terraform/environments/smartcampus-k8s/README.md`](../../infra/terraform/environments/smartcampus-k8s/README.md) pour la procédure complète.
 

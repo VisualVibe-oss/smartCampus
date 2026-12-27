@@ -119,20 +119,50 @@ New-Item -ItemType Directory -Path $planDir -Force | Out-Null
 icacls $stateRoot /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F"
 ```
 
-### Sauvegarde et restauration de l'état local
+### Sauvegarde et restauration sécurisée de l'état local
 
 ```powershell
-# Sauvegarde horodatee hors depot + empreinte SHA-256
+# 1. Sauvegarde horodatee hors depot + empreinte SHA-256
 $stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMdd-HHmmssZ")
 $src   = "$env:USERPROFILE\.smartcampus-state\terraform\smartcampus-k8s\terraform.tfstate"
 $dst   = "$env:USERPROFILE\.smartcampus-state\backups\smartcampus-k8s-$stamp.tfstate"
 New-Item -ItemType Directory -Path (Split-Path $dst) -Force | Out-Null
 Copy-Item -LiteralPath $src -Destination $dst -Force
 Get-FileHash -Algorithm SHA256 -LiteralPath $dst
+```
 
-# Restauration controlee (jamais depuis GitHub)
-Copy-Item -LiteralPath $dst -Destination $src -Force
-Get-FileHash -Algorithm SHA256 -LiteralPath $src
+> **Protection contre l'écrasement accidentel d'un état actif lors d'une restauration** :
+> - Ne jamais exécuter directement `Copy-Item -Force` sur un fichier `terraform.tfstate` actif sans sauvegarde préalable ni contrôle d'intégrité.
+> - Vérifier qu'aucune opération Terraform n'est en cours avant toute restauration.
+> - Comparer l'empreinte SHA-256 de la sauvegarde et de l'état courant, créer une sauvegarde de sécurité horodatée de l'état actif existant, puis vérifier après restauration avec `terraform state list` et `terraform plan -detailed-exitcode`.
+
+```powershell
+# 2. Restauration controlee (jamais depuis GitHub, sans ecrasement aveugle d'un etat actif)
+$backupToRestore = "$env:USERPROFILE\.smartcampus-state\backups\smartcampus-k8s-YYYYMMDD-HHMMSSZ.tfstate"
+$activeState     = "$env:USERPROFILE\.smartcampus-state\terraform\smartcampus-k8s\terraform.tfstate"
+
+if (-not (Test-Path -LiteralPath $backupToRestore -PathType Leaf)) {
+    throw "Sauvegarde introuvable : $backupToRestore"
+}
+
+if (Test-Path -LiteralPath $activeState -PathType Leaf) {
+    $preRestoreStamp  = (Get-Date).ToUniversalTime().ToString("yyyyMMdd-HHmmssZ")
+    $preRestoreBackup = "$env:USERPROFILE\.smartcampus-state\backups\pre-restore-active-$preRestoreStamp.tfstate"
+    Copy-Item -LiteralPath $activeState -Destination $preRestoreBackup -Force
+    Write-Host "Sauvegarde de securite de l'etat actif creee : $preRestoreBackup"
+    Write-Host "SHA-256 etat actif      : $((Get-FileHash -Algorithm SHA256 -LiteralPath $activeState).Hash)"
+    Write-Host "SHA-256 sauvegarde cible: $((Get-FileHash -Algorithm SHA256 -LiteralPath $backupToRestore).Hash)"
+    $confirm = Read-Host "Tapez RESTAURER pour confirmer le remplacement de l'etat actif"
+    if ($confirm -ne "RESTAURER") { throw "Restauration annulee par l'operateur." }
+}
+
+Copy-Item -LiteralPath $backupToRestore -Destination $activeState -Force
+Get-FileHash -Algorithm SHA256 -LiteralPath $activeState
+
+# 3. Verification post-restauration (lecture seule, sans apply)
+Set-Location .\infra\terraform\environments\smartcampus-k8s
+terraform state list
+terraform plan -input=false -detailed-exitcode
 ```
 
 > **Règle de sécurité** : ne jamais committer, archiver en CI ni afficher en clair le contenu brut d'un fichier `.tfstate` ou `.tfplan`.
@@ -212,15 +242,20 @@ $imageRef = "smartcampus-backend:sha-$gitSha"
 # Controle de rendu statique uniquement (sans toucher au cluster)
 .\infra\k8s\scripts\deploy-terraform-lab.ps1 -ImageRef $imageRef -RenderOnly
 
-# Deploiement reel dans le namespace issu de Terraform (cree le Secret si absent, sans l'afficher)
+# Deploiement reel sur un laboratoire deja initialise (conserve le Secret existant sans le modifier)
 .\infra\k8s\scripts\deploy-terraform-lab.ps1 -ImageRef $imageRef
+
+# Premiere initialisation d'un nouveau laboratoire strictement vide (autorise explicitement la creation atomique du Secret)
+.\infra\k8s\scripts\deploy-terraform-lab.ps1 -ImageRef $imageRef -AllowInitialSecretCreation
 ```
 
 Le script :
 1. Lit les outputs Terraform (`namespace_name`, `postgres_pvc_name`, `kubernetes_context`).
 2. Refuse tout tag `sha-replace-me` ou `latest` ainsi que tout contexte différent de `docker-desktop`.
 3. Rend l'overlay Kustomize `infra/k8s/terraform-lab` **sans aucun objet `PersistentVolumeClaim`** (le PVC Terraform est réutilisé tel quel).
-4. Crée le Secret `smartcampus-db-secret` avec un mot de passe aléatoire cryptographique si absent (fichier temporaire ACL restreinte supprimé dans `finally`, valeur jamais affichée).
+4. Contrôle l'état du Secret `smartcampus-db-secret` en distinguant explicitement `Exists`, `NotFound`, `Forbidden`, `Timeout`, `ClusterUnreachable` et autres erreurs `kubectl` :
+   - Si le Secret existe : conservé intégralement sans modification ni affichage.
+   - Si le Secret est confirmé absent (`NotFound`) : refusé par défaut (et toujours refusé si un `Deployment` ou des pods `postgres` existent déjà) ; n'autorise la création atomique (`kubectl create secret generic`, jamais `apply`, sans écrasement en cas de course `AlreadyExists`) que sur un nouveau laboratoire vide avec `-AllowInitialSecretCreation` explicite.
 5. Déploie `ConfigMap` + PostgreSQL 17, attend le rollout PostgreSQL, puis déploie Spring Boot (`3` réplicas) et attend le rollout applicatif.
 
 ### Vérifications applicatives et test de persistance PostgreSQL
@@ -255,22 +290,87 @@ terraform -chdir=infra/terraform/environments/smartcampus-k8s plan -input=false 
 
 ---
 
-## 8. Procédure de suppression contrôlée (pour un futur laboratoire jetable uniquement)
+## 8. Procédure de suppression contrôlée (pour un futur laboratoire jetable isolé uniquement)
 
-> **Avertissement** : ne **jamais** exécuter `terraform destroy` sur `infra/terraform/` (laboratoire Nginx historique) ni sur `smartcampus-test` tant qu'il est conservé pour la Mission 30.
+> **Avertissement critique — Isolation stricte des états** :
+> - Ne **jamais** exécuter `terraform destroy` directement dans le répertoire `infra/terraform/environments/smartcampus-k8s/` initialisé pour `smartcampus-test`, même en passant `-var="namespace_name=..."` : le backend `.terraform/` pointerait toujours sur l'état de `smartcampus-test` et détruirait ses ressources.
+> - Ne **jamais** exécuter `terraform destroy` sur `infra/terraform/` (laboratoire Nginx historique) ni sur `smartcampus-test` tant qu'il est conservé pour la Mission 30.
 
-Pour un futur laboratoire jetable dédié (ex. `namespace_name = "smartcampus-ephemeral"`, avec son propre fichier d'état dédié) :
+Toute suppression d'un futur laboratoire jetable (ex. `smartcampus-ephemeral`) **exige impérativement** :
+1. Un **fichier d'état dédié et indépendant** (jamais celui de `smartcampus-test`).
+2. Un **répertoire de travail Terraform isolé** (copie propre des fichiers `.tf` et `.terraform.lock.hcl` sans `.terraform/`).
+3. Une **initialisation explicite du backend dédié** (`-backend-config="path=..."`).
+4. Une **vérification préalable de l'identité du cluster**, du **namespace cible** et des **ressources réellement suivies dans l'état** (`terraform state list`).
+5. Un **plan de destruction sauvegardé** (`terraform plan -destroy -out=...`), relu intégralement (`terraform show`) pour confirmer qu'il ne concerne **exclusivement** que les ressources du laboratoire jetable.
+6. Une **confirmation humaine explicite** avant l'application du plan sauvegardé (`terraform apply <plan>`), suivie de la suppression immédiate du fichier de plan binaire.
 
 ```powershell
-# 1. Supprimer d'abord les workloads applicatifs dans le namespace jetable
-kubectl --context docker-desktop -n smartcampus-ephemeral delete deployment,service,configmap,secret --all
+# === PROCEDURE SECURISEE POUR UN LABORATOIRE JETABLE DEDIE (EXEMPLE: smartcampus-ephemeral) ===
+$labName     = "smartcampus-ephemeral"
+$targetCtx   = "docker-desktop"
+$labState    = ("$env:USERPROFILE\.smartcampus-state\terraform\$labName\terraform.tfstate") -replace '\\','/'
+$labPlanFile = "$env:USERPROFILE\.smartcampus-state\terraform\$labName\plans\destroy-$labName.tfplan"
+$isolatedDir = "$env:USERPROFILE\.smartcampus-state\workdirs\$labName"
 
-# 2. Previsualiser la destruction Terraform avant execution
-Set-Location .\infra\terraform\environments\smartcampus-k8s
-terraform plan -destroy -input=false -var="namespace_name=smartcampus-ephemeral" -var="environment=lab"
+# 0. Garde-fou : refuser toute execution visant smartcampus-test
+if ($labName -eq "smartcampus-test") { throw "INTERDIT : smartcampus-test est protege." }
+if (-not (Test-Path -LiteralPath ($labState -replace '/','\'))) {
+    throw "Etat dedie introuvable pour $labName : $labState (verifier le chemin avant toute action)."
+}
 
-# 3. Appliquer la destruction uniquement apres revue du plan
-terraform destroy -input=false -var="namespace_name=smartcampus-ephemeral" -var="environment=lab"
+# 1. Verifier l'identite du cluster et du namespace cible
+kubectl --context $targetCtx cluster-info
+kubectl --context $targetCtx config view --minify --context $targetCtx -o jsonpath="{.contexts[0].name} -> {.clusters[0].cluster.server}`n"
+kubectl --context $targetCtx get namespace $labName --show-labels
+
+# 2. Preparer un repertoire de travail Terraform isole (sans reutiliser .terraform de smartcampus-test)
+New-Item -ItemType Directory -Path $isolatedDir -Force | Out-Null
+New-Item -ItemType Directory -Path (Split-Path $labPlanFile) -Force | Out-Null
+Copy-Item .\infra\terraform\environments\smartcampus-k8s\*.tf $isolatedDir -Force
+Copy-Item .\infra\terraform\environments\smartcampus-k8s\.terraform.lock.hcl $isolatedDir -Force
+
+# 3. Initialiser explicitement le backend dedie au laboratoire jetable
+Push-Location -LiteralPath $isolatedDir
+try {
+    terraform init -input=false -lockfile=readonly -backend-config="path=$labState"
+
+    # 4. Controler les outputs et la liste exacte des ressources gerees par cet etat
+    $stateNs = (terraform output -raw namespace_name).Trim()
+    if ($stateNs -ne $labName) {
+        throw "ARRET SECURITE : l'etat pointe sur '$stateNs' au lieu de '$labName'."
+    }
+    Write-Host "=== Ressources gerees par l'etat dedie ($labName) ==="
+    terraform state list
+
+    # 5. Generer et sauvegarder un plan de destruction controle
+    terraform plan -destroy -input=false -no-color `
+      -var="kubernetes_context=$targetCtx" `
+      -var="namespace_name=$labName" `
+      -var="environment=lab" `
+      -out="$labPlanFile"
+
+    # 6. Relire le plan sauvegarde et verifier qu'aucune ressource hors $labName n'apparait
+    $planSummary = terraform show -no-color "$labPlanFile"
+    $planSummary
+    if ($planSummary -match 'smartcampus-test') {
+        throw "ARRET SECURITE : le plan de destruction reference 'smartcampus-test' !"
+    }
+
+    # 7. Confirmation humaine explicite avant toute suppression reelle
+    $confirm = Read-Host "Tapez DETRUIRE-$labName pour appliquer ce plan de destruction"
+    if ($confirm -ne "DETRUIRE-$labName") {
+        throw "Destruction annulee par l'operateur."
+    }
+
+    # 8. Supprimer d'abord les workloads applicatifs du laboratoire jetable, puis appliquer le plan sauvegarde
+    kubectl --context $targetCtx -n $labName delete deployment,service,configmap,secret --all
+    terraform apply -input=false "$labPlanFile"
+} finally {
+    if (Test-Path -LiteralPath $labPlanFile) {
+        Remove-Item -LiteralPath $labPlanFile -Force -ErrorAction SilentlyContinue
+    }
+    Pop-Location
+}
 ```
 
 Note : avec `StorageClass: hostpath` (`ReclaimPolicy: Delete`), la destruction du PVC entraîne la suppression définitive du volume de données PostgreSQL associé. Effectuer un dump `pg_dump` préalable si des données doivent être conservées.
