@@ -81,15 +81,17 @@ foreach ($lbl in $requiredLabels) {
 }
 
 # 6. Controles en execution isolee durcie (read-only, cap-drop ALL, no-new-privileges)
-$probeCmd = "echo UID=`$(id -u); echo GID=`$(id -g); echo JAVA=`$(java -version 2>&1 | head -n 1); echo JAVAC=`$(command -v javac || echo ABSENT); echo MVN=`$(command -v mvn || echo ABSENT); echo MVNW=`$(find / -name mvnw 2>/dev/null | wc -l); echo SOURCES=`$(find / -name '*.java' 2>/dev/null | wc -l); echo WORKSPACE=`$(ls -d /workspace 2>/dev/null || echo ABSENT); echo SECRETS=`$(find /app \( -name '*.env*' -o -name '*.pem' -o -name '*.key' -o -name '*secret*' \) 2>/dev/null | wc -l); (touch /app/ro_test 2>/dev/null && echo APP_RO=FAIL || echo APP_RO=OK); (touch /tmp/rw_test 2>/dev/null && rm -f /tmp/rw_test && echo TMP_RW=OK || echo TMP_RW=FAIL); exit 0`n"
+# Passage direct par `sh -c` (sans pipe stdin) pour eviter toute corruption UTF-8 BOM / CRLF
+# sous Windows PowerShell ou le lanceur Durable Task de Jenkins.
+$probeCmd = 'echo UID=$(id -u); echo GID=$(id -g); echo JAVA=$(java -version 2>&1 | head -n 1); echo JAVAC=$(command -v javac || echo ABSENT); echo MVN=$(command -v mvn || echo ABSENT); echo MVNW=$(find / -name mvnw 2>/dev/null | wc -l); echo SOURCES=$(find / -name "*.java" 2>/dev/null | wc -l); echo WORKSPACE=$(ls -d /workspace 2>/dev/null || echo ABSENT); echo SECRETS=$(find /app \( -name "*.env*" -o -name "*.pem" -o -name "*.key" -o -name "*secret*" \) 2>/dev/null | wc -l); (touch /app/ro_test 2>/dev/null && echo APP_RO=FAIL || echo APP_RO=OK); (touch /tmp/rw_test 2>/dev/null && rm -f /tmp/rw_test && echo TMP_RW=OK || echo TMP_RW=FAIL); exit 0'
 
-$probeOut = $probeCmd | & docker run -i --rm `
+$probeOut = & docker run --rm `
     --read-only `
     --tmpfs /tmp:rw,noexec,nosuid,size=64m `
     --cap-drop=ALL `
     --security-opt=no-new-privileges:true `
     --entrypoint sh `
-    $Image 2>&1
+    $Image -c $probeCmd 2>&1
 
 Assert-Check "Execution conteneur durci (read-only/cap-drop)" ($LASTEXITCODE -eq 0) "exit=$LASTEXITCODE"
 

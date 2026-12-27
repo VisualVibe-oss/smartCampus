@@ -40,6 +40,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Garantir UTF-8 sans BOM lors des pipes stdin vers psql sous Jenkins/PowerShell Windows
+$OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 
 if ($ProjectName -eq 'smartcampus' -or $ProjectName -notmatch '^smartcampus-ci-') {
     throw "SECURITE : Le projet Compose de test CI doit utiliser le prefixe 'smartcampus-ci-' (recu: '$ProjectName')."

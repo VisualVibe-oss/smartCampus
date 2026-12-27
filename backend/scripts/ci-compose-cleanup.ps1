@@ -26,18 +26,20 @@ Write-Output "=== Nettoyage exclusif du projet Compose ephemere : $ProjectName =
 
 if ((Test-Path -LiteralPath $composeFile) -and (Get-Command docker -ErrorAction SilentlyContinue)) {
     if (-not [string]::IsNullOrWhiteSpace($EnvFilePath) -and (Test-Path -LiteralPath $EnvFilePath)) {
-        & docker compose -f $composeFile -p $ProjectName --env-file $EnvFilePath down -v --remove-orphans
+        $cleanupOut = & docker compose -f $composeFile -p $ProjectName --env-file $EnvFilePath down -v --remove-orphans 2>&1
     } else {
         # Fournit une valeur factice uniquement pour satisfaire l'interpolation lors du down -v
         $env:POSTGRES_PASSWORD = "cleanup-placeholder"
         try {
-            & docker compose -f $composeFile -p $ProjectName down -v --remove-orphans
+            $cleanupOut = & docker compose -f $composeFile -p $ProjectName down -v --remove-orphans 2>&1
         } finally {
             Remove-Item Env:POSTGRES_PASSWORD -ErrorAction SilentlyContinue
         }
     }
-    if ($LASTEXITCODE -ne 0) {
-        Write-Warning "docker compose down -v a retourne le code $LASTEXITCODE pour $ProjectName"
+    $cleanupCode = $LASTEXITCODE
+    foreach ($line in $cleanupOut) { Write-Output "$line" }
+    if ($cleanupCode -ne 0) {
+        Write-Warning "docker compose down -v a retourne le code $cleanupCode pour $ProjectName"
     }
 }
 
