@@ -415,14 +415,44 @@ describe("Administration réelle /admin — Salles, Réservations, Équipements 
 
     await screen.findByTestId("admin-tab-reservations");
 
-    // Onglet Réservations : validation intervalle invalide [from, to)
+    // Onglet Réservations : filtres avancés Période + validation intervalle invalide [from, to) + status vs displayStatus
+    const requestedReservationUrls: string[] = [];
+    const origImpl = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.startsWith("/api/admin/reservations") && (init?.method ?? "GET") === "GET") {
+        requestedReservationUrls.push(url);
+      }
+      return origImpl(input, init);
+    });
+
     await user.click(screen.getByTestId("admin-tab-reservations"));
     await screen.findByTestId(`admin-res-row-${RES_ACTIVE_ID}`);
 
-    await user.type(screen.getByLabelText("Chevauchement du ["), "2027-06-15");
-    await user.type(screen.getByLabelText("Au (exclu) )"), "2027-06-10");
+    // Les filtres avancés (Titulaire, Statut brut, Période) sont repliés par défaut
+    expect(screen.queryByLabelText("Date de début")).not.toBeInTheDocument();
+    await user.click(screen.getByTestId("admin-res-advanced-toggle"));
+    expect(screen.getByText("Période")).toBeInTheDocument();
+    expect(
+      screen.getByText(/chevauchent la période choisie et exclut la borne de fin/i)
+    ).toBeInTheDocument();
+
+    // Validation intervalle invalide [from, to)
+    await user.type(screen.getByLabelText("Date de début"), "2027-06-15");
+    await user.type(screen.getByLabelText("Date de fin"), "2027-06-10");
     await user.click(screen.getByTestId("admin-res-filter-submit"));
     expect(screen.getByTestId("admin-res-filter-error")).toHaveTextContent("strictement antérieure");
+
+    // Préserve la distinction des paramètres displayStatus et status
+    await user.clear(screen.getByLabelText("Date de début"));
+    await user.clear(screen.getByLabelText("Date de fin"));
+    await user.selectOptions(screen.getByLabelText("Statut"), "CONFIRMED");
+    await user.selectOptions(screen.getByLabelText("Statut brut (base)"), "CONFIRMED");
+    await user.click(screen.getByTestId("admin-res-filter-submit"));
+    await waitFor(() => {
+      expect(requestedReservationUrls.at(-1)).toContain("status=CONFIRMED");
+      expect(requestedReservationUrls.at(-1)).toContain("displayStatus=CONFIRMED");
+    });
 
     // Révocation avec motif -> préserve Étudiant Démo et affiche le motif
     const resRow = screen.getByTestId(`admin-res-row-${RES_ACTIVE_ID}`);
@@ -582,5 +612,168 @@ describe("Administration réelle /admin — Salles, Réservations, Équipements 
       expect(screen.getByTestId("access-denied-view")).toBeInTheDocument();
     });
     expect(screen.queryByText("Salle Confidentielle Admin")).not.toBeInTheDocument();
+  });
+
+  it("efface la bannière de succès au changement d'onglet, gère la navigation clavier des onglets, les filtres repliables sur mobile et la protection contre les doubles clics / erreurs réseau (UI-05B)", async () => {
+    const user = userEvent.setup();
+    let roomsGetAttempt = 0;
+    let createRoomCalls = 0;
+    const createRoomDeferred = createDeferred<Response>();
+
+    // Simule un viewport mobile (<= 767 px) via matchMedia
+    const originalMatchMedia = window.matchMedia;
+    Object.defineProperty(window, "matchMedia", {
+      writable: true,
+      configurable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: query.includes("max-width: 767px"),
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+
+    try {
+      const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (url.endsWith("/api/auth/login")) {
+          return jsonResponse({
+            token: "tok-admin-ui05b",
+            tokenType: "Bearer",
+            expiresAt: "2027-12-31T23:59:59Z",
+            user: ADMIN_USER,
+          });
+        }
+        if (url === "/api/admin/rooms" && method === "GET") {
+          roomsGetAttempt += 1;
+          // 1er appel sonde /admin -> 200 ; 2e appel (loadRooms) -> simule erreur réseau temporaire ; suivants -> 200
+          if (roomsGetAttempt === 2) {
+            throw new TypeError("Failed to fetch");
+          }
+          return jsonResponse([
+            {
+              id: ROOM_SCI,
+              code: "SCI-101",
+              name: "Salle Lavoisier",
+              building: "Sciences",
+              capacity: 40,
+              active: true,
+              equipmentIds: [EQ_PROJ],
+              equipments: [{ id: EQ_PROJ, name: "Projecteur" }],
+            },
+          ]);
+        }
+        if (url.startsWith("/api/admin/rooms") && method === "GET") {
+          return jsonResponse([]);
+        }
+        if (url === "/api/admin/rooms" && method === "POST") {
+          createRoomCalls += 1;
+          return createRoomDeferred.promise;
+        }
+        if (url.startsWith("/api/admin/reservations")) {
+          return jsonResponse([]);
+        }
+        if (url === "/api/equipment") {
+          return jsonResponse([{ id: EQ_PROJ, name: "Projecteur" }]);
+        }
+        if (url === "/api/admin/users") {
+          return jsonResponse([ADMIN_USER]);
+        }
+        return jsonResponse({}, 404);
+      });
+
+      const client = await createLoggedInClient(fetchMock);
+      render(
+        <SmartCampusProvider
+          mode="api"
+          authClient={client}
+          initialApiUser={ADMIN_USER}
+          initialNow={new Date("2027-01-04T08:00:00Z")}
+        >
+          <AdminDashboardPage />
+        </SmartCampusProvider>
+      );
+
+      // Récupération après erreur réseau sur le chargement des salles
+      await waitFor(() => {
+        expect(screen.getByText("Impossible de charger les salles")).toBeInTheDocument();
+      });
+      await user.click(screen.getByRole("button", { name: /Réessayer/i }));
+      await waitFor(() => {
+        expect(screen.getByTestId("admin-room-row-SCI-101")).toBeInTheDocument();
+      });
+
+      // Sur mobile, les filtres Salles sont repliés par défaut puis dépliables avec compteur d'actifs
+      const roomsToggle = screen.getByTestId("admin-rooms-filters-toggle");
+      expect(roomsToggle).toHaveAttribute("aria-expanded", "false");
+      expect(screen.queryByLabelText("Nom de salle")).not.toBeInTheDocument();
+
+      await user.click(roomsToggle);
+      expect(roomsToggle).toHaveAttribute("aria-expanded", "true");
+      await user.selectOptions(screen.getByLabelText("État d'activation"), "ACTIVE");
+      expect(roomsToggle).toHaveTextContent("Filtres (1 actif)");
+
+      // Double clic protégé lors de la création d'une salle
+      await user.click(screen.getByTestId("admin-add-room-btn"));
+      const dialog = screen.getByRole("dialog");
+      await user.type(within(dialog).getByLabelText("Code salle"), "SCI-999");
+      await user.type(within(dialog).getByLabelText("Nom de la salle"), "Salle Test Double");
+      await user.type(within(dialog).getByLabelText("Bâtiment"), "Sciences");
+      await user.type(within(dialog).getByLabelText("Capacité"), "30");
+
+      const submitBtn = screen.getByTestId("admin-room-modal-submit");
+      await user.click(submitBtn);
+      await user.click(submitBtn);
+      expect(createRoomCalls).toBe(1);
+
+      await act(async () => {
+        createRoomDeferred.resolve(
+          jsonResponse(
+            {
+              id: "88888888-8888-4888-8888-888888888888",
+              code: "SCI-999",
+              name: "Salle Test Double",
+              building: "Sciences",
+              capacity: 30,
+              active: true,
+              equipmentIds: [],
+              equipments: [],
+            },
+            201
+          )
+        );
+        await Promise.resolve();
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("admin-feedback")).toHaveTextContent("SCI-999");
+      });
+
+      // Navigation clavier (ArrowRight) : change d'onglet, déplace le focus ET efface la bannière de succès précédente
+      const roomsTab = screen.getByTestId("admin-tab-rooms");
+      roomsTab.focus();
+      await user.keyboard("{ArrowRight}");
+      const reservationsTab = screen.getByTestId("admin-tab-reservations");
+      expect(reservationsTab).toHaveAttribute("aria-selected", "true");
+      expect(document.activeElement).toBe(reservationsTab);
+      expect(screen.queryByTestId("admin-feedback")).not.toBeInTheDocument();
+
+      // Revenir sur Salles au clavier (ArrowLeft) : la bannière ne réapparaît pas
+      await user.keyboard("{ArrowLeft}");
+      expect(roomsTab).toHaveAttribute("aria-selected", "true");
+      expect(document.activeElement).toBe(roomsTab);
+      expect(screen.queryByTestId("admin-feedback")).not.toBeInTheDocument();
+    } finally {
+      Object.defineProperty(window, "matchMedia", {
+        writable: true,
+        configurable: true,
+        value: originalMatchMedia,
+      });
+    }
   });
 });

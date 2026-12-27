@@ -6,6 +6,8 @@ import {
   Ban,
   CalendarDays,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   DoorOpen,
   Pencil,
   Plus,
@@ -14,6 +16,7 @@ import {
   RotateCcw,
   Search,
   ShieldCheck,
+  SlidersHorizontal,
   Trash2,
   Wrench,
 } from "lucide-react";
@@ -89,7 +92,8 @@ interface AdminApiWorkspaceProps {
   guardResult: AdminAccessCheckResult;
 }
 
-export function AdminApiWorkspace({ guardResult }: AdminApiWorkspaceProps) {
+export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
+  void _props;
   const {
     currentUser,
     now,
@@ -107,9 +111,39 @@ export function AdminApiWorkspace({ guardResult }: AdminApiWorkspaceProps) {
   } = useSmartCampus();
 
   const [activeTab, setActiveTab] = useState<ApiAdminTab>("rooms");
-  const [feedback, setFeedback] = useState<{ type: "success" | "error"; text: string } | null>(
-    null
-  );
+  const [feedback, setFeedback] = useState<{
+    tab: ApiAdminTab;
+    type: "success" | "error";
+    text: string;
+  } | null>(null);
+
+  // Sur mobile (< 768 px), replie les filtres par défaut pour exposer rapidement les résultats
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(false);
+  const [mobileRoomFiltersOpen, setMobileRoomFiltersOpen] = useState<boolean>(false);
+  const [mobileResFiltersOpen, setMobileResFiltersOpen] = useState<boolean>(false);
+  const [advancedResFiltersOpen, setAdvancedResFiltersOpen] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mq = window.matchMedia("(max-width: 767px)");
+    const sync = () => setIsMobileViewport(mq.matches);
+    sync();
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
+  }, []);
+
+  const tabButtonRefs = useRef<Record<ApiAdminTab, HTMLButtonElement | null>>({
+    rooms: null,
+    reservations: null,
+    equipments: null,
+  });
+
+  const selectTab = useCallback((nextTab: ApiAdminTab) => {
+    setActiveTab(nextTab);
+    setFeedback(null);
+  }, []);
 
   // ===== État Salles =====
   const [roomFilters, setRoomFilters] = useState<AdminRoomSearchFilters>(EMPTY_ADMIN_ROOM_FILTERS);
@@ -469,21 +503,34 @@ export function AdminApiWorkspace({ guardResult }: AdminApiWorkspaceProps) {
     return sortedEquipments.filter((eq) => eq.name.toLowerCase().includes(q));
   }, [sortedEquipments, equipmentSearch]);
 
-  const hasRoomFiltersActive =
-    roomFilters.active !== "ALL" ||
-    roomFilters.name.trim().length > 0 ||
-    roomFilters.building.trim().length > 0;
+  const activeRoomFilterCount =
+    (roomFilters.active !== "ALL" ? 1 : 0) +
+    (roomFilters.name.trim() ? 1 : 0) +
+    (roomFilters.building.trim() ? 1 : 0);
+  const hasRoomFiltersActive = activeRoomFilterCount > 0;
 
-  const hasResFiltersActive = Boolean(
-    resFilters.roomId ||
-      resFilters.userId ||
-      resFilters.status ||
-      resFilters.displayStatus ||
-      resFilters.fromDate ||
-      resFilters.fromTime ||
-      resFilters.toDate ||
-      resFilters.toTime
-  );
+  const activeAdvancedResFilterCount =
+    (resFilters.userId ? 1 : 0) +
+    (resFilters.status ? 1 : 0) +
+    (resFilters.fromDate || resFilters.fromTime ? 1 : 0) +
+    (resFilters.toDate || resFilters.toTime ? 1 : 0);
+
+  const activeResFilterCount =
+    (resFilters.roomId ? 1 : 0) +
+    (resFilters.displayStatus ? 1 : 0) +
+    activeAdvancedResFilterCount;
+  const hasResFiltersActive = activeResFilterCount > 0;
+
+  const selectedRoomLabel = useMemo(() => {
+    if (!resFilters.roomId) {
+      return "Toutes les salles";
+    }
+    const found = allRooms.find((r) => r.id === resFilters.roomId);
+    if (!found) {
+      return "Salle sélectionnée";
+    }
+    return `${found.code} · ${found.name} (${found.building})${found.active ? "" : " — désactivée"}`;
+  }, [allRooms, resFilters.roomId]);
 
   // ===== Handlers Onglet Salles =====
   const handleSubmitRoomFilters = (event: React.FormEvent<HTMLFormElement>) => {
@@ -556,6 +603,7 @@ export function AdminApiWorkspace({ guardResult }: AdminApiWorkspaceProps) {
         setRoomModalMode(null);
         setEditRoomTarget(null);
         setFeedback({
+          tab: "rooms",
           type: "success",
           text: `La salle ${updated.code} (${updated.name}) a été mise à jour.`,
         });
@@ -585,6 +633,7 @@ export function AdminApiWorkspace({ guardResult }: AdminApiWorkspaceProps) {
         const created = await createApiAdminRoom(payload);
         setRoomModalMode(null);
         setFeedback({
+          tab: "rooms",
           type: "success",
           text: `La salle ${created.code} (${created.name}) a été créée.`,
         });
@@ -621,6 +670,7 @@ export function AdminApiWorkspace({ guardResult }: AdminApiWorkspaceProps) {
       const updated = await patchApiAdminRoom(target.id, { active: nextActive });
       setToggleRoomTarget(null);
       setFeedback({
+        tab: "rooms",
         type: "success",
         text: nextActive
           ? `La salle ${updated.code} a été réactivée et réapparaît dans le catalogue public.`
@@ -634,6 +684,7 @@ export function AdminApiWorkspace({ guardResult }: AdminApiWorkspaceProps) {
         return;
       }
       setFeedback({
+        tab: "rooms",
         type: "error",
         text:
           error instanceof ApiBoundaryError
@@ -682,6 +733,7 @@ export function AdminApiWorkspace({ guardResult }: AdminApiWorkspaceProps) {
       setRevokeTarget(null);
       setRevokeReason("");
       setFeedback({
+        tab: "reservations",
         type: "success",
         text: `La réservation de ${target.userFullName} pour la salle ${target.roomCode} a été révoquée et le créneau est libéré.`,
       });
@@ -694,7 +746,7 @@ export function AdminApiWorkspace({ guardResult }: AdminApiWorkspaceProps) {
       if (error instanceof ApiBoundaryError && error.status === 409) {
         setRevokeTarget(null);
         setRevokeReason("");
-        setFeedback({ type: "error", text: error.message });
+        setFeedback({ tab: "reservations", type: "error", text: error.message });
         void loadReservations(resFiltersRef.current, { silentOnError: true });
       } else {
         setRevokeServerError(
@@ -746,6 +798,7 @@ export function AdminApiWorkspace({ guardResult }: AdminApiWorkspaceProps) {
         setEqModalMode(null);
         setEqEditTarget(null);
         setFeedback({
+          tab: "equipments",
           type: "success",
           text: `L'équipement a été renommé en « ${updated.name} ».`,
         });
@@ -755,6 +808,7 @@ export function AdminApiWorkspace({ guardResult }: AdminApiWorkspaceProps) {
         const created = await createApiEquipment(eqNameInput);
         setEqModalMode(null);
         setFeedback({
+          tab: "equipments",
           type: "success",
           text: `L'équipement « ${created.name} » a été créé.`,
         });
@@ -787,6 +841,7 @@ export function AdminApiWorkspace({ guardResult }: AdminApiWorkspaceProps) {
       await deleteApiEquipment(target.id);
       setEqDeleteTarget(null);
       setFeedback({
+        tab: "equipments",
         type: "success",
         text: `L'équipement « ${target.name} » a été supprimé.`,
       });
@@ -809,20 +864,26 @@ export function AdminApiWorkspace({ guardResult }: AdminApiWorkspaceProps) {
 
   const handleTabKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, current: ApiAdminTab) => {
     const idx = TAB_ORDER.indexOf(current);
+    let nextTab: ApiAdminTab | null = null;
     if (event.key === "ArrowRight") {
-      event.preventDefault();
-      setActiveTab(TAB_ORDER[(idx + 1) % TAB_ORDER.length]!);
+      nextTab = TAB_ORDER[(idx + 1) % TAB_ORDER.length]!;
     } else if (event.key === "ArrowLeft") {
-      event.preventDefault();
-      setActiveTab(TAB_ORDER[(idx - 1 + TAB_ORDER.length) % TAB_ORDER.length]!);
+      nextTab = TAB_ORDER[(idx - 1 + TAB_ORDER.length) % TAB_ORDER.length]!;
     } else if (event.key === "Home") {
-      event.preventDefault();
-      setActiveTab(TAB_ORDER[0]!);
+      nextTab = TAB_ORDER[0]!;
     } else if (event.key === "End") {
+      nextTab = TAB_ORDER[TAB_ORDER.length - 1]!;
+    }
+    if (nextTab) {
       event.preventDefault();
-      setActiveTab(TAB_ORDER[TAB_ORDER.length - 1]!);
+      selectTab(nextTab);
+      tabButtonRefs.current[nextTab]?.focus();
     }
   };
+
+  const showRoomFilters = !isMobileViewport || mobileRoomFiltersOpen;
+  const showResFilters = !isMobileViewport || mobileResFiltersOpen;
+  const visibleFeedback = feedback && feedback.tab === activeTab ? feedback : null;
 
   return (
     <>
@@ -837,37 +898,41 @@ export function AdminApiWorkspace({ guardResult }: AdminApiWorkspaceProps) {
           </div>
           <span className="badge badge-confirmed" data-testid="admin-server-verified">
             <ShieldCheck size={14} aria-hidden="true" />
-            <span>Accès ADMIN vérifié (HTTP {guardResult.status})</span>
+            <span>Espace administrateur</span>
           </span>
         </div>
       </div>
 
-      {feedback ? (
+      {visibleFeedback ? (
         <div
-          className={`alert ${feedback.type === "success" ? "alert-success" : "alert-error"}`}
-          role={feedback.type === "error" ? "alert" : "status"}
+          className={`alert ${visibleFeedback.type === "success" ? "alert-success" : "alert-error"}`}
+          role={visibleFeedback.type === "error" ? "alert" : "status"}
           aria-live="polite"
           data-testid="admin-feedback"
         >
-          {feedback.type === "success" ? (
+          {visibleFeedback.type === "success" ? (
             <CheckCircle2 size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: 1 }} />
           ) : (
             <AlertCircle size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: 1 }} />
           )}
-          <span>{feedback.text}</span>
+          <span>{visibleFeedback.text}</span>
         </div>
       ) : null}
 
-      <div className="tabs-bar" role="tablist" aria-label="Sections d'administration">
+      <div className="admin-tabs-bar" role="tablist" aria-label="Sections d'administration">
         <button
+          ref={(el) => {
+            tabButtonRefs.current.rooms = el;
+          }}
           type="button"
           id="tab-admin-rooms"
           role="tab"
+          tabIndex={activeTab === "rooms" ? 0 : -1}
           aria-selected={activeTab === "rooms"}
           aria-controls="panel-admin-rooms"
           className="tab-btn"
           data-testid="admin-tab-rooms"
-          onClick={() => setActiveTab("rooms")}
+          onClick={() => selectTab("rooms")}
           onKeyDown={(event) => handleTabKeyDown(event, "rooms")}
         >
           <DoorOpen size={16} aria-hidden="true" />
@@ -875,14 +940,18 @@ export function AdminApiWorkspace({ guardResult }: AdminApiWorkspaceProps) {
         </button>
 
         <button
+          ref={(el) => {
+            tabButtonRefs.current.reservations = el;
+          }}
           type="button"
           id="tab-admin-reservations"
           role="tab"
+          tabIndex={activeTab === "reservations" ? 0 : -1}
           aria-selected={activeTab === "reservations"}
           aria-controls="panel-admin-reservations"
           className="tab-btn"
           data-testid="admin-tab-reservations"
-          onClick={() => setActiveTab("reservations")}
+          onClick={() => selectTab("reservations")}
           onKeyDown={(event) => handleTabKeyDown(event, "reservations")}
         >
           <CalendarDays size={16} aria-hidden="true" />
@@ -890,14 +959,18 @@ export function AdminApiWorkspace({ guardResult }: AdminApiWorkspaceProps) {
         </button>
 
         <button
+          ref={(el) => {
+            tabButtonRefs.current.equipments = el;
+          }}
           type="button"
           id="tab-admin-equipments"
           role="tab"
+          tabIndex={activeTab === "equipments" ? 0 : -1}
           aria-selected={activeTab === "equipments"}
           aria-controls="panel-admin-equipments"
           className="tab-btn"
           data-testid="admin-tab-equipments"
-          onClick={() => setActiveTab("equipments")}
+          onClick={() => selectTab("equipments")}
           onKeyDown={(event) => handleTabKeyDown(event, "equipments")}
         >
           <Wrench size={16} aria-hidden="true" />
@@ -913,90 +986,132 @@ export function AdminApiWorkspace({ guardResult }: AdminApiWorkspaceProps) {
           aria-labelledby="tab-admin-rooms"
           className="card"
         >
+          <div className="mobile-filter-bar">
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              aria-expanded={showRoomFilters}
+              aria-controls="admin-rooms-filters-panel"
+              data-testid="admin-rooms-filters-toggle"
+              onClick={() => setMobileRoomFiltersOpen((prev) => !prev)}
+            >
+              <SlidersHorizontal size={14} aria-hidden="true" />
+              <span>
+                {activeRoomFilterCount > 0
+                  ? `Filtres (${activeRoomFilterCount} actif${activeRoomFilterCount > 1 ? "s" : ""})`
+                  : "Filtres"}
+              </span>
+              {showRoomFilters ? (
+                <ChevronUp size={14} aria-hidden="true" />
+              ) : (
+                <ChevronDown size={14} aria-hidden="true" />
+              )}
+            </button>
+            {isMobileViewport ? (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={openCreateRoomModal}
+                data-testid="admin-add-room-btn"
+              >
+                <Plus size={14} aria-hidden="true" />
+                <span>Ajouter une salle</span>
+              </button>
+            ) : null}
+          </div>
+
           <form onSubmit={handleSubmitRoomFilters} noValidate>
-            <div className="filter-grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))" }}>
-              <div className="field">
-                <label htmlFor={roomNameFilterId} className="field-label">
-                  Nom de salle
-                </label>
-                <div className="input-wrap">
-                  <span className="input-icon" aria-hidden="true">
-                    <Search size={16} />
-                  </span>
+            {showRoomFilters ? (
+              <div
+                id="admin-rooms-filters-panel"
+                className="filter-grid"
+                style={{ gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))" }}
+              >
+                <div className="field">
+                  <label htmlFor={roomNameFilterId} className="field-label">
+                    Nom de salle
+                  </label>
+                  <div className="input-wrap">
+                    <span className="input-icon" aria-hidden="true">
+                      <Search size={16} />
+                    </span>
+                    <input
+                      id={roomNameFilterId}
+                      type="search"
+                      className="input has-left-icon"
+                      placeholder="Ex. Lavoisier"
+                      value={roomFilters.name}
+                      aria-invalid={Boolean(roomFilterErrors.name)}
+                      onChange={(event) =>
+                        setRoomFilters((prev) => ({ ...prev, name: event.target.value }))
+                      }
+                    />
+                  </div>
+                  {roomFilterErrors.name ? (
+                    <p className="field-error" role="alert">
+                      {roomFilterErrors.name}
+                    </p>
+                  ) : null}
+                </div>
+
+                <div className="field">
+                  <label htmlFor={roomBuildingFilterId} className="field-label">
+                    Bâtiment
+                  </label>
                   <input
-                    id={roomNameFilterId}
+                    id={roomBuildingFilterId}
                     type="search"
-                    className="input has-left-icon"
-                    placeholder="Ex. Lavoisier"
-                    value={roomFilters.name}
-                    aria-invalid={Boolean(roomFilterErrors.name)}
+                    className="input"
+                    placeholder="Ex. Sciences"
+                    value={roomFilters.building}
+                    aria-invalid={Boolean(roomFilterErrors.building)}
                     onChange={(event) =>
-                      setRoomFilters((prev) => ({ ...prev, name: event.target.value }))
+                      setRoomFilters((prev) => ({ ...prev, building: event.target.value }))
                     }
                   />
+                  {roomFilterErrors.building ? (
+                    <p className="field-error" role="alert">
+                      {roomFilterErrors.building}
+                    </p>
+                  ) : null}
                 </div>
-                {roomFilterErrors.name ? (
-                  <p className="field-error" role="alert">
-                    {roomFilterErrors.name}
-                  </p>
-                ) : null}
-              </div>
 
-              <div className="field">
-                <label htmlFor={roomBuildingFilterId} className="field-label">
-                  Bâtiment
-                </label>
-                <input
-                  id={roomBuildingFilterId}
-                  type="search"
-                  className="input"
-                  placeholder="Ex. Sciences"
-                  value={roomFilters.building}
-                  aria-invalid={Boolean(roomFilterErrors.building)}
-                  onChange={(event) =>
-                    setRoomFilters((prev) => ({ ...prev, building: event.target.value }))
-                  }
-                />
-                {roomFilterErrors.building ? (
-                  <p className="field-error" role="alert">
-                    {roomFilterErrors.building}
-                  </p>
-                ) : null}
+                <div className="field">
+                  <label htmlFor={roomActiveFilterId} className="field-label">
+                    État d&apos;activation
+                  </label>
+                  <select
+                    id={roomActiveFilterId}
+                    className="select"
+                    value={roomFilters.active}
+                    onChange={(event) => {
+                      const nextActive = event.target.value as AdminRoomSearchFilters["active"];
+                      const nextFilters = { ...roomFilters, active: nextActive };
+                      setRoomFilters(nextFilters);
+                      void loadRooms(nextFilters);
+                    }}
+                  >
+                    <option value="ALL">Toutes les salles</option>
+                    <option value="ACTIVE">Actives uniquement</option>
+                    <option value="INACTIVE">Désactivées uniquement</option>
+                  </select>
+                </div>
               </div>
+            ) : null}
 
-              <div className="field">
-                <label htmlFor={roomActiveFilterId} className="field-label">
-                  État d&apos;activation
-                </label>
-                <select
-                  id={roomActiveFilterId}
-                  className="select"
-                  value={roomFilters.active}
-                  onChange={(event) => {
-                    const nextActive = event.target.value as AdminRoomSearchFilters["active"];
-                    const nextFilters = { ...roomFilters, active: nextActive };
-                    setRoomFilters(nextFilters);
-                    void loadRooms(nextFilters);
-                  }}
-                >
-                  <option value="ALL">Toutes les salles</option>
-                  <option value="ACTIVE">Actives uniquement</option>
-                  <option value="INACTIVE">Désactivées uniquement</option>
-                </select>
-              </div>
-            </div>
-
-            <div className="table-footer" style={{ borderTop: "1px solid var(--sc-border)", borderBottom: "1px solid var(--sc-border)" }}>
+            <div className="table-footer" style={{ borderTop: showRoomFilters ? "1px solid var(--sc-border)" : "none", borderBottom: "1px solid var(--sc-border)" }}>
               <span role="status" aria-live="polite" data-testid="admin-rooms-count">
                 {roomsLoading
                   ? "Chargement des salles…"
                   : `${rooms.length} salle${rooms.length > 1 ? "s" : ""} affichée${rooms.length > 1 ? "s" : ""}`}
               </span>
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                <button type="submit" className="btn btn-secondary btn-sm" disabled={roomsLoading}>
-                  <Search size={14} aria-hidden="true" />
-                  <span>Filtrer</span>
-                </button>
+                {showRoomFilters ? (
+                  <button type="submit" className="btn btn-secondary btn-sm" disabled={roomsLoading}>
+                    <Search size={14} aria-hidden="true" />
+                    <span>Filtrer</span>
+                  </button>
+                ) : null}
                 {hasRoomFiltersActive ? (
                   <button
                     type="button"
@@ -1017,15 +1132,17 @@ export function AdminApiWorkspace({ guardResult }: AdminApiWorkspaceProps) {
                   <RefreshCw size={14} aria-hidden="true" />
                   <span>Actualiser</span>
                 </button>
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  onClick={openCreateRoomModal}
-                  data-testid="admin-add-room-btn"
-                >
-                  <Plus size={14} aria-hidden="true" />
-                  <span>Ajouter une salle</span>
-                </button>
+                {!isMobileViewport ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={openCreateRoomModal}
+                    data-testid="admin-add-room-btn"
+                  >
+                    <Plus size={14} aria-hidden="true" />
+                    <span>Ajouter une salle</span>
+                  </button>
+                ) : null}
               </div>
             </div>
           </form>
@@ -1058,7 +1175,7 @@ export function AdminApiWorkspace({ guardResult }: AdminApiWorkspaceProps) {
           ) : (
             <>
               <div className="data-table-wrap">
-                <table className="data-table">
+                <table className="data-table admin-rooms-table">
                   <thead>
                     <tr>
                       <th scope="col">Salle</th>
@@ -1205,195 +1322,281 @@ export function AdminApiWorkspace({ guardResult }: AdminApiWorkspaceProps) {
           aria-labelledby="tab-admin-reservations"
           className="card"
         >
+          <div className="mobile-filter-bar">
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              aria-expanded={showResFilters}
+              aria-controls="admin-res-filters-panel"
+              data-testid="admin-res-filters-toggle"
+              onClick={() => setMobileResFiltersOpen((prev) => !prev)}
+            >
+              <SlidersHorizontal size={14} aria-hidden="true" />
+              <span>
+                {activeResFilterCount > 0
+                  ? `Filtres (${activeResFilterCount} actif${activeResFilterCount > 1 ? "s" : ""})`
+                  : "Filtres"}
+              </span>
+              {showResFilters ? (
+                <ChevronUp size={14} aria-hidden="true" />
+              ) : (
+                <ChevronDown size={14} aria-hidden="true" />
+              )}
+            </button>
+            {isMobileViewport ? (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={reservationsLoading}
+                onClick={() => void loadReservations(resFilters)}
+                data-testid="admin-refresh-reservations-btn"
+              >
+                <RefreshCw size={14} aria-hidden="true" />
+                <span>Actualiser</span>
+              </button>
+            ) : null}
+          </div>
+
           <form onSubmit={handleSubmitResFilters} noValidate>
-            <div className="filter-grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(185px, 1fr))" }}>
-              <div className="field">
-                <label htmlFor={resRoomFilterId} className="field-label">
-                  Salle
-                </label>
-                <select
-                  id={resRoomFilterId}
-                  className="select"
-                  value={resFilters.roomId}
-                  onChange={(event) =>
-                    setResFilters((prev) => ({ ...prev, roomId: event.target.value }))
-                  }
-                >
-                  <option value="">Toutes les salles</option>
-                  {allRooms.map((room) => (
-                    <option key={room.id} value={room.id}>
-                      {room.code} · {room.name}
-                      {room.active ? "" : " (désactivée)"}
-                    </option>
-                  ))}
-                </select>
-              </div>
+            {showResFilters ? (
+              <div id="admin-res-filters-panel">
+                <div className="admin-primary-filters">
+                  <div className="field">
+                    <label htmlFor={resRoomFilterId} className="field-label">
+                      Salle
+                    </label>
+                    <select
+                      id={resRoomFilterId}
+                      className="select"
+                      value={resFilters.roomId}
+                      title={selectedRoomLabel}
+                      onChange={(event) =>
+                        setResFilters((prev) => ({ ...prev, roomId: event.target.value }))
+                      }
+                    >
+                      <option value="">Toutes les salles</option>
+                      {allRooms.map((room) => (
+                        <option key={room.id} value={room.id}>
+                          {room.code} · {room.name} ({room.building})
+                          {room.active ? "" : " — désactivée"}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
 
-              <div className="field">
-                <label htmlFor={resUserFilterId} className="field-label">
-                  Titulaire
-                </label>
-                <select
-                  id={resUserFilterId}
-                  className="select"
-                  value={resFilters.userId}
-                  onChange={(event) =>
-                    setResFilters((prev) => ({ ...prev, userId: event.target.value }))
-                  }
-                >
-                  <option value="">Tous les titulaires</option>
-                  {holderOptions.map((holder) => (
-                    <option key={holder.id} value={holder.id}>
-                      {holder.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="field">
-                <label htmlFor={resStatusFilterId} className="field-label">
-                  Statut persisté
-                </label>
-                <select
-                  id={resStatusFilterId}
-                  className="select"
-                  value={resFilters.status}
-                  onChange={(event) =>
-                    setResFilters((prev) => ({
-                      ...prev,
-                      status: event.target.value as "" | ReservationStatus,
-                    }))
-                  }
-                >
-                  <option value="">Tous</option>
-                  <option value="CONFIRMED">Confirmée</option>
-                  <option value="CANCELLED">Annulée</option>
-                  <option value="REVOKED">Révoquée</option>
-                </select>
-              </div>
-
-              <div className="field">
-                <label htmlFor={resDisplayFilterId} className="field-label">
-                  Statut affiché
-                </label>
-                <select
-                  id={resDisplayFilterId}
-                  className="select"
-                  value={resFilters.displayStatus}
-                  onChange={(event) =>
-                    setResFilters((prev) => ({
-                      ...prev,
-                      displayStatus: event.target.value as "" | ReservationDisplayStatus,
-                    }))
-                  }
-                >
-                  <option value="">Tous</option>
-                  <option value="CONFIRMED">Confirmée (active)</option>
-                  <option value="COMPLETED">Terminée</option>
-                  <option value="CANCELLED">Annulée</option>
-                  <option value="REVOKED">Révoquée</option>
-                </select>
-              </div>
-
-              <div className="field">
-                <label htmlFor={resFromDateId} className="field-label">
-                  Chevauchement du [
-                </label>
-                <input
-                  id={resFromDateId}
-                  type="date"
-                  className="input"
-                  value={resFilters.fromDate}
-                  aria-invalid={Boolean(resFilterErrors.from || resFilterErrors.range)}
-                  onChange={(event) =>
-                    setResFilters((prev) => ({ ...prev, fromDate: event.target.value }))
-                  }
-                />
-              </div>
-
-              <div className="field">
-                <label htmlFor={resFromTimeId} className="field-label">
-                  Heure « Du »
-                </label>
-                <input
-                  id={resFromTimeId}
-                  type="time"
-                  className="input"
-                  value={resFilters.fromTime}
-                  onChange={(event) =>
-                    setResFilters((prev) => ({ ...prev, fromTime: event.target.value }))
-                  }
-                />
-              </div>
-
-              <div className="field">
-                <label htmlFor={resToDateId} className="field-label">
-                  Au (exclu) )
-                </label>
-                <input
-                  id={resToDateId}
-                  type="date"
-                  className="input"
-                  value={resFilters.toDate}
-                  aria-invalid={Boolean(resFilterErrors.to || resFilterErrors.range)}
-                  onChange={(event) =>
-                    setResFilters((prev) => ({ ...prev, toDate: event.target.value }))
-                  }
-                />
-              </div>
-
-              <div className="field">
-                <label htmlFor={resToTimeId} className="field-label">
-                  Heure « Au »
-                </label>
-                <input
-                  id={resToTimeId}
-                  type="time"
-                  className="input"
-                  value={resFilters.toTime}
-                  onChange={(event) =>
-                    setResFilters((prev) => ({ ...prev, toTime: event.target.value }))
-                  }
-                />
-              </div>
-
-              <div className="field">
-                <label htmlFor={resTzId} className="field-label">
-                  Fuseau période
-                </label>
-                <select
-                  id={resTzId}
-                  className="select"
-                  value={resFilters.timezoneOffset}
-                  onChange={(event) =>
-                    setResFilters((prev) => ({ ...prev, timezoneOffset: event.target.value }))
-                  }
-                >
-                  {EXPLICIT_TIMEZONE_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            {hasAdminReservationFilterErrors(resFilterErrors) ? (
-              <div style={{ padding: "0 20px 14px" }}>
-                <div className="alert alert-error" role="alert" data-testid="admin-res-filter-error">
-                  <AlertCircle size={17} aria-hidden="true" style={{ flexShrink: 0, marginTop: 1 }} />
-                  <span>
-                    {resFilterErrors.range ??
-                      resFilterErrors.from ??
-                      resFilterErrors.to ??
-                      resFilterErrors.roomId ??
-                      resFilterErrors.userId}
-                  </span>
+                  <div className="field">
+                    <label htmlFor={resDisplayFilterId} className="field-label">
+                      Statut
+                    </label>
+                    <select
+                      id={resDisplayFilterId}
+                      className="select"
+                      value={resFilters.displayStatus}
+                      onChange={(event) =>
+                        setResFilters((prev) => ({
+                          ...prev,
+                          displayStatus: event.target.value as "" | ReservationDisplayStatus,
+                        }))
+                      }
+                    >
+                      <option value="">Tous les statuts</option>
+                      <option value="CONFIRMED">Confirmée (active)</option>
+                      <option value="COMPLETED">Terminée</option>
+                      <option value="CANCELLED">Annulée</option>
+                      <option value="REVOKED">Révoquée</option>
+                    </select>
+                  </div>
                 </div>
+
+                <div style={{ padding: "0 20px 14px", display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    aria-expanded={advancedResFiltersOpen}
+                    aria-controls="admin-res-advanced-filters"
+                    data-testid="admin-res-advanced-toggle"
+                    onClick={() => setAdvancedResFiltersOpen((prev) => !prev)}
+                  >
+                    <SlidersHorizontal size={14} aria-hidden="true" />
+                    <span>
+                      {activeAdvancedResFilterCount > 0
+                        ? `Filtres avancés (${activeAdvancedResFilterCount})`
+                        : "Filtres avancés"}
+                    </span>
+                    {advancedResFiltersOpen ? (
+                      <ChevronUp size={14} aria-hidden="true" />
+                    ) : (
+                      <ChevronDown size={14} aria-hidden="true" />
+                    )}
+                  </button>
+                  {resFilters.roomId ? (
+                    <span className="field-hint" data-testid="admin-selected-room-hint">
+                      Salle sélectionnée : <strong>{selectedRoomLabel}</strong>
+                    </span>
+                  ) : null}
+                </div>
+
+                {advancedResFiltersOpen ? (
+                  <div id="admin-res-advanced-filters" className="admin-advanced-panel">
+                    <div className="admin-advanced-grid">
+                      <div className="field">
+                        <label htmlFor={resUserFilterId} className="field-label">
+                          Titulaire
+                        </label>
+                        <select
+                          id={resUserFilterId}
+                          className="select"
+                          value={resFilters.userId}
+                          onChange={(event) =>
+                            setResFilters((prev) => ({ ...prev, userId: event.target.value }))
+                          }
+                        >
+                          <option value="">Tous les titulaires</option>
+                          {holderOptions.map((holder) => (
+                            <option key={holder.id} value={holder.id}>
+                              {holder.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="field">
+                        <label htmlFor={resStatusFilterId} className="field-label">
+                          Statut brut (base)
+                        </label>
+                        <select
+                          id={resStatusFilterId}
+                          className="select"
+                          value={resFilters.status}
+                          onChange={(event) =>
+                            setResFilters((prev) => ({
+                              ...prev,
+                              status: event.target.value as "" | ReservationStatus,
+                            }))
+                          }
+                        >
+                          <option value="">Tous les statuts persistés</option>
+                          <option value="CONFIRMED">Confirmée (inclut terminées)</option>
+                          <option value="CANCELLED">Annulée</option>
+                          <option value="REVOKED">Révoquée</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <fieldset className="period-fieldset">
+                      <legend className="period-legend">Période</legend>
+                      <div className="period-grid">
+                        <div className="field">
+                          <label htmlFor={resFromDateId} className="field-label">
+                            Date de début
+                          </label>
+                          <input
+                            id={resFromDateId}
+                            type="date"
+                            className="input"
+                            value={resFilters.fromDate}
+                            aria-invalid={Boolean(resFilterErrors.from || resFilterErrors.range)}
+                            onChange={(event) =>
+                              setResFilters((prev) => ({ ...prev, fromDate: event.target.value }))
+                            }
+                          />
+                        </div>
+
+                        <div className="field">
+                          <label htmlFor={resFromTimeId} className="field-label">
+                            Heure de début
+                          </label>
+                          <input
+                            id={resFromTimeId}
+                            type="time"
+                            className="input"
+                            value={resFilters.fromTime}
+                            onChange={(event) =>
+                              setResFilters((prev) => ({ ...prev, fromTime: event.target.value }))
+                            }
+                          />
+                        </div>
+
+                        <div className="field">
+                          <label htmlFor={resToDateId} className="field-label">
+                            Date de fin
+                          </label>
+                          <input
+                            id={resToDateId}
+                            type="date"
+                            className="input"
+                            value={resFilters.toDate}
+                            aria-invalid={Boolean(resFilterErrors.to || resFilterErrors.range)}
+                            onChange={(event) =>
+                              setResFilters((prev) => ({ ...prev, toDate: event.target.value }))
+                            }
+                          />
+                        </div>
+
+                        <div className="field">
+                          <label htmlFor={resToTimeId} className="field-label">
+                            Heure de fin
+                          </label>
+                          <input
+                            id={resToTimeId}
+                            type="time"
+                            className="input"
+                            value={resFilters.toTime}
+                            onChange={(event) =>
+                              setResFilters((prev) => ({ ...prev, toTime: event.target.value }))
+                            }
+                          />
+                        </div>
+
+                        <div className="field">
+                          <label htmlFor={resTzId} className="field-label">
+                            Fuseau horaire
+                          </label>
+                          <select
+                            id={resTzId}
+                            className="select"
+                            value={resFilters.timezoneOffset}
+                            onChange={(event) =>
+                              setResFilters((prev) => ({
+                                ...prev,
+                                timezoneOffset: event.target.value,
+                              }))
+                            }
+                          >
+                            {EXPLICIT_TIMEZONE_OPTIONS.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+                      <p className="field-hint">
+                        La recherche inclut les réservations qui chevauchent la période choisie et
+                        exclut la borne de fin.
+                      </p>
+                    </fieldset>
+                  </div>
+                ) : null}
+
+                {hasAdminReservationFilterErrors(resFilterErrors) ? (
+                  <div style={{ padding: "0 20px 14px" }}>
+                    <div className="alert alert-error" role="alert" data-testid="admin-res-filter-error">
+                      <AlertCircle size={17} aria-hidden="true" style={{ flexShrink: 0, marginTop: 1 }} />
+                      <span>
+                        {resFilterErrors.range ??
+                          resFilterErrors.from ??
+                          resFilterErrors.to ??
+                          resFilterErrors.roomId ??
+                          resFilterErrors.userId}
+                      </span>
+                    </div>
+                  </div>
+                ) : null}
               </div>
             ) : null}
 
-            <div className="table-footer" style={{ borderTop: "1px solid var(--sc-border)", borderBottom: "1px solid var(--sc-border)" }}>
+            <div className="table-footer" style={{ borderTop: showResFilters ? "1px solid var(--sc-border)" : "none", borderBottom: "1px solid var(--sc-border)" }}>
               <span role="status" aria-live="polite" data-testid="admin-reservations-count">
                 {reservationsLoading
                   ? "Chargement des réservations…"
@@ -1402,15 +1605,17 @@ export function AdminApiWorkspace({ guardResult }: AdminApiWorkspaceProps) {
                     }`}
               </span>
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                <button
-                  type="submit"
-                  className="btn btn-primary btn-sm"
-                  disabled={reservationsLoading}
-                  data-testid="admin-res-filter-submit"
-                >
-                  <Search size={14} aria-hidden="true" />
-                  <span>Filtrer</span>
-                </button>
+                {showResFilters ? (
+                  <button
+                    type="submit"
+                    className="btn btn-primary btn-sm"
+                    disabled={reservationsLoading}
+                    data-testid="admin-res-filter-submit"
+                  >
+                    <Search size={14} aria-hidden="true" />
+                    <span>Filtrer</span>
+                  </button>
+                ) : null}
                 {hasResFiltersActive ? (
                   <button
                     type="button"
@@ -1421,16 +1626,18 @@ export function AdminApiWorkspace({ guardResult }: AdminApiWorkspaceProps) {
                     <span>Réinitialiser</span>
                   </button>
                 ) : null}
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  disabled={reservationsLoading}
-                  onClick={() => void loadReservations(resFilters)}
-                  data-testid="admin-refresh-reservations-btn"
-                >
-                  <RefreshCw size={14} aria-hidden="true" />
-                  <span>Actualiser</span>
-                </button>
+                {!isMobileViewport ? (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={reservationsLoading}
+                    onClick={() => void loadReservations(resFilters)}
+                    data-testid="admin-refresh-reservations-btn"
+                  >
+                    <RefreshCw size={14} aria-hidden="true" />
+                    <span>Actualiser</span>
+                  </button>
+                ) : null}
               </div>
             </div>
           </form>
@@ -1500,11 +1707,15 @@ export function AdminApiWorkspace({ guardResult }: AdminApiWorkspaceProps) {
                           </td>
                           <td className="cell-nowrap">
                             <p className="cell-primary">{formatShortDate(reservation.startAt)}</p>
-                            <p className="cell-secondary">{formatTime(reservation.startAt)}</p>
+                            <p className="cell-secondary">
+                              <span className="time-nowrap">{formatTime(reservation.startAt)}</span>
+                            </p>
                           </td>
                           <td className="cell-nowrap">
                             <p className="cell-primary">{formatShortDate(resolvedEnd)}</p>
-                            <p className="cell-secondary">{formatTime(resolvedEnd)}</p>
+                            <p className="cell-secondary">
+                              <span className="time-nowrap">{formatTime(resolvedEnd)}</span>
+                            </p>
                           </td>
                           <td>
                             <ReservationStatusBadge status={effectiveStatus} />
@@ -1583,11 +1794,17 @@ export function AdminApiWorkspace({ guardResult }: AdminApiWorkspaceProps) {
                       <div className="mobile-record-meta">
                         <div>
                           <p className="timeline-label">Début</p>
-                          <p className="cell-primary">{formatDateTime(reservation.startAt)}</p>
+                          <p className="cell-primary">{formatShortDate(reservation.startAt)}</p>
+                          <p className="cell-secondary">
+                            <span className="time-nowrap">{formatTime(reservation.startAt)}</span>
+                          </p>
                         </div>
                         <div>
                           <p className="timeline-label">Fin (168 h)</p>
-                          <p className="cell-primary">{formatDateTime(resolvedEnd)}</p>
+                          <p className="cell-primary">{formatShortDate(resolvedEnd)}</p>
+                          <p className="cell-secondary">
+                            <span className="time-nowrap">{formatTime(resolvedEnd)}</span>
+                          </p>
                         </div>
                       </div>
                       {effectiveStatus === "REVOKED" && reservation.revocationReason ? (

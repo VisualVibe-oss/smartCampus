@@ -674,11 +674,42 @@ test.describe("Intégration réelle Next.js ↔ Spring Boot (mode opaque par dé
       .getByRole("link", { name: "Administration", exact: true })
       .click();
     await expect(page).toHaveURL(/\/admin$/);
-    await expect(page.getByTestId("admin-server-verified")).toBeVisible();
+    await expect(page.getByTestId("admin-server-verified")).toHaveText("Espace administrateur");
+    // Aucun message technique sur le raccordement API ni badge HTTP 200
+    await expect(page.getByText(/HTTP 200/)).toHaveCount(0);
+    await expect(page.getByText(/Authentification raccordée/)).toHaveCount(0);
     // Toutes les salles actives ET désactivées (ADM-201) sont visibles en administration
     await expect(page.getByTestId("admin-room-row-SCI-101")).toBeVisible();
     await expect(page.getByTestId("admin-room-row-ADM-201")).toBeVisible();
-    await maybeCapture(page, "ui05-real-admin-rooms-1440.png");
+
+    // Contrôle géométrique Salles à 1440 px : « Administration » et « Informatique » restent sur 1 ligne sans coupure en milieu de mot
+    const buildingMetrics1440 = await page.evaluate(() => {
+      const rows = Array.from(document.querySelectorAll<HTMLTableRowElement>(".admin-rooms-table tbody tr"));
+      return rows
+        .map((row) => {
+          const cell = row.cells[1];
+          if (!cell) return null;
+          const range = document.createRange();
+          range.selectNodeContents(cell);
+          const lineRects = Array.from(range.getClientRects()).filter((r) => r.width > 0 && r.height > 0);
+          const distinctTops = new Set(lineRects.map((r) => Math.round(r.top)));
+          return {
+            text: cell.textContent?.trim() ?? "",
+            lineCount: distinctTops.size,
+            scrollWidth: cell.scrollWidth,
+            clientWidth: cell.clientWidth,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null && ["Administration", "Informatique"].includes(x.text));
+    });
+    expect(buildingMetrics1440.length).toBeGreaterThan(0);
+    for (const cell of buildingMetrics1440) {
+      expect(cell.scrollWidth, `Débordement cellule bâtiment ${cell.text}`).toBeLessThanOrEqual(
+        cell.clientWidth + 1
+      );
+      expect(cell.lineCount, `Coupure multi-ligne sur ${cell.text}`).toBe(1);
+    }
+    await maybeCapture(page, "ui05b-real-admin-rooms-1440.png");
 
     // 3) Onglet Équipements : création, doublon 409, renommage, conflit suppression 409 sur Projecteur
     await page.getByTestId("admin-tab-equipments").click();
@@ -710,7 +741,7 @@ test.describe("Intégration réelle Next.js ↔ Spring Boot (mode opaque par dé
     await page.getByLabel("Nom de l'équipement").fill(eqRenamedName);
     await page.getByTestId("admin-eq-modal-submit").click();
     await expect(page.getByTestId(`admin-eq-row-${createdEq.id}`)).toContainText(eqRenamedName);
-    await maybeCapture(page, "ui05-real-admin-equipments-1440.png");
+    await maybeCapture(page, "ui05b-real-admin-equipments-1440.png");
 
     // 4) Onglet Salles : création avec nouvel équipement, conflit suppression équipement 409, PATCH minimal, suppression équipement 204
     await page.getByTestId("admin-tab-rooms").click();
@@ -811,20 +842,38 @@ test.describe("Intégration réelle Next.js ↔ Spring Boot (mode opaque par dé
     expect(existingResCheck.status()).toBe(200);
     expect(((await existingResCheck.json()) as { status: string }).status).toBe("CONFIRMED");
 
-    // Réactivation -> réapparaît dans GET /api/rooms
+    // Réactivation -> réapparaît dans GET /api/rooms + bannière de succès qui doit disparaître au changement d'onglet
     await page
       .getByTestId(`admin-room-row-${roomCode}`)
       .getByRole("button", { name: "Réactiver" })
       .click();
     await page.getByTestId("admin-confirm-toggle-room-btn").click();
     await expect(page.getByTestId(`admin-room-row-${roomCode}`)).toContainText("Active");
+    await expect(page.getByTestId("admin-feedback")).toBeVisible();
 
-    // 6) Onglet Réservations : filtrage par salle + révocation avec motif -> titulaire voit Révoquée + créneau libéré
+    // 6) Onglet Réservations : bannière Salles effacée + filtres clairs + Filtres avancés Période + révocation visible titulaire
     await page.getByTestId("admin-tab-reservations").click();
+    await expect(page.getByTestId("admin-feedback")).toHaveCount(0);
+
     await page.getByLabel("Salle").selectOption(createdRoom.id);
+    await expect(page.getByTestId("admin-selected-room-hint")).toContainText(roomCode);
     await page.getByTestId("admin-res-filter-submit").click();
     await expect(page.getByTestId(`admin-res-row-${studentReservation.id}`)).toBeVisible();
-    await maybeCapture(page, "ui05-real-admin-reservations-1440.png");
+    await maybeCapture(page, "ui05b-real-admin-reservations-1440.png");
+
+    // Vue desktop des filtres avancés ouverts (Période + explication + Statut brut + Titulaire)
+    await page.getByTestId("admin-res-advanced-toggle").click();
+    await expect(page.getByText("Période", { exact: true })).toBeVisible();
+    await expect(page.getByLabel("Date de début")).toBeVisible();
+    await expect(page.getByLabel("Heure de début")).toBeVisible();
+    await expect(page.getByLabel("Date de fin")).toBeVisible();
+    await expect(page.getByLabel("Heure de fin")).toBeVisible();
+    await expect(page.getByLabel("Fuseau horaire")).toBeVisible();
+    await expect(
+      page.getByText(/chevauchent la période choisie et exclut la borne de fin/i)
+    ).toBeVisible();
+    await maybeCapture(page, "ui05b-real-admin-filters-open-1440.png");
+    await page.getByTestId("admin-res-advanced-toggle").click();
 
     await page
       .getByTestId(`admin-res-row-${studentReservation.id}`)
@@ -848,25 +897,113 @@ test.describe("Intégration réelle Next.js ↔ Spring Boot (mode opaque par dé
     await expect(revokedRow).toContainText("Étudiant Démo");
     await expect(revokedRow).toContainText("Audit sécurité UI-05");
 
-    // Responsive 360 / 768 / 1440 px sur les 3 onglets d'administration
+    // Vérifications géométriques & accessibilité à 360, 768 et 1440 px sur les 3 onglets
+    const assertAdminTabsGeometry = async (vpLabel: string, isMobile: boolean) => {
+      const tabChecks = await page.evaluate(() => {
+        const vw = document.documentElement.clientWidth;
+        const tablist = document.querySelector<HTMLElement>('[role="tablist"]');
+        const listRect = tablist?.getBoundingClientRect();
+        const tabs = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+        return tabs.map((tab) => {
+          const rect = tab.getBoundingClientRect();
+          const labelSpan = tab.querySelector("span");
+          const spanRect = labelSpan?.getBoundingClientRect();
+          return {
+            text: tab.textContent?.trim() ?? "",
+            left: rect.left,
+            right: rect.right,
+            height: rect.height,
+            scrollWidth: tab.scrollWidth,
+            clientWidth: tab.clientWidth,
+            spanScrollWidth: labelSpan?.scrollWidth ?? 0,
+            spanClientWidth: labelSpan?.clientWidth ?? 0,
+            spanRight: spanRect?.right ?? rect.right,
+            listRight: listRect?.right ?? vw,
+            viewportWidth: vw,
+          };
+        });
+      });
+
+      expect(tabChecks.map((t) => t.text)).toEqual(["Salles", "Réservations", "Équipements"]);
+      for (const tab of tabChecks) {
+        expect(tab.left, `Onglet ${tab.text} hors bord gauche @ ${vpLabel}`).toBeGreaterThanOrEqual(0);
+        expect(tab.right, `Onglet ${tab.text} dépasse viewport @ ${vpLabel}`).toBeLessThanOrEqual(
+          tab.viewportWidth + 1
+        );
+        expect(tab.right, `Onglet ${tab.text} dépasse tablist @ ${vpLabel}`).toBeLessThanOrEqual(
+          tab.listRight + 1
+        );
+        expect(tab.scrollWidth, `Onglet ${tab.text} tronqué @ ${vpLabel}`).toBeLessThanOrEqual(
+          tab.clientWidth + 1
+        );
+        expect(
+          tab.spanScrollWidth,
+          `Libellé ${tab.text} tronqué @ ${vpLabel}`
+        ).toBeLessThanOrEqual(tab.spanClientWidth + 1);
+        if (isMobile) {
+          expect(tab.height, `Zone tactile onglet ${tab.text} @ ${vpLabel}`).toBeGreaterThanOrEqual(
+            44
+          );
+        }
+      }
+    };
+
     for (const vp of [
-      { name: "mobile-360", width: 360, height: 800 },
-      { name: "tablet-768", width: 768, height: 1024 },
-      { name: "desktop-1440", width: 1440, height: 900 },
+      { name: "mobile-360", width: 360, height: 800, isMobile: true },
+      { name: "tablet-768", width: 768, height: 1024, isMobile: false },
+      { name: "desktop-1440", width: 1440, height: 900, isMobile: false },
     ] as const) {
       await page.setViewportSize({ width: vp.width, height: vp.height });
+      await assertAdminTabsGeometry(vp.name, vp.isMobile);
       await assertNoHorizontalOverflow(page, `/admin Réservations @ ${vp.name}`);
-      if (vp.name === "mobile-360") {
-        await maybeCapture(page, "ui05-real-admin-reservations-360.png");
+
+      // Vérifie qu'aucune heure (.time-nowrap, ex. "10 h 00") ne passe sur 2 lignes
+      const timeHeights = await page.evaluate(() =>
+        Array.from(document.querySelectorAll<HTMLElement>(".time-nowrap"))
+          .filter((el) => el.getBoundingClientRect().height > 0)
+          .map((el) => ({ text: el.textContent?.trim() ?? "", height: el.getBoundingClientRect().height }))
+      );
+      for (const item of timeHeights) {
+        expect(item.height, `Heure coupée "${item.text}" @ ${vp.name}`).toBeLessThanOrEqual(28);
       }
-      await page.getByTestId("admin-tab-rooms").click();
+
+      if (vp.name === "mobile-360") {
+        // Sur mobile, filtres repliés par défaut avec indicateur du nombre d'actifs
+        const resToggle = page.getByTestId("admin-res-filters-toggle");
+        await expect(resToggle).toBeVisible();
+        await expect(resToggle).toHaveAttribute("aria-expanded", "false");
+        await expect(resToggle).toContainText("Filtres (1 actif)");
+        await maybeCapture(page, "ui05b-real-admin-reservations-360.png");
+
+        // Déplie filtres + filtres avancés sur mobile pour vérifier l'ergonomie et capturer
+        await resToggle.click();
+        await page.getByTestId("admin-res-advanced-toggle").click();
+        await assertNoHorizontalOverflow(page, "/admin Réservations filtres ouverts @ mobile-360");
+        await maybeCapture(page, "ui05b-real-admin-filters-open-360.png");
+        await page.getByTestId("admin-res-advanced-toggle").click();
+        await resToggle.click();
+      }
+
+      // Navigation clavier des onglets (ArrowLeft -> Salles, puis ArrowRight -> Réservations -> Équipements)
+      const resTab = page.getByTestId("admin-tab-reservations");
+      await resTab.focus();
+      await page.keyboard.press("ArrowLeft");
+      await expect(page.getByTestId("admin-tab-rooms")).toHaveAttribute("aria-selected", "true");
       await assertNoHorizontalOverflow(page, `/admin Salles @ ${vp.name}`);
       if (vp.name === "mobile-360") {
-        await maybeCapture(page, "ui05-real-admin-rooms-360.png");
+        await maybeCapture(page, "ui05b-real-admin-rooms-360.png");
       }
-      await page.getByTestId("admin-tab-equipments").click();
+
+      await page.keyboard.press("ArrowRight");
+      await page.keyboard.press("ArrowRight");
+      await expect(page.getByTestId("admin-tab-equipments")).toHaveAttribute("aria-selected", "true");
       await assertNoHorizontalOverflow(page, `/admin Équipements @ ${vp.name}`);
-      await page.getByTestId("admin-tab-reservations").click();
+      if (vp.name === "mobile-360") {
+        await maybeCapture(page, "ui05b-real-admin-equipments-360.png");
+      }
+
+      await page.keyboard.press("ArrowLeft");
+      await expect(page.getByTestId("admin-tab-reservations")).toHaveAttribute("aria-selected", "true");
     }
 
     // 7) Côté titulaire (STUDENT) : voit la réservation Révoquée + motif ET le créneau est libéré (AVAILABLE)

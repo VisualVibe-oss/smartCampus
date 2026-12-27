@@ -273,7 +273,7 @@ export function AppShell({ pageTitle, requireAdmin = false, children }: AppShell
             {process.env.NODE_ENV !== "production" && isDemoMode ? (
               <span>Données locales en mémoire — aucun appel API réel ni compte de production</span>
             ) : (
-              <span>Authentification raccordée à l&apos;API SmartCampus</span>
+              <span>Portail universitaire SmartCampus</span>
             )}
           </footer>
         </div>

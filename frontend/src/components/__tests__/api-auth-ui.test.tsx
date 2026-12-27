@@ -241,9 +241,9 @@ describe("Intégration UI en mode API réel (SC-68 / SC-71..SC-73 / SC-75)", () 
     );
 
     await waitFor(() => {
-      expect(screen.getByTestId("admin-server-verified")).toBeInTheDocument();
+      expect(screen.getByTestId("admin-server-verified")).toHaveTextContent("Espace administrateur");
     });
-    expect(screen.getByText(/HTTP 200/)).toBeInTheDocument();
+    expect(screen.queryByText(/HTTP 200/)).not.toBeInTheDocument();
     expect(screen.getByTestId("admin-tab-rooms")).toBeInTheDocument();
     expect(screen.getByTestId("admin-tab-reservations")).toBeInTheDocument();
     expect(screen.getByTestId("admin-tab-equipments")).toBeInTheDocument();
