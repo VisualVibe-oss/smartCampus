@@ -1,0 +1,553 @@
+import {
+  ApiBoundaryError,
+  type AdminAccessCheckResult,
+  type CsrfTokenResponse,
+} from "@/lib/api-boundary";
+import type { AuthProtocolMode } from "@/lib/env";
+import type {
+  ApiErrorResponse,
+  LoginRequest,
+  LoginResponse,
+  Role,
+  UserResponse,
+} from "@/types/contracts";
+
+const VALID_ROLES = new Set<Role>(["STUDENT", "STAFF", "ADMIN"]);
+
+const GENERIC_INVALID_CREDENTIALS_MSG = "Adresse e-mail ou mot de passe incorrect.";
+const GENERIC_NETWORK_ERROR_MSG =
+  "Impossible de joindre le serveur SmartCampus. Vérifie que le backend est accessible puis réessaie.";
+const GENERIC_SERVER_ERROR_MSG =
+  "Le serveur SmartCampus a rencontré une erreur temporaire. Réessaie dans quelques instants.";
+const SESSION_EXPIRED_MSG = "Ta session a expiré ou n'est plus valide. Reconnecte-toi pour continuer.";
+const FORBIDDEN_DEFAULT_MSG =
+  "Accès refusé : tu ne disposes pas des droits nécessaires pour cette opération.";
+
+export interface SmartCampusAuthClientOptions {
+  baseUrl?: string;
+  protocol?: AuthProtocolMode;
+  fetchImpl?: typeof fetch;
+  now?: () => number;
+}
+
+interface ParsedErrorBody {
+  message?: string;
+  details?: Record<string, string>;
+}
+
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseUserResponse(payload: unknown): UserResponse {
+  if (!isObjectRecord(payload)) {
+    throw new ApiBoundaryError(
+      "Réponse utilisateur invalide reçue du serveur.",
+      502,
+      "SERVER_ERROR"
+    );
+  }
+  const { id, email, fullName, role, active, createdAt } = payload;
+  if (
+    typeof id !== "string" ||
+    !id.trim() ||
+    typeof email !== "string" ||
+    !email.trim() ||
+    typeof fullName !== "string" ||
+    !fullName.trim() ||
+    typeof role !== "string" ||
+    !VALID_ROLES.has(role as Role) ||
+    typeof active !== "boolean" ||
+    typeof createdAt !== "string"
+  ) {
+    throw new ApiBoundaryError(
+      "Contrat UserResponse inattendu reçu du serveur.",
+      502,
+      "SERVER_ERROR"
+    );
+  }
+  return {
+    id,
+    email,
+    fullName,
+    role: role as Role,
+    active,
+    createdAt,
+  };
+}
+
+function parseLoginResponse(payload: unknown): LoginResponse {
+  if (!isObjectRecord(payload)) {
+    throw new ApiBoundaryError(
+      "Réponse d'authentification invalide reçue du serveur.",
+      502,
+      "SERVER_ERROR"
+    );
+  }
+  const { token, tokenType, expiresAt, user } = payload;
+  if (
+    typeof token !== "string" ||
+    !token.trim() ||
+    typeof expiresAt !== "string" ||
+    Number.isNaN(Date.parse(expiresAt))
+  ) {
+    throw new ApiBoundaryError(
+      "Contrat LoginResponse inattendu reçu du serveur.",
+      502,
+      "SERVER_ERROR"
+    );
+  }
+  if (tokenType !== "Bearer") {
+    throw new ApiBoundaryError(
+      "Type de jeton d'authentification non pris en charge.",
+      502,
+      "SERVER_ERROR"
+    );
+  }
+  return {
+    token,
+    tokenType: "Bearer",
+    expiresAt,
+    user: parseUserResponse(user),
+  };
+}
+
+function parseCsrfResponse(payload: unknown): CsrfTokenResponse {
+  if (!isObjectRecord(payload)) {
+    throw new ApiBoundaryError("Réponse CSRF invalide reçue du serveur.", 502, "SERVER_ERROR");
+  }
+  const { headerName, parameterName, token } = payload;
+  if (
+    typeof headerName !== "string" ||
+    !headerName.trim() ||
+    typeof token !== "string" ||
+    !token.trim()
+  ) {
+    throw new ApiBoundaryError("Jeton CSRF manquant dans la réponse serveur.", 502, "SERVER_ERROR");
+  }
+  return {
+    headerName,
+    parameterName: typeof parameterName === "string" ? parameterName : "_csrf",
+    token,
+  };
+}
+
+async function readErrorBody(response: Response): Promise<ParsedErrorBody> {
+  try {
+    const contentType = response.headers.get("content-type") ?? "";
+    if (!contentType.includes("application/json")) {
+      return {};
+    }
+    const raw = (await response.json()) as Partial<ApiErrorResponse>;
+    const details =
+      isObjectRecord(raw.details)
+        ? Object.fromEntries(
+            Object.entries(raw.details).filter(
+              (entry): entry is [string, string] => typeof entry[1] === "string"
+            )
+          )
+        : {};
+    return {
+      message: typeof raw.message === "string" && raw.message.trim() ? raw.message.trim() : undefined,
+      details,
+    };
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Client d'authentification HTTP strictement aligné sur Spring Boot (`AuthController` + `SecurityConfig`).
+ *
+ * Garanties de sécurité :
+ * - Conserve le jeton Bearer (opaque ou JWT d'accès) exclusivement en mémoire JS.
+ * - N'écrit jamais de mot de passe ou de jeton dans localStorage, sessionStorage, cookies JS ou logs.
+ * - En mode opaque (défaut) : n'appelle jamais `/api/auth/csrf` ni `/api/auth/refresh`.
+ * - En mode JWT : récupère le jeton CSRF via `GET /api/auth/csrf`, laisse le navigateur gérer le cookie
+ *   HttpOnly de Refresh Token (`credentials: "include"`), sérialise les refresh simultanés (single-flight),
+ *   autorise au plus une reprise sur les lectures GET/HEAD (jamais de boucle 401, jamais de refresh sur 403,
+ *   jamais de refresh après déconnexion, jamais de rejeu automatique de mutations métier).
+ * - Un compteur monotone `sessionGeneration` empêche toute réponse tardive de restaurer une session fermée.
+ */
+export class SmartCampusAuthClient {
+  private readonly baseUrl: string;
+  private readonly protocol: AuthProtocolMode;
+  private readonly fetchImpl: typeof fetch;
+  private readonly nowFn: () => number;
+
+  private accessToken: string | null = null;
+  private expiresAtMs: number | null = null;
+  private sessionGeneration = 0;
+  private refreshInFlight: Promise<LoginResponse> | null = null;
+
+  constructor(options: SmartCampusAuthClientOptions = {}) {
+    this.baseUrl = (options.baseUrl ?? "").replace(/\/+$/, "");
+    this.protocol = options.protocol ?? "opaque";
+    this.fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+    this.nowFn = options.now ?? (() => Date.now());
+  }
+
+  getProtocol(): AuthProtocolMode {
+    return this.protocol;
+  }
+
+  getSessionGeneration(): number {
+    return this.sessionGeneration;
+  }
+
+  hasActiveToken(): boolean {
+    if (!this.accessToken) {
+      return false;
+    }
+    if (this.expiresAtMs !== null && this.nowFn() >= this.expiresAtMs) {
+      return false;
+    }
+    return true;
+  }
+
+  getExpiresAtIso(): string | null {
+    return this.expiresAtMs === null ? null : new Date(this.expiresAtMs).toISOString();
+  }
+
+  clearSession(): number {
+    this.sessionGeneration += 1;
+    this.accessToken = null;
+    this.expiresAtMs = null;
+    this.refreshInFlight = null;
+    return this.sessionGeneration;
+  }
+
+  private buildUrl(path: string): string {
+    return `${this.baseUrl}${path}`;
+  }
+
+  private async safeFetch(path: string, init: RequestInit): Promise<Response> {
+    try {
+      return await this.fetchImpl(this.buildUrl(path), init);
+    } catch {
+      throw new ApiBoundaryError(GENERIC_NETWORK_ERROR_MSG, 0, "NETWORK_ERROR");
+    }
+  }
+
+  private async fetchCsrfToken(): Promise<CsrfTokenResponse> {
+    const response = await this.safeFetch("/api/auth/csrf", {
+      method: "GET",
+      credentials: "include",
+      headers: {
+        Accept: "application/json",
+      },
+    });
+    if (!response.ok) {
+      const body = await readErrorBody(response);
+      if (response.status >= 500) {
+        throw new ApiBoundaryError(GENERIC_SERVER_ERROR_MSG, response.status, "SERVER_ERROR");
+      }
+      throw new ApiBoundaryError(
+        body.message ?? "Impossible d'initialiser la protection CSRF.",
+        response.status,
+        response.status === 403 ? "FORBIDDEN" : "UNAUTHORIZED"
+      );
+    }
+    const payload = await response.json();
+    return parseCsrfResponse(payload);
+  }
+
+  async login(request: LoginRequest): Promise<LoginResponse> {
+    const generationBefore = this.sessionGeneration;
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+    };
+
+    let credentials: RequestCredentials = "same-origin";
+    if (this.protocol === "jwt") {
+      const csrf = await this.fetchCsrfToken();
+      headers[csrf.headerName] = csrf.token;
+      credentials = "include";
+    }
+
+    const response = await this.safeFetch("/api/auth/login", {
+      method: "POST",
+      credentials,
+      headers,
+      body: JSON.stringify({
+        email: request.email.trim(),
+        password: request.password,
+      }),
+    });
+
+    if (!response.ok) {
+      const body = await readErrorBody(response);
+      if (response.status === 401) {
+        throw new ApiBoundaryError(
+          body.message ?? GENERIC_INVALID_CREDENTIALS_MSG,
+          401,
+          "UNAUTHORIZED"
+        );
+      }
+      if (response.status === 403) {
+        throw new ApiBoundaryError(
+          body.message ?? "Ce compte est désactivé ou l'origine n'est pas autorisée.",
+          403,
+          "FORBIDDEN"
+        );
+      }
+      if (response.status === 400) {
+        throw new ApiBoundaryError(
+          body.message ?? "Les données fournies sont invalides.",
+          400,
+          "BAD_REQUEST",
+          body.details
+        );
+      }
+      if (response.status >= 500) {
+        throw new ApiBoundaryError(GENERIC_SERVER_ERROR_MSG, response.status, "SERVER_ERROR");
+      }
+      throw new ApiBoundaryError(
+        body.message ?? "Impossible de procéder à la connexion.",
+        response.status,
+        "SERVER_ERROR"
+      );
+    }
+
+    const parsed = parseLoginResponse(await response.json());
+
+    // Protège contre une déconnexion survenue pendant la requête de connexion.
+    if (this.sessionGeneration !== generationBefore) {
+      throw new ApiBoundaryError("Session annulée pendant la connexion.", 401, "UNAUTHORIZED");
+    }
+
+    this.sessionGeneration += 1;
+    this.accessToken = parsed.token;
+    this.expiresAtMs = Date.parse(parsed.expiresAt);
+    return parsed;
+  }
+
+  /**
+   * Renouvellement JWT unique (single-flight) via le cookie HttpOnly géré par le navigateur.
+   * Jamais invoqué en mode opaque, jamais sur 403, jamais après déconnexion.
+   */
+  async refreshJwtSession(): Promise<LoginResponse> {
+    if (this.protocol !== "jwt") {
+      throw new ApiBoundaryError(SESSION_EXPIRED_MSG, 401, "SESSION_EXPIRED");
+    }
+    if (this.refreshInFlight) {
+      return this.refreshInFlight;
+    }
+
+    const generationAtStart = this.sessionGeneration;
+
+    const runRefresh = (async (): Promise<LoginResponse> => {
+      try {
+        const csrf = await this.fetchCsrfToken();
+        if (this.sessionGeneration !== generationAtStart) {
+          throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
+        }
+
+        const response = await this.safeFetch("/api/auth/refresh", {
+          method: "POST",
+          credentials: "include",
+          headers: {
+            Accept: "application/json",
+            [csrf.headerName]: csrf.token,
+          },
+        });
+
+        if (this.sessionGeneration !== generationAtStart) {
+          throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
+        }
+
+        if (!response.ok) {
+          this.clearSession();
+          throw new ApiBoundaryError(SESSION_EXPIRED_MSG, response.status, "SESSION_EXPIRED");
+        }
+
+        const parsed = parseLoginResponse(await response.json());
+        if (this.sessionGeneration !== generationAtStart) {
+          throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
+        }
+
+        this.accessToken = parsed.token;
+        this.expiresAtMs = Date.parse(parsed.expiresAt);
+        return parsed;
+      } catch (error) {
+        if (error instanceof ApiBoundaryError && error.code === "NETWORK_ERROR") {
+          throw error;
+        }
+        if (this.sessionGeneration === generationAtStart) {
+          this.clearSession();
+        }
+        throw error;
+      } finally {
+        this.refreshInFlight = null;
+      }
+    })();
+
+    this.refreshInFlight = runRefresh;
+    return runRefresh;
+  }
+
+  /**
+   * Exécute un appel authentifié avec Bearer en mémoire.
+   * - Rejette immédiatement si le jeton est expiré (sauf tentative unique de refresh JWT sur GET/HEAD).
+   * - En mode JWT : au plus une reprise sur 401 pour les méthodes sûres (GET/HEAD) uniquement.
+   * - Jamais de refresh sur 403 (préserve la session et renvoie FORBIDDEN).
+   * - Jamais de rejeu automatique des mutations métier (POST/PUT/PATCH/DELETE).
+   */
+  async authenticatedRequest(
+    path: string,
+    init: { method?: "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE"; body?: string } = {}
+  ): Promise<Response> {
+    const method = init.method ?? "GET";
+    const isSafeRead = method === "GET" || method === "HEAD";
+    const generationAtStart = this.sessionGeneration;
+
+    // Vérification locale d'expiration avant appel réseau
+    if (!this.hasActiveToken()) {
+      if (this.protocol === "jwt" && isSafeRead && this.accessToken !== null) {
+        await this.refreshJwtSession();
+      } else {
+        this.clearSession();
+        throw new ApiBoundaryError(SESSION_EXPIRED_MSG, 401, "SESSION_EXPIRED");
+      }
+    }
+
+    const sendWithCurrentToken = async (): Promise<Response> => {
+      if (!this.accessToken || this.sessionGeneration !== generationAtStart) {
+        throw new ApiBoundaryError(SESSION_EXPIRED_MSG, 401, "SESSION_EXPIRED");
+      }
+      const headers: Record<string, string> = {
+        Accept: "application/json",
+        Authorization: `Bearer ${this.accessToken}`,
+      };
+      if (init.body !== undefined) {
+        headers["Content-Type"] = "application/json";
+      }
+      return this.safeFetch(path, {
+        method,
+        credentials: this.protocol === "jwt" ? "include" : "same-origin",
+        headers,
+        body: init.body,
+      });
+    };
+
+    let response = await sendWithCurrentToken();
+
+    // Si une déconnexion a eu lieu pendant l'appel, on ignore le résultat.
+    if (this.sessionGeneration !== generationAtStart) {
+      throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
+    }
+
+    // 403 Forbidden : autorisation refusée par le serveur — NE JAMAIS rafraîchir ni fermer la session.
+    if (response.status === 403) {
+      const body = await readErrorBody(response);
+      throw new ApiBoundaryError(body.message ?? FORBIDDEN_DEFAULT_MSG, 403, "FORBIDDEN");
+    }
+
+    // 401 Unauthorized : en mode JWT sur lecture sûre uniquement, au plus UNE tentative de refresh + retry.
+    if (response.status === 401) {
+      if (this.protocol === "jwt" && isSafeRead) {
+        await this.refreshJwtSession();
+        if (this.sessionGeneration !== generationAtStart) {
+          throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
+        }
+        response = await sendWithCurrentToken();
+        if (this.sessionGeneration !== generationAtStart) {
+          throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
+        }
+        if (response.status === 403) {
+          const body = await readErrorBody(response);
+          throw new ApiBoundaryError(body.message ?? FORBIDDEN_DEFAULT_MSG, 403, "FORBIDDEN");
+        }
+      }
+
+      if (response.status === 401) {
+        this.clearSession();
+        const body = await readErrorBody(response);
+        throw new ApiBoundaryError(body.message ?? SESSION_EXPIRED_MSG, 401, "SESSION_EXPIRED");
+      }
+    }
+
+    return response;
+  }
+
+  async fetchCurrentUser(): Promise<UserResponse> {
+    const response = await this.authenticatedRequest("/api/auth/me", { method: "GET" });
+    if (!response.ok) {
+      const body = await readErrorBody(response);
+      if (response.status >= 500) {
+        throw new ApiBoundaryError(GENERIC_SERVER_ERROR_MSG, response.status, "SERVER_ERROR");
+      }
+      throw new ApiBoundaryError(
+        body.message ?? "Impossible de vérifier la session courante.",
+        response.status,
+        "SERVER_ERROR"
+      );
+    }
+    return parseUserResponse(await response.json());
+  }
+
+  /**
+   * Vérification réelle d'une route de lecture réservée au rôle ADMIN (`/api/admin/rooms`).
+   * - Renvoie 200 pour ADMIN.
+   * - Lève ApiBoundaryError(403, "FORBIDDEN") pour STUDENT/STAFF sans fermer la session.
+   * - Lève ApiBoundaryError(401, "SESSION_EXPIRED") si la session n'est plus valide.
+   */
+  async verifyAdminReadAccess(): Promise<AdminAccessCheckResult> {
+    const endpoint = "/api/admin/rooms";
+    const response = await this.authenticatedRequest(endpoint, { method: "GET" });
+    if (!response.ok) {
+      const body = await readErrorBody(response);
+      if (response.status >= 500) {
+        throw new ApiBoundaryError(GENERIC_SERVER_ERROR_MSG, response.status, "SERVER_ERROR");
+      }
+      throw new ApiBoundaryError(
+        body.message ?? "Impossible de vérifier les droits d'administration.",
+        response.status,
+        "SERVER_ERROR"
+      );
+    }
+    return {
+      authorized: true,
+      status: response.status,
+      endpoint,
+      checkedAt: new Date(this.nowFn()).toISOString(),
+    };
+  }
+
+  /**
+   * Déconnexion immédiate côté client + invalidation serveur (`POST /api/auth/logout`).
+   * La génération est incrémentée avant l'appel réseau pour bloquer toute restauration tardive.
+   */
+  async logout(): Promise<void> {
+    const capturedToken = this.accessToken;
+    this.clearSession();
+
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+    };
+    if (capturedToken) {
+      headers.Authorization = `Bearer ${capturedToken}`;
+    }
+
+    try {
+      if (this.protocol === "jwt") {
+        const csrf = await this.fetchCsrfToken();
+        headers[csrf.headerName] = csrf.token;
+        await this.safeFetch("/api/auth/logout", {
+          method: "POST",
+          credentials: "include",
+          headers,
+        });
+      } else if (capturedToken) {
+        await this.safeFetch("/api/auth/logout", {
+          method: "POST",
+          credentials: "same-origin",
+          headers,
+        });
+      }
+    } catch {
+      // L'état client est déjà effacé : une erreur réseau ou 401 lors du logout ne bloque jamais la sortie.
+    }
+  }
+}

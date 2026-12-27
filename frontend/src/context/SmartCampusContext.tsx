@@ -1,0 +1,745 @@
+"use client";
+
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  ApiBoundaryError,
+  type AdminAccessCheckResult,
+} from "@/lib/api-boundary";
+import { SmartCampusAuthClient } from "@/lib/auth-client";
+import {
+  createDemoDataset,
+  resolveDemoProfileByEmail,
+  toPublicCatalogueRoom,
+  type DemoDataset,
+  type DemoProfileKey,
+} from "@/lib/demo-data";
+import {
+  AUTH_PROTOCOL_MODE,
+  getApiBaseUrl,
+  getReferenceNow,
+  type AppMode,
+  type AuthProtocolMode,
+} from "@/lib/env";
+import {
+  addReservationDuration,
+  canCancelReservation,
+  canRevokeReservation,
+  computeDisplayStatus,
+} from "@/lib/format";
+import { validateRoomEdit } from "@/lib/validation";
+import type {
+  AdminReservationResponse,
+  EquipmentSummary,
+  ReservationResponse,
+  ReservationRevokeRequest,
+  RoomAvailabilityResponse,
+  RoomCatalogueResponse,
+  RoomPatchRequest,
+  RoomResponse,
+  UserResponse,
+} from "@/types/contracts";
+
+const DEMO_SESSION_KEY = "smartcampus_demo_profile";
+
+export interface SmartCampusContextValue {
+  appMode: AppMode;
+  authProtocol: AuthProtocolMode;
+  isDemoMode: boolean;
+  hydrated: boolean;
+  now: Date;
+  currentUser: UserResponse | null;
+  sessionExpired: boolean;
+  sessionExpiresAt: string | null;
+  demoUsers: Record<DemoProfileKey, UserResponse> | null;
+  equipments: EquipmentSummary[];
+  publicRooms: RoomCatalogueResponse[];
+  adminRooms: RoomResponse[];
+  myReservations: ReservationResponse[];
+  adminReservations: AdminReservationResponse[];
+  loginWithCredentials: (email: string, password: string) => Promise<UserResponse>;
+  loginAsDemoProfile: (profileKey: DemoProfileKey) => Promise<UserResponse>;
+  refreshCurrentUser: () => Promise<UserResponse>;
+  verifyAdminAccess: () => Promise<AdminAccessCheckResult>;
+  logout: () => Promise<void>;
+  clearSessionExpiredNotice: () => void;
+  getRoomById: (id: string) => RoomResponse | undefined;
+  checkRoomAvailability: (roomId: string, startAtIso: string) => RoomAvailabilityResponse | null;
+  cancelMyReservation: (id: string) => ReservationResponse;
+  revokeAdminReservation: (
+    id: string,
+    request?: ReservationRevokeRequest
+  ) => AdminReservationResponse;
+  patchAdminRoom: (id: string, patch: RoomPatchRequest) => RoomResponse;
+  resetDemoData: () => void;
+}
+
+const SmartCampusContext = createContext<SmartCampusContextValue | null>(null);
+
+function isDemoProfileKey(value: string | null): value is DemoProfileKey {
+  return value === "student" || value === "staff" || value === "admin";
+}
+
+function readStoredDemoProfile(): DemoProfileKey | null {
+  if (process.env.NODE_ENV === "production" || typeof window === "undefined") {
+    return null;
+  }
+  try {
+    const raw = window.sessionStorage.getItem(DEMO_SESSION_KEY);
+    return isDemoProfileKey(raw) ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredDemoProfile(key: DemoProfileKey | null): void {
+  if (process.env.NODE_ENV === "production" || typeof window === "undefined") {
+    return;
+  }
+  try {
+    if (key === null) {
+      window.sessionStorage.removeItem(DEMO_SESSION_KEY);
+    } else {
+      window.sessionStorage.setItem(DEMO_SESSION_KEY, key);
+    }
+  } catch {
+    // Stockage navigateur indisponible : la session de démo reste en mémoire uniquement.
+  }
+}
+
+export interface SmartCampusProviderProps {
+  children: React.ReactNode;
+  /** Surcharge réservée aux tests unitaires ; ignorée en production. */
+  mode?: AppMode;
+  authProtocol?: AuthProtocolMode;
+  authClient?: SmartCampusAuthClient;
+  initialNow?: Date;
+  initialProfileKey?: DemoProfileKey | null;
+  initialApiUser?: UserResponse | null;
+  disableAuthDelay?: boolean;
+}
+
+export function SmartCampusProvider({
+  children,
+  mode,
+  authProtocol,
+  authClient,
+  initialNow,
+  initialProfileKey,
+  initialApiUser = null,
+  disableAuthDelay = false,
+}: SmartCampusProviderProps) {
+  // En build de production, le mode est statiquement "api" afin que webpack élimine demo-data.ts.
+  const isDemoActive =
+    process.env.NODE_ENV !== "production" &&
+    (mode === "demo" || (mode === undefined && process.env.NEXT_PUBLIC_DEMO_MODE === "true"));
+
+  const resolvedAppMode: AppMode = isDemoActive ? "demo" : "api";
+  const resolvedProtocol: AuthProtocolMode = authProtocol ?? AUTH_PROTOCOL_MODE;
+
+  const clientRef = useRef<SmartCampusAuthClient | null>(null);
+  if (!clientRef.current) {
+    clientRef.current =
+      authClient ??
+      new SmartCampusAuthClient({
+        baseUrl: getApiBaseUrl(),
+        protocol: resolvedProtocol,
+      });
+  }
+
+  const [now] = useState<Date>(() => getReferenceNow(initialNow));
+  const [dataset, setDataset] = useState<DemoDataset | null>(() =>
+    process.env.NODE_ENV !== "production" && isDemoActive
+      ? createDemoDataset(getReferenceNow(initialNow))
+      : null
+  );
+  const [activeProfileKey, setActiveProfileKey] = useState<DemoProfileKey | null>(() =>
+    process.env.NODE_ENV !== "production" && isDemoActive && initialProfileKey !== undefined
+      ? initialProfileKey
+      : null
+  );
+  const [apiUser, setApiUser] = useState<UserResponse | null>(() =>
+    isDemoActive ? null : initialApiUser
+  );
+  const [sessionExpiresAt, setSessionExpiresAt] = useState<string | null>(null);
+  const [sessionExpired, setSessionExpired] = useState<boolean>(false);
+
+  // Compteur monotone pour empêcher toute réponse tardive de restaurer une session fermée.
+  const uiSessionGenRef = useRef<number>(0);
+
+  const [hydrated, setHydrated] = useState<boolean>(() => {
+    if (process.env.NODE_ENV === "production" || !isDemoActive) {
+      return true;
+    }
+    return initialProfileKey !== undefined;
+  });
+
+  useEffect(() => {
+    if (process.env.NODE_ENV === "production" || !isDemoActive || initialProfileKey !== undefined) {
+      return;
+    }
+    const stored = readStoredDemoProfile();
+    if (stored) {
+      setActiveProfileKey(stored);
+    }
+    setHydrated(true);
+  }, [isDemoActive, initialProfileKey]);
+
+  const currentUser = useMemo<UserResponse | null>(() => {
+    if (process.env.NODE_ENV !== "production" && isDemoActive) {
+      if (!dataset || !activeProfileKey) {
+        return null;
+      }
+      return dataset.users[activeProfileKey] ?? null;
+    }
+    return apiUser;
+  }, [isDemoActive, dataset, activeProfileKey, apiUser]);
+
+  const clearSessionExpiredNotice = useCallback(() => {
+    setSessionExpired(false);
+  }, []);
+
+  const invalidateApiSessionState = useCallback((markExpired: boolean) => {
+    uiSessionGenRef.current += 1;
+    clientRef.current?.clearSession();
+    setApiUser(null);
+    setSessionExpiresAt(null);
+    if (markExpired) {
+      setSessionExpired(true);
+    }
+  }, []);
+
+  const loginWithCredentials = useCallback(
+    async (email: string, password: string): Promise<UserResponse> => {
+      setSessionExpired(false);
+
+      if (process.env.NODE_ENV !== "production" && isDemoActive && dataset) {
+        if (!disableAuthDelay) {
+          await new Promise((resolve) => setTimeout(resolve, 160));
+        }
+        if (!password.trim()) {
+          throw new ApiBoundaryError(
+            "Adresse e-mail ou mot de passe incorrect.",
+            401,
+            "UNAUTHORIZED"
+          );
+        }
+        const matchedKey = resolveDemoProfileByEmail(email, dataset.users);
+        if (!matchedKey) {
+          throw new ApiBoundaryError(
+            "Adresse e-mail ou mot de passe incorrect.",
+            401,
+            "UNAUTHORIZED"
+          );
+        }
+        const user = dataset.users[matchedKey];
+        setActiveProfileKey(matchedKey);
+        writeStoredDemoProfile(matchedKey);
+        return user;
+      }
+
+      const client = clientRef.current!;
+      const genBefore = uiSessionGenRef.current;
+      const loginResponse = await client.login({ email, password });
+
+      if (uiSessionGenRef.current !== genBefore) {
+        client.clearSession();
+        throw new ApiBoundaryError("Session annulée pendant la connexion.", 401, "UNAUTHORIZED");
+      }
+
+      uiSessionGenRef.current += 1;
+      setApiUser(loginResponse.user);
+      setSessionExpiresAt(loginResponse.expiresAt);
+      setSessionExpired(false);
+      return loginResponse.user;
+    },
+    [isDemoActive, dataset, disableAuthDelay]
+  );
+
+  const loginAsDemoProfile = useCallback(
+    async (profileKey: DemoProfileKey): Promise<UserResponse> => {
+      if (process.env.NODE_ENV === "production" || !isDemoActive || !dataset) {
+        throw new ApiBoundaryError(
+          "Le mode démonstration n'est pas actif dans cette configuration.",
+          403,
+          "FORBIDDEN"
+        );
+      }
+      if (!disableAuthDelay) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      const user = dataset.users[profileKey];
+      setActiveProfileKey(profileKey);
+      writeStoredDemoProfile(profileKey);
+      return user;
+    },
+    [isDemoActive, dataset, disableAuthDelay]
+  );
+
+  const refreshCurrentUser = useCallback(async (): Promise<UserResponse> => {
+    if (process.env.NODE_ENV !== "production" && isDemoActive) {
+      if (!currentUser) {
+        throw new ApiBoundaryError("Authentification requise.", 401, "UNAUTHORIZED");
+      }
+      return currentUser;
+    }
+
+    const client = clientRef.current!;
+    const genAtStart = uiSessionGenRef.current;
+    try {
+      const freshUser = await client.fetchCurrentUser();
+      if (uiSessionGenRef.current !== genAtStart) {
+        throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
+      }
+      setApiUser(freshUser);
+      setSessionExpiresAt(client.getExpiresAtIso());
+      return freshUser;
+    } catch (error) {
+      if (
+        error instanceof ApiBoundaryError &&
+        (error.status === 401 || error.code === "SESSION_EXPIRED")
+      ) {
+        if (uiSessionGenRef.current === genAtStart) {
+          invalidateApiSessionState(true);
+        }
+      }
+      throw error;
+    }
+  }, [isDemoActive, currentUser, invalidateApiSessionState]);
+
+  const verifyAdminAccess = useCallback(async (): Promise<AdminAccessCheckResult> => {
+    if (process.env.NODE_ENV !== "production" && isDemoActive) {
+      if (!currentUser) {
+        throw new ApiBoundaryError("Authentification requise.", 401, "UNAUTHORIZED");
+      }
+      if (currentUser.role !== "ADMIN") {
+        throw new ApiBoundaryError(
+          "Accès refusé : seul un administrateur peut accéder à cette ressource.",
+          403,
+          "FORBIDDEN"
+        );
+      }
+      return {
+        authorized: true,
+        status: 200,
+        endpoint: "/api/admin/rooms",
+        checkedAt: now.toISOString(),
+      };
+    }
+
+    const client = clientRef.current!;
+    const genAtStart = uiSessionGenRef.current;
+    try {
+      const result = await client.verifyAdminReadAccess();
+      if (uiSessionGenRef.current !== genAtStart) {
+        throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
+      }
+      return result;
+    } catch (error) {
+      // Sur 401 uniquement : invalider la session locale. Sur 403 : conserver la session active !
+      if (
+        error instanceof ApiBoundaryError &&
+        (error.status === 401 || error.code === "SESSION_EXPIRED")
+      ) {
+        if (uiSessionGenRef.current === genAtStart) {
+          invalidateApiSessionState(true);
+        }
+      }
+      throw error;
+    }
+  }, [isDemoActive, currentUser, now, invalidateApiSessionState]);
+
+  const logout = useCallback(async (): Promise<void> => {
+    uiSessionGenRef.current += 1;
+    setSessionExpired(false);
+
+    if (process.env.NODE_ENV !== "production" && isDemoActive) {
+      setActiveProfileKey(null);
+      writeStoredDemoProfile(null);
+      return;
+    }
+
+    setApiUser(null);
+    setSessionExpiresAt(null);
+    await clientRef.current?.logout();
+  }, [isDemoActive]);
+
+  const resetDemoData = useCallback(() => {
+    if (process.env.NODE_ENV === "production" || !isDemoActive) {
+      return;
+    }
+    setDataset(createDemoDataset(now));
+  }, [isDemoActive, now]);
+
+  const getRoomById = useCallback(
+    (id: string): RoomResponse | undefined => {
+      if (process.env.NODE_ENV === "production" || !isDemoActive || !dataset) {
+        return undefined;
+      }
+      return dataset.rooms.find((room) => room.id === id);
+    },
+    [isDemoActive, dataset]
+  );
+
+  const checkRoomAvailability = useCallback(
+    (roomId: string, startAtIso: string): RoomAvailabilityResponse | null => {
+      if (process.env.NODE_ENV === "production" || !isDemoActive || !dataset) {
+        return null;
+      }
+      const room = dataset.rooms.find((item) => item.id === roomId);
+      if (!room) {
+        return null;
+      }
+      const startMs = Date.parse(startAtIso);
+      if (Number.isNaN(startMs)) {
+        return null;
+      }
+      const normalizedStart = new Date(startMs).toISOString();
+      const endAt = addReservationDuration(normalizedStart);
+      const endMs = Date.parse(endAt);
+
+      if (!room.active) {
+        return {
+          roomId: room.id,
+          startAt: normalizedStart,
+          endAt,
+          available: false,
+          status: "UNAVAILABLE",
+        };
+      }
+
+      const hasOverlap = dataset.reservations.some((res) => {
+        if (res.roomId !== room.id || res.status !== "CONFIRMED") {
+          return false;
+        }
+        const resStart = Date.parse(res.startAt);
+        const resEnd = Date.parse(res.endAt);
+        return resStart < endMs && resEnd > startMs;
+      });
+
+      return {
+        roomId: room.id,
+        startAt: normalizedStart,
+        endAt,
+        available: !hasOverlap,
+        status: hasOverlap ? "OCCUPIED" : "AVAILABLE",
+      };
+    },
+    [isDemoActive, dataset]
+  );
+
+  const cancelMyReservation = useCallback(
+    (id: string): ReservationResponse => {
+      if (process.env.NODE_ENV === "production" || !isDemoActive || !dataset || !currentUser) {
+        throw new ApiBoundaryError("Action indisponible dans ce mode.", 501, "UNWIRED_API");
+      }
+      const target = dataset.reservations.find((res) => res.id === id);
+      if (!target) {
+        throw new ApiBoundaryError("Réservation introuvable.", 404, "NOT_FOUND");
+      }
+      if (!canCancelReservation(target, currentUser.id, now)) {
+        throw new ApiBoundaryError(
+          "Cette réservation ne peut pas être annulée dans son état courant.",
+          409,
+          "CONFLICT"
+        );
+      }
+
+      const updated: AdminReservationResponse = {
+        ...target,
+        status: "CANCELLED",
+        displayStatus: "CANCELLED",
+        cancelledAt: now.toISOString(),
+      };
+
+      setDataset((prev) =>
+        prev
+          ? {
+              ...prev,
+              reservations: prev.reservations.map((res) => (res.id === id ? updated : res)),
+            }
+          : prev
+      );
+
+      return updated;
+    },
+    [isDemoActive, dataset, currentUser, now]
+  );
+
+  const revokeAdminReservation = useCallback(
+    (id: string, request?: ReservationRevokeRequest): AdminReservationResponse => {
+      if (process.env.NODE_ENV === "production" || !isDemoActive || !dataset || !currentUser) {
+        throw new ApiBoundaryError("Action indisponible dans ce mode.", 501, "UNWIRED_API");
+      }
+      if (currentUser.role !== "ADMIN") {
+        throw new ApiBoundaryError(
+          "Accès refusé : seul un administrateur peut révoquer une réservation.",
+          403,
+          "FORBIDDEN"
+        );
+      }
+      const target = dataset.reservations.find((res) => res.id === id);
+      if (!target) {
+        throw new ApiBoundaryError("Réservation introuvable.", 404, "NOT_FOUND");
+      }
+      if (!canRevokeReservation(target, currentUser.role, now)) {
+        throw new ApiBoundaryError(
+          "Cette réservation ne peut pas être révoquée dans son état courant.",
+          409,
+          "CONFLICT"
+        );
+      }
+
+      const normalizedReason =
+        request?.reason && request.reason.trim().length > 0 ? request.reason.trim() : null;
+
+      const updated: AdminReservationResponse = {
+        ...target,
+        status: "REVOKED",
+        displayStatus: "REVOKED",
+        revokedBy: currentUser.id,
+        revokedAt: now.toISOString(),
+        revocationReason: normalizedReason,
+      };
+
+      setDataset((prev) =>
+        prev
+          ? {
+              ...prev,
+              reservations: prev.reservations.map((res) => (res.id === id ? updated : res)),
+            }
+          : prev
+      );
+
+      return updated;
+    },
+    [isDemoActive, dataset, currentUser, now]
+  );
+
+  const patchAdminRoom = useCallback(
+    (id: string, patch: RoomPatchRequest): RoomResponse => {
+      if (process.env.NODE_ENV === "production" || !isDemoActive || !dataset || !currentUser) {
+        throw new ApiBoundaryError("Action indisponible dans ce mode.", 501, "UNWIRED_API");
+      }
+      if (currentUser.role !== "ADMIN") {
+        throw new ApiBoundaryError(
+          "Accès refusé : seul un administrateur peut modifier une salle.",
+          403,
+          "FORBIDDEN"
+        );
+      }
+      const target = dataset.rooms.find((room) => room.id === id);
+      if (!target) {
+        throw new ApiBoundaryError("Salle introuvable.", 404, "NOT_FOUND");
+      }
+
+      const nextCode = patch.code !== undefined ? patch.code.trim() : target.code;
+      const nextName = patch.name !== undefined ? patch.name.trim() : target.name;
+      const nextBuilding = patch.building !== undefined ? patch.building.trim() : target.building;
+      const nextCapacity = patch.capacity !== undefined ? patch.capacity : target.capacity;
+      const nextActive = patch.active !== undefined ? patch.active : target.active;
+
+      const validationErrors = validateRoomEdit(
+        {
+          code: nextCode,
+          name: nextName,
+          building: nextBuilding,
+          capacity: nextCapacity,
+        },
+        dataset.rooms,
+        id
+      );
+
+      const firstError = Object.values(validationErrors).find(Boolean);
+      if (firstError) {
+        throw new ApiBoundaryError(firstError, 400, "BAD_REQUEST");
+      }
+
+      let nextEquipmentIds = target.equipmentIds;
+      let nextEquipments = target.equipments;
+      if (patch.equipmentIds !== undefined) {
+        const selected = dataset.equipments.filter((eq) => patch.equipmentIds!.includes(eq.id));
+        nextEquipmentIds = selected.map((eq) => eq.id);
+        nextEquipments = selected;
+      }
+
+      const updatedRoom: RoomResponse = {
+        ...target,
+        code: nextCode,
+        name: nextName,
+        building: nextBuilding,
+        capacity: nextCapacity,
+        active: nextActive,
+        equipmentIds: nextEquipmentIds,
+        equipments: nextEquipments,
+      };
+
+      setDataset((prev) => {
+        if (!prev) {
+          return prev;
+        }
+        const nextRooms = prev.rooms
+          .map((room) => (room.id === id ? updatedRoom : room))
+          .sort(
+            (a, b) =>
+              a.building.localeCompare(b.building, "fr", { sensitivity: "base" }) ||
+              a.code.localeCompare(b.code, "fr", { sensitivity: "base" })
+          );
+        const nextReservations = prev.reservations.map((res) =>
+          res.roomId === id
+            ? {
+                ...res,
+                roomCode: updatedRoom.code,
+                roomName: updatedRoom.name,
+                roomBuilding: updatedRoom.building,
+              }
+            : res
+        );
+        return {
+          ...prev,
+          rooms: nextRooms,
+          reservations: nextReservations,
+        };
+      });
+
+      return updatedRoom;
+    },
+    [isDemoActive, dataset, currentUser]
+  );
+
+  const publicRooms = useMemo<RoomCatalogueResponse[]>(() => {
+    if (process.env.NODE_ENV === "production" || !isDemoActive || !dataset) {
+      return [];
+    }
+    return dataset.rooms.filter((room) => room.active).map(toPublicCatalogueRoom);
+  }, [isDemoActive, dataset]);
+
+  const adminRooms = useMemo<RoomResponse[]>(() => {
+    if (
+      process.env.NODE_ENV === "production" ||
+      !isDemoActive ||
+      !dataset ||
+      currentUser?.role !== "ADMIN"
+    ) {
+      return [];
+    }
+    return dataset.rooms;
+  }, [isDemoActive, dataset, currentUser]);
+
+  const myReservations = useMemo<ReservationResponse[]>(() => {
+    if (process.env.NODE_ENV === "production" || !isDemoActive || !dataset || !currentUser) {
+      return [];
+    }
+    return dataset.reservations
+      .filter((res) => res.userId === currentUser.id)
+      .map((res) => ({
+        id: res.id,
+        roomId: res.roomId,
+        roomCode: res.roomCode,
+        roomName: res.roomName,
+        roomBuilding: res.roomBuilding,
+        userId: res.userId,
+        startAt: res.startAt,
+        endAt: res.endAt,
+        status: res.status,
+        displayStatus: computeDisplayStatus(res.status, res.endAt, now),
+        createdAt: res.createdAt,
+        cancelledAt: res.cancelledAt,
+        revokedBy: res.revokedBy,
+        revokedAt: res.revokedAt,
+        revocationReason: res.revocationReason,
+      }));
+  }, [isDemoActive, dataset, currentUser, now]);
+
+  const adminReservations = useMemo<AdminReservationResponse[]>(() => {
+    if (
+      process.env.NODE_ENV === "production" ||
+      !isDemoActive ||
+      !dataset ||
+      currentUser?.role !== "ADMIN"
+    ) {
+      return [];
+    }
+    return dataset.reservations.map((res) => ({
+      ...res,
+      displayStatus: computeDisplayStatus(res.status, res.endAt, now),
+    }));
+  }, [isDemoActive, dataset, currentUser, now]);
+
+  const value = useMemo<SmartCampusContextValue>(
+    () => ({
+      appMode: resolvedAppMode,
+      authProtocol: resolvedProtocol,
+      isDemoMode: isDemoActive,
+      hydrated,
+      now,
+      currentUser,
+      sessionExpired,
+      sessionExpiresAt,
+      demoUsers:
+        process.env.NODE_ENV !== "production" && isDemoActive && dataset ? dataset.users : null,
+      equipments:
+        process.env.NODE_ENV !== "production" && isDemoActive && dataset ? dataset.equipments : [],
+      publicRooms,
+      adminRooms,
+      myReservations,
+      adminReservations,
+      loginWithCredentials,
+      loginAsDemoProfile,
+      refreshCurrentUser,
+      verifyAdminAccess,
+      logout,
+      clearSessionExpiredNotice,
+      getRoomById,
+      checkRoomAvailability,
+      cancelMyReservation,
+      revokeAdminReservation,
+      patchAdminRoom,
+      resetDemoData,
+    }),
+    [
+      resolvedAppMode,
+      resolvedProtocol,
+      isDemoActive,
+      hydrated,
+      now,
+      currentUser,
+      sessionExpired,
+      sessionExpiresAt,
+      dataset,
+      publicRooms,
+      adminRooms,
+      myReservations,
+      adminReservations,
+      loginWithCredentials,
+      loginAsDemoProfile,
+      refreshCurrentUser,
+      verifyAdminAccess,
+      logout,
+      clearSessionExpiredNotice,
+      getRoomById,
+      checkRoomAvailability,
+      cancelMyReservation,
+      revokeAdminReservation,
+      patchAdminRoom,
+      resetDemoData,
+    ]
+  );
+
+  return <SmartCampusContext.Provider value={value}>{children}</SmartCampusContext.Provider>;
+}
+
+export function useSmartCampus(): SmartCampusContextValue {
+  const ctx = useContext(SmartCampusContext);
+  if (!ctx) {
+    throw new Error("useSmartCampus doit être utilisé à l'intérieur de SmartCampusProvider.");
+  }
+  return ctx;
+}

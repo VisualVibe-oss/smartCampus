@@ -1,0 +1,20 @@
+# Dependencies
+/node_modules
+
+# Next.js
+/.next/
+/.next-dev/
+/.next-real/
+/.next-prod/
+/out/
+
+# Testing & Playwright
+/coverage
+/playwright-report
+/test-results
+
+# Env & logs
+.env*.local
+npm-debug.log*
+*.tsbuildinfo
+next-env.d.ts
