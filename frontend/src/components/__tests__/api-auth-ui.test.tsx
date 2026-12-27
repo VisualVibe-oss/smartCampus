@@ -212,7 +212,16 @@ describe("Intégration UI en mode API réel (SC-68 / SC-71..SC-73 / SC-75)", () 
           user: REAL_ADMIN,
         });
       }
-      if (url.endsWith("/api/admin/rooms")) {
+      if (url.startsWith("/api/admin/rooms")) {
+        return jsonResponse([]);
+      }
+      if (url.startsWith("/api/admin/reservations")) {
+        return jsonResponse([]);
+      }
+      if (url === "/api/equipment") {
+        return jsonResponse([]);
+      }
+      if (url === "/api/admin/users") {
         return jsonResponse([]);
       }
       return jsonResponse({}, 404);
@@ -235,7 +244,9 @@ describe("Intégration UI en mode API réel (SC-68 / SC-71..SC-73 / SC-75)", () 
       expect(screen.getByTestId("admin-server-verified")).toBeInTheDocument();
     });
     expect(screen.getByText(/HTTP 200/)).toBeInTheDocument();
-    expect(screen.getByTestId("api-data-unavailable")).toBeInTheDocument();
+    expect(screen.getByTestId("admin-tab-rooms")).toBeInTheDocument();
+    expect(screen.getByTestId("admin-tab-reservations")).toBeInTheDocument();
+    expect(screen.getByTestId("admin-tab-equipments")).toBeInTheDocument();
     expect(screen.queryByText("Nadia Mansouri")).not.toBeInTheDocument();
   });
 });

@@ -31,6 +31,10 @@ import {
   canRevokeReservation,
   computeDisplayStatus,
 } from "@/lib/format";
+import type {
+  AdminReservationSearchFilters,
+  AdminRoomSearchFilters,
+} from "@/lib/admin-api";
 import type { RoomSearchFilters } from "@/lib/rooms-api";
 import { validateRoomEdit } from "@/lib/validation";
 import type {
@@ -40,6 +44,7 @@ import type {
   ReservationRevokeRequest,
   RoomAvailabilityResponse,
   RoomCatalogueResponse,
+  RoomCreateRequest,
   RoomPatchRequest,
   RoomResponse,
   UserResponse,
@@ -91,6 +96,36 @@ export interface SmartCampusContextValue {
     signal?: AbortSignal
   ) => Promise<ReservationResponse>;
   cancelApiReservation: (id: string, signal?: AbortSignal) => Promise<ReservationResponse>;
+  fetchApiAdminRooms: (
+    filters?: Partial<AdminRoomSearchFilters>,
+    signal?: AbortSignal
+  ) => Promise<RoomResponse[]>;
+  createApiAdminRoom: (
+    request: RoomCreateRequest,
+    signal?: AbortSignal
+  ) => Promise<RoomResponse>;
+  patchApiAdminRoom: (
+    id: string,
+    patch: RoomPatchRequest,
+    signal?: AbortSignal
+  ) => Promise<RoomResponse>;
+  fetchApiAdminReservations: (
+    filters?: Partial<AdminReservationSearchFilters>,
+    signal?: AbortSignal
+  ) => Promise<AdminReservationResponse[]>;
+  revokeApiAdminReservation: (
+    id: string,
+    request?: ReservationRevokeRequest,
+    signal?: AbortSignal
+  ) => Promise<ReservationResponse>;
+  fetchApiAdminUsers: (signal?: AbortSignal) => Promise<UserResponse[]>;
+  createApiEquipment: (name: string, signal?: AbortSignal) => Promise<EquipmentSummary>;
+  updateApiEquipment: (
+    id: string,
+    name: string,
+    signal?: AbortSignal
+  ) => Promise<EquipmentSummary>;
+  deleteApiEquipment: (id: string, signal?: AbortSignal) => Promise<void>;
   logout: () => Promise<void>;
   clearSessionExpiredNotice: () => void;
   getRoomById: (id: string) => RoomResponse | undefined;
@@ -643,6 +678,214 @@ export function SmartCampusProvider({
     [fetchApiMyReservations, handleApiReadError]
   );
 
+  const fetchApiAdminRooms = useCallback(
+    async (
+      filters?: Partial<AdminRoomSearchFilters>,
+      signal?: AbortSignal
+    ): Promise<RoomResponse[]> => {
+      const client = clientRef.current!;
+      const genAtStart = uiSessionGenRef.current;
+      try {
+        const rooms = await client.fetchAdminRooms(filters, signal);
+        if (uiSessionGenRef.current !== genAtStart) {
+          throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
+        }
+        setKnownApiBuildings((prev) => {
+          const merged = new Set(prev);
+          let changed = false;
+          for (const room of rooms) {
+            if (room.active && !merged.has(room.building)) {
+              merged.add(room.building);
+              changed = true;
+            }
+          }
+          return changed ? Array.from(merged).sort((a, b) => a.localeCompare(b, "fr")) : prev;
+        });
+        return rooms;
+      } catch (error) {
+        return handleApiReadError(error, genAtStart);
+      }
+    },
+    [handleApiReadError]
+  );
+
+  const createApiAdminRoom = useCallback(
+    async (request: RoomCreateRequest, signal?: AbortSignal): Promise<RoomResponse> => {
+      const client = clientRef.current!;
+      const genAtStart = uiSessionGenRef.current;
+      try {
+        const created = await client.createAdminRoom(request, signal);
+        if (uiSessionGenRef.current !== genAtStart) {
+          throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
+        }
+        if (created.active) {
+          setKnownApiBuildings((prev) =>
+            prev.includes(created.building)
+              ? prev
+              : [...prev, created.building].sort((a, b) => a.localeCompare(b, "fr"))
+          );
+        }
+        return created;
+      } catch (error) {
+        return handleApiReadError(error, genAtStart);
+      }
+    },
+    [handleApiReadError]
+  );
+
+  const patchApiAdminRoom = useCallback(
+    async (
+      id: string,
+      patch: RoomPatchRequest,
+      signal?: AbortSignal
+    ): Promise<RoomResponse> => {
+      const client = clientRef.current!;
+      const genAtStart = uiSessionGenRef.current;
+      try {
+        const updated = await client.patchAdminRoom(id, patch, signal);
+        if (uiSessionGenRef.current !== genAtStart) {
+          throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
+        }
+        if (updated.active) {
+          setKnownApiBuildings((prev) =>
+            prev.includes(updated.building)
+              ? prev
+              : [...prev, updated.building].sort((a, b) => a.localeCompare(b, "fr"))
+          );
+        }
+        return updated;
+      } catch (error) {
+        return handleApiReadError(error, genAtStart);
+      }
+    },
+    [handleApiReadError]
+  );
+
+  const fetchApiAdminReservations = useCallback(
+    async (
+      filters?: Partial<AdminReservationSearchFilters>,
+      signal?: AbortSignal
+    ): Promise<AdminReservationResponse[]> => {
+      const client = clientRef.current!;
+      const genAtStart = uiSessionGenRef.current;
+      try {
+        const list = await client.fetchAdminReservations(filters, signal);
+        if (uiSessionGenRef.current !== genAtStart) {
+          throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
+        }
+        return list;
+      } catch (error) {
+        return handleApiReadError(error, genAtStart);
+      }
+    },
+    [handleApiReadError]
+  );
+
+  const revokeApiAdminReservation = useCallback(
+    async (
+      id: string,
+      request?: ReservationRevokeRequest,
+      signal?: AbortSignal
+    ): Promise<ReservationResponse> => {
+      const client = clientRef.current!;
+      const genAtStart = uiSessionGenRef.current;
+      try {
+        const revoked = await client.revokeAdminReservation(id, request, signal);
+        if (uiSessionGenRef.current !== genAtStart) {
+          throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
+        }
+        // Si l'administrateur révoque une de ses propres réservations, met aussi à jour son cache personnel
+        setApiMyReservations((prev) =>
+          prev.some((item) => item.id === revoked.id)
+            ? prev.map((item) => (item.id === revoked.id ? revoked : item))
+            : prev
+        );
+        return revoked;
+      } catch (error) {
+        return handleApiReadError(error, genAtStart);
+      }
+    },
+    [handleApiReadError]
+  );
+
+  const fetchApiAdminUsers = useCallback(
+    async (signal?: AbortSignal): Promise<UserResponse[]> => {
+      const client = clientRef.current!;
+      const genAtStart = uiSessionGenRef.current;
+      try {
+        const users = await client.fetchAdminUsers(signal);
+        if (uiSessionGenRef.current !== genAtStart) {
+          throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
+        }
+        return users;
+      } catch (error) {
+        return handleApiReadError(error, genAtStart);
+      }
+    },
+    [handleApiReadError]
+  );
+
+  const createApiEquipment = useCallback(
+    async (name: string, signal?: AbortSignal): Promise<EquipmentSummary> => {
+      const client = clientRef.current!;
+      const genAtStart = uiSessionGenRef.current;
+      try {
+        const created = await client.createEquipment(name, signal);
+        if (uiSessionGenRef.current !== genAtStart) {
+          throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
+        }
+        setApiEquipments((prev) =>
+          [...prev.filter((eq) => eq.id !== created.id), created].sort((a, b) =>
+            a.name.localeCompare(b.name, "fr", { sensitivity: "base" })
+          )
+        );
+        return created;
+      } catch (error) {
+        return handleApiReadError(error, genAtStart);
+      }
+    },
+    [handleApiReadError]
+  );
+
+  const updateApiEquipment = useCallback(
+    async (id: string, name: string, signal?: AbortSignal): Promise<EquipmentSummary> => {
+      const client = clientRef.current!;
+      const genAtStart = uiSessionGenRef.current;
+      try {
+        const updated = await client.updateEquipment(id, name, signal);
+        if (uiSessionGenRef.current !== genAtStart) {
+          throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
+        }
+        setApiEquipments((prev) =>
+          prev
+            .map((eq) => (eq.id === updated.id ? updated : eq))
+            .sort((a, b) => a.name.localeCompare(b.name, "fr", { sensitivity: "base" }))
+        );
+        return updated;
+      } catch (error) {
+        return handleApiReadError(error, genAtStart);
+      }
+    },
+    [handleApiReadError]
+  );
+
+  const deleteApiEquipment = useCallback(
+    async (id: string, signal?: AbortSignal): Promise<void> => {
+      const client = clientRef.current!;
+      const genAtStart = uiSessionGenRef.current;
+      try {
+        await client.deleteEquipment(id, signal);
+        if (uiSessionGenRef.current !== genAtStart) {
+          throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
+        }
+        setApiEquipments((prev) => prev.filter((eq) => eq.id !== id));
+      } catch (error) {
+        return handleApiReadError(error, genAtStart);
+      }
+    },
+    [handleApiReadError]
+  );
+
   const logout = useCallback(async (): Promise<void> => {
     uiSessionGenRef.current += 1;
     setSessionExpired(false);
@@ -1003,6 +1246,15 @@ export function SmartCampusProvider({
       fetchApiMyReservations,
       createApiReservation,
       cancelApiReservation,
+      fetchApiAdminRooms,
+      createApiAdminRoom,
+      patchApiAdminRoom,
+      fetchApiAdminReservations,
+      revokeApiAdminReservation,
+      fetchApiAdminUsers,
+      createApiEquipment,
+      updateApiEquipment,
+      deleteApiEquipment,
       logout,
       clearSessionExpiredNotice,
       getRoomById,
@@ -1042,6 +1294,15 @@ export function SmartCampusProvider({
       fetchApiMyReservations,
       createApiReservation,
       cancelApiReservation,
+      fetchApiAdminRooms,
+      createApiAdminRoom,
+      patchApiAdminRoom,
+      fetchApiAdminReservations,
+      revokeApiAdminReservation,
+      fetchApiAdminUsers,
+      createApiEquipment,
+      updateApiEquipment,
+      deleteApiEquipment,
       logout,
       clearSessionExpiredNotice,
       getRoomById,

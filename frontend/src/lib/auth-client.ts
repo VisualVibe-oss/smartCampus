@@ -1,4 +1,16 @@
 import {
+  buildAdminReservationsQueryParams,
+  buildAdminRoomsQueryParams,
+  buildEquipmentPayload,
+  buildRevokePayload,
+  parseAdminReservationList,
+  parseAdminRoomList,
+  parseAdminUserList,
+  parseEquipmentResponse,
+  type AdminReservationSearchFilters,
+  type AdminRoomSearchFilters,
+} from "@/lib/admin-api";
+import {
   ApiBoundaryError,
   type AdminAccessCheckResult,
   type CsrfTokenResponse,
@@ -18,15 +30,19 @@ import {
   type RoomSearchFilters,
 } from "@/lib/rooms-api";
 import type {
+  AdminReservationResponse,
   ApiErrorResponse,
   EquipmentSummary,
   LoginRequest,
   LoginResponse,
   ReservationCreateRequest,
   ReservationResponse,
+  ReservationRevokeRequest,
   Role,
   RoomAvailabilityResponse,
   RoomCatalogueResponse,
+  RoomCreateRequest,
+  RoomPatchRequest,
   RoomResponse,
   UserResponse,
 } from "@/types/contracts";
@@ -617,6 +633,166 @@ export class SmartCampusAuthClient {
       await this.throwMappedError(response, "Impossible d'annuler cette réservation.");
     }
     return parseReservationResponse(await response.json());
+  }
+
+  async fetchAdminRooms(
+    filters?: Partial<AdminRoomSearchFilters>,
+    signal?: AbortSignal
+  ): Promise<RoomResponse[]> {
+    const qs = buildAdminRoomsQueryParams(filters).toString();
+    const path = qs ? `/api/admin/rooms?${qs}` : "/api/admin/rooms";
+    const response = await this.authenticatedRequest(path, { method: "GET", signal });
+    if (!response.ok) {
+      await this.throwMappedError(response, "Impossible de charger les salles d'administration.");
+    }
+    return parseAdminRoomList(await response.json());
+  }
+
+  async createAdminRoom(
+    request: RoomCreateRequest,
+    signal?: AbortSignal
+  ): Promise<RoomResponse> {
+    const bodyPayload: RoomCreateRequest = {
+      code: request.code.trim(),
+      name: request.name.trim(),
+      building: request.building.trim(),
+      capacity: request.capacity,
+      ...(request.active !== undefined ? { active: request.active } : {}),
+      equipmentIds: [...request.equipmentIds],
+    };
+    const response = await this.authenticatedRequest("/api/admin/rooms", {
+      method: "POST",
+      body: JSON.stringify(bodyPayload),
+      signal,
+    });
+    if (!response.ok) {
+      await this.throwMappedError(response, "Impossible de créer cette salle.");
+    }
+    return parseRoomDetail(await response.json());
+  }
+
+  async patchAdminRoom(
+    id: string,
+    patch: RoomPatchRequest,
+    signal?: AbortSignal
+  ): Promise<RoomResponse> {
+    const strictPatch: RoomPatchRequest = {};
+    if (patch.code !== undefined) strictPatch.code = patch.code;
+    if (patch.name !== undefined) strictPatch.name = patch.name;
+    if (patch.building !== undefined) strictPatch.building = patch.building;
+    if (patch.capacity !== undefined) strictPatch.capacity = patch.capacity;
+    if (patch.active !== undefined) strictPatch.active = patch.active;
+    if (patch.equipmentIds !== undefined) strictPatch.equipmentIds = [...patch.equipmentIds];
+
+    if (Object.keys(strictPatch).length === 0) {
+      throw new ApiBoundaryError("Au moins un champ à modifier doit être fourni.", 400, "BAD_REQUEST");
+    }
+
+    const response = await this.authenticatedRequest(
+      `/api/admin/rooms/${encodeURIComponent(id)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(strictPatch),
+        signal,
+      }
+    );
+    if (!response.ok) {
+      await this.throwMappedError(response, "Impossible de modifier cette salle.");
+    }
+    return parseRoomDetail(await response.json());
+  }
+
+  async fetchAdminReservations(
+    filters?: Partial<AdminReservationSearchFilters>,
+    signal?: AbortSignal
+  ): Promise<AdminReservationResponse[]> {
+    const qs = buildAdminReservationsQueryParams(filters).toString();
+    const path = qs ? `/api/admin/reservations?${qs}` : "/api/admin/reservations";
+    const response = await this.authenticatedRequest(path, { method: "GET", signal });
+    if (!response.ok) {
+      await this.throwMappedError(
+        response,
+        "Impossible de charger les réservations d'administration."
+      );
+    }
+    return parseAdminReservationList(await response.json());
+  }
+
+  async revokeAdminReservation(
+    id: string,
+    request?: ReservationRevokeRequest,
+    signal?: AbortSignal
+  ): Promise<ReservationResponse> {
+    const strictBody = buildRevokePayload(request?.reason);
+    const response = await this.authenticatedRequest(
+      `/api/admin/reservations/${encodeURIComponent(id)}/revoke`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(strictBody),
+        signal,
+      }
+    );
+    if (!response.ok) {
+      await this.throwMappedError(response, "Impossible de révoquer cette réservation.");
+    }
+    return parseReservationResponse(await response.json());
+  }
+
+  async fetchAdminUsers(signal?: AbortSignal): Promise<UserResponse[]> {
+    const response = await this.authenticatedRequest("/api/admin/users", {
+      method: "GET",
+      signal,
+    });
+    if (!response.ok) {
+      await this.throwMappedError(response, "Impossible de charger la liste des titulaires.");
+    }
+    return parseAdminUserList(await response.json());
+  }
+
+  async createEquipment(name: string, signal?: AbortSignal): Promise<EquipmentSummary> {
+    const body = buildEquipmentPayload(name);
+    const response = await this.authenticatedRequest("/api/equipment", {
+      method: "POST",
+      body: JSON.stringify(body),
+      signal,
+    });
+    if (!response.ok) {
+      await this.throwMappedError(response, "Impossible de créer cet équipement.");
+    }
+    return parseEquipmentResponse(await response.json());
+  }
+
+  async updateEquipment(
+    id: string,
+    name: string,
+    signal?: AbortSignal
+  ): Promise<EquipmentSummary> {
+    const body = buildEquipmentPayload(name);
+    const response = await this.authenticatedRequest(
+      `/api/equipment/${encodeURIComponent(id)}`,
+      {
+        method: "PUT",
+        body: JSON.stringify(body),
+        signal,
+      }
+    );
+    if (!response.ok) {
+      await this.throwMappedError(response, "Impossible de renommer cet équipement.");
+    }
+    return parseEquipmentResponse(await response.json());
+  }
+
+  async deleteEquipment(id: string, signal?: AbortSignal): Promise<void> {
+    const response = await this.authenticatedRequest(
+      `/api/equipment/${encodeURIComponent(id)}`,
+      {
+        method: "DELETE",
+        signal,
+      }
+    );
+    if (!response.ok) {
+      await this.throwMappedError(response, "Impossible de supprimer cet équipement.");
+    }
   }
 
   async logout(): Promise<void> {
