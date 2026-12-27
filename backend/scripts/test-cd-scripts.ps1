@@ -1359,6 +1359,21 @@ try {
                  ($imgActive -notmatch '& docker build' -and $imgActive -notmatch '"build"')
     Assert-CdCase "CD-Hygiene-1 Syntaxe PS5.1 (10 scripts), DRY_RUN_ONLY=true defaut, 0 cluster-admin, input+timeout, 0 docker build" $hygieneOk "syntaxErrs=$($syntaxErrors.Count)"
 
+    # Non-regression RBAC Kubernetes : roleRef.apiGroup = rbac.authorization.k8s.io (sans /v1) et apiVersion conserve /v1
+    $rbacDocs = @($rbacActive -split '(?m)^---\s*$' | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $roleRefApiGroups = @([Regex]::Matches($rbacActive, '(?m)^\s+apiGroup:\s*(\S+)\s*$') | ForEach-Object { $_.Groups[1].Value })
+    $rbacApiVersions  = @()
+    foreach ($rd in $rbacDocs) {
+        if ($rd -match '(?m)^kind:\s*(Role|RoleBinding|ClusterRole|ClusterRoleBinding)\s*$') {
+            if ($rd -match '(?m)^apiVersion:\s*(\S+)\s*$') {
+                $rbacApiVersions += $Matches[1]
+            }
+        }
+    }
+    $allRoleRefsValid    = ($roleRefApiGroups.Count -eq 4) -and (@($roleRefApiGroups | Where-Object { $_ -ne 'rbac.authorization.k8s.io' }).Count -eq 0)
+    $allApiVersionsValid = ($rbacApiVersions.Count -eq 8) -and (@($rbacApiVersions | Where-Object { $_ -ne 'rbac.authorization.k8s.io/v1' }).Count -eq 0)
+    Assert-CdCase "CD-RBAC-ApiGroup-1 4 roleRef.apiGroup=rbac.authorization.k8s.io (sans /v1) et 8 apiVersion=rbac.authorization.k8s.io/v1" ($allRoleRefsValid -and $allApiVersionsValid) "roleRefs=$($roleRefApiGroups.Count) badRoleRefs=$(@($roleRefApiGroups | Where-Object { $_ -ne 'rbac.authorization.k8s.io' }).Count) apiVers=$($rbacApiVersions.Count)"
+
     # 30B NoInterp-1 : Aucune interpolation Groovy dans sh/powershell de Jenkinsfile.cd + test cd-read-json-field.ps1
     $hasDoubleQuotedShell = ($jfCdText -match '(?m)\b(sh|powershell)\s*\(?\s*"' -or $jfCdText -match '(?m)\b(sh|powershell)\s*"""')
     $rjOk = Invoke-PsIsolated -ScriptPath $readJsonScript -EnvOverrides @{
