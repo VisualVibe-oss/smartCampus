@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Execute les verifications HTTP fonctionnelles, la reservation synthetique 168h, la persistance
     et le nettoyage API via le Service Kubernetes 'smartcampus' (port 80 -> 8080).
@@ -269,8 +269,8 @@ try {
         if ([string]$created.userId -ne $currentUserId) {
             throw "Titulaire incoherent sur la reservation creee : '$($created.userId)' != '$currentUserId'."
         }
-        $dtStart = [DateTimeOffset]::Parse([string]$created.startAt)
-        $dtEnd   = [DateTimeOffset]::Parse([string]$created.endAt)
+        $dtStart = [DateTimeOffset]$created.startAt
+        $dtEnd   = [DateTimeOffset]$created.endAt
         $durationHours = [Math]::Round(($dtEnd - $dtStart).TotalHours, 2)
         if ($durationHours -ne 168) {
             throw "Duree de reservation attendue 168h, obtenue ${durationHours}h."

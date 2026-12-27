@@ -917,8 +917,20 @@ try {
         $savedPath = $env:PATH
         $savedCase = $env:MOCK_CAN_I
         try {
-            $env:PATH = "$mockBin$([IO.Path]::PathSeparator)$savedPath"
-            if ((Get-Command kubectl -CommandType Application).Source -ne $kShim) { throw "Doublure kubectl absente" }
+            # Reproduire un autre kubectl plus loin dans le PATH, meme sur un agent sans Kubernetes.
+            $otherBin = Join-Path $tempRoot "second-bin"
+            New-Item -ItemType Directory -Path $otherBin -Force | Out-Null
+            $otherShim = Join-Path $otherBin (Split-Path -Leaf $kShim)
+            if ($IsLinux -or $IsMacOS) {
+                Set-Content -LiteralPath $otherShim -Value "#!/bin/sh`nexit 91" -Encoding ASCII
+                & chmod +x $otherShim
+            } else {
+                Set-Content -LiteralPath $otherShim -Value "@exit /b 91" -Encoding ASCII
+            }
+            $env:PATH = @($mockBin, $otherBin, $savedPath) -join [IO.Path]::PathSeparator
+            $candidates = @(Get-Command kubectl -CommandType Application -All -ErrorAction Stop)
+            if ($candidates[0].Source -ne $kShim) { throw "Doublure kubectl absente ou non prioritaire" }
+            Assert-CdCase "CD-CanI-Path Premiere doublure prioritaire" ($candidates.Source -contains $otherShim) "candidates=$($candidates.Count)"
             $query = @("--context", "docker-desktop", "auth", "can-i", "get", "namespaces/smartcampus-test", "--request-timeout=15s")
             # Scenario, decision, code du processus et categorie attendue.
             $cases = @(
@@ -1187,7 +1199,7 @@ try {
                     if ($created -and -not $cancelled) { $status = 409; $bodyOut = '{"error":"conflict"}' }
                     else {
                         $created = $true; $cancelled = $false
-                        $dtS = [DateTimeOffset]::Parse([string]$inJson.startAt)
+                        $dtS = [DateTimeOffset]$inJson.startAt
                         $savedStart = $dtS.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
                         $savedEnd   = $dtS.AddHours(168).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
                         $status = 201

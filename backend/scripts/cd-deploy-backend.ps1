@@ -207,7 +207,8 @@ function Invoke-KubectlCanI {
     $process = New-Object System.Diagnostics.Process
     try {
         $start = $process.StartInfo
-        $start.FileName = (Get-Command kubectl -CommandType Application -ErrorAction Stop).Source
+        # Get-Command peut retourner plusieurs applications. Respecter la priorite du PATH.
+        $start.FileName = (Get-Command kubectl -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
         $start.UseShellExecute = $false
         $start.CreateNoWindow = $true
         $start.RedirectStandardOutput = $true
