@@ -33,6 +33,11 @@ pipeline {
             defaultValue: false,
             description: 'Scenario controle d echec JUnit (SC-28) via -Pci-failure-drill : laisse false pour les builds normaux.'
         )
+        booleanParam(
+            name: 'TRIGGER_CD_HANDOFF',
+            defaultValue: false,
+            description: 'Transmet automatiquement l identite du build reussi au job SmartCampus-CD (uniquement actif sur SmartCampus-CI/main en statut SUCCESS).'
+        )
     }
 
     environment {
@@ -75,7 +80,7 @@ pipeline {
                     }
 
                     // Checkout unique a la racine du depot (corrige le double checkout SCM)
-                    checkout scm
+                    def scmVars = checkout scm
 
                     def requiredRootFiles = [
                         'backend/Dockerfile',
@@ -95,11 +100,17 @@ pipeline {
                     if (isUnix()) {
                         env.GIT_FULL_SHA   = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
                         env.GIT_SHORT_SHA  = sh(script: 'git rev-parse --short=7 HEAD', returnStdout: true).trim()
+                        env.GIT_REMOTE_URL = sh(script: 'git config --get remote.origin.url || true', returnStdout: true).trim()
                         env.BUILD_DATE_UTC = sh(script: 'date -u +%Y-%m-%dT%H:%M:%SZ', returnStdout: true).trim()
                     } else {
                         env.GIT_FULL_SHA   = powershell(script: '$ErrorActionPreference="Stop"; (git rev-parse HEAD).Trim()', returnStdout: true).trim()
                         env.GIT_SHORT_SHA  = powershell(script: '$ErrorActionPreference="Stop"; (git rev-parse --short=7 HEAD).Trim()', returnStdout: true).trim()
+                        env.GIT_REMOTE_URL = powershell(script: '$ErrorActionPreference="Continue"; $u = (git config --get remote.origin.url); if ($u) { $u.Trim() } else { "" }', returnStdout: true).trim()
                         env.BUILD_DATE_UTC = powershell(script: '(Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")', returnStdout: true).trim()
+                    }
+                    env.GIT_BRANCH_REF = (scmVars?.GIT_BRANCH ?: env.GIT_BRANCH ?: env.BRANCH_NAME ?: 'unknown').trim()
+                    if (!env.GIT_REMOTE_URL && scmVars?.GIT_URL) {
+                        env.GIT_REMOTE_URL = scmVars.GIT_URL.trim()
                     }
 
                     if (!env.GIT_FULL_SHA || env.GIT_FULL_SHA.length() != 40) {
@@ -352,16 +363,57 @@ pipeline {
             echo "PIPELINE INSTABLE — Verifiez les rapports ou le nettoyage Docker Compose."
         }
         success {
-            echo "PIPELINE VERT — Commit ${env.GIT_FULL_SHA} valide (Maven H2 + PostgreSQL 17 >= 395, Docker durci, Compose isole et nettoye, Terraform valide)."
+            script {
+                echo "PIPELINE VERT — Commit ${env.GIT_FULL_SHA} valide (Maven H2 + PostgreSQL 17 >= 395, Docker durci, Compose isole et nettoye, Terraform valide)."
+                boolean cdEligible = isCdHandoffEligible('SUCCESS', env.CLEANUP_STATUS ?: 'SKIPPED', env.CLEANUP_ANOMALY == 'true')
+                if (params.TRIGGER_CD_HANDOFF == true && cdEligible) {
+                    echo "Handoff CD autorise -> declenchement asynchrone de SmartCampus-CD pour ${env.JOB_NAME} #${env.BUILD_NUMBER} (${env.GIT_FULL_SHA})."
+                    build(
+                        job: 'SmartCampus-CD',
+                        wait: false,
+                        propagate: false,
+                        parameters: [
+                            string(name: 'SOURCE_CI_JOB', value: env.JOB_NAME ?: ''),
+                            string(name: 'SOURCE_CI_BUILD_NUMBER', value: env.BUILD_NUMBER ?: ''),
+                            string(name: 'EXPECTED_GIT_SHA', value: env.GIT_FULL_SHA ?: '')
+                        ]
+                    )
+                } else if (params.TRIGGER_CD_HANDOFF == true) {
+                    echo "Handoff CD ignore : ce build ne remplit pas tous les criteres de confiance (job=${env.JOB_NAME}, branch=${env.GIT_BRANCH_REF}, cleanup=${env.CLEANUP_STATUS})."
+                }
+            }
         }
     }
 }
 
+def isCdHandoffEligible(String finalResult, String cleanupStatus, boolean cleanupAnomaly) {
+    boolean isMainJob     = (env.JOB_NAME == 'SmartCampus-CI')
+    boolean isMainBranch  = (env.GIT_BRANCH_REF in ['main', 'origin/main', 'refs/heads/main', 'refs/remotes/origin/main'])
+    boolean isTrustedRepo = ((env.GIT_REMOTE_URL ?: '') ==~ /(?i)^(https:\/\/github\.com\/|git@github\.com:)VisualVibe-oss\/smartCampus(\.git)?\/?$/)
+    boolean noPrContext   = ((env.CHANGE_ID == null || env.CHANGE_ID.trim() == '') && (env.CHANGE_FORK == null || env.CHANGE_FORK.trim() == ''))
+    boolean validSha      = ((env.GIT_FULL_SHA ?: '') ==~ /^[0-9a-f]{40}$/)
+    boolean validImageId  = ((env.BUILT_IMAGE_ID ?: '') ==~ /^sha256:[0-9a-f]{64}$/)
+    return isMainJob &&
+        isMainBranch &&
+        isTrustedRepo &&
+        noPrContext &&
+        validSha &&
+        validImageId &&
+        finalResult == 'SUCCESS' &&
+        cleanupStatus == 'PASSED' &&
+        !cleanupAnomaly &&
+        env.TERRAFORM_VALIDATED == 'true' &&
+        params.RUN_CONTROLLED_FAILURE_DRILL != true
+}
+
 def writeCiSummary(String finalResult, String cleanupStatus, boolean cleanupAnomaly) {
+    boolean cdEligible = isCdHandoffEligible(finalResult, cleanupStatus, cleanupAnomaly)
     def summaryJson = """{
   "jobName": "${env.JOB_NAME ?: ''}",
   "buildNumber": "${env.BUILD_NUMBER ?: ''}",
   "buildUrl": "${env.BUILD_URL ?: ''}",
+  "gitRepoUrl": "${env.GIT_REMOTE_URL ?: ''}",
+  "gitBranch": "${env.GIT_BRANCH_REF ?: 'unknown'}",
   "gitCommitSha": "${env.GIT_FULL_SHA ?: 'unknown'}",
   "buildDateUtc": "${env.BUILD_DATE_UTC ?: 'unknown'}",
   "imageRef": "${env.SMARTCAMPUS_IMAGE_REF ?: 'not-built'}",
@@ -375,10 +427,33 @@ def writeCiSummary(String finalResult, String cleanupStatus, boolean cleanupAnom
   "externalPublishEnabled": false,
   "cleanupStatus": "${cleanupStatus}",
   "cleanupAnomaly": ${cleanupAnomaly},
+  "cdHandoffEligible": ${cdEligible},
   "result": "${finalResult}"
 }
 """
     writeFile file: "${env.CI_ARTIFACTS_DIR}/ci-summary.json", text: summaryJson, encoding: 'UTF-8'
+
+    def cdManifestJson = """{
+  "schemaVersion": "1.0",
+  "sourceJobName": "${env.JOB_NAME ?: ''}",
+  "sourceBuildNumber": "${env.BUILD_NUMBER ?: ''}",
+  "sourceBuildUrl": "${env.BUILD_URL ?: ''}",
+  "gitRepoUrl": "${env.GIT_REMOTE_URL ?: ''}",
+  "gitBranch": "${env.GIT_BRANCH_REF ?: 'unknown'}",
+  "gitCommitSha": "${env.GIT_FULL_SHA ?: 'unknown'}",
+  "buildDateUtc": "${env.BUILD_DATE_UTC ?: 'unknown'}",
+  "imageRef": "${env.SMARTCAMPUS_IMAGE_REF ?: 'not-built'}",
+  "imageTag": "${env.SMARTCAMPUS_IMAGE_TAG ?: 'not-built'}",
+  "imageId": "${env.BUILT_IMAGE_ID ?: 'not-built'}",
+  "terraformValidated": ${env.TERRAFORM_VALIDATED == 'true'},
+  "cleanupStatus": "${cleanupStatus}",
+  "cleanupAnomaly": ${cleanupAnomaly},
+  "controlledFailureDrill": ${params.RUN_CONTROLLED_FAILURE_DRILL == true},
+  "ciResult": "${finalResult}",
+  "eligibleForCd": ${cdEligible}
+}
+"""
+    writeFile file: "${env.CI_ARTIFACTS_DIR}/cd-release-manifest.json", text: cdManifestJson, encoding: 'UTF-8'
 }
 
 def runPsScript(String psScript, String psArgs) {

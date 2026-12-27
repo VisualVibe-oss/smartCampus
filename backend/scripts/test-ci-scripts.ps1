@@ -354,6 +354,23 @@ exit /b 0
         Assert-TestCase "M29B/29C Suite complete gestion Secret + garde-fous destroy (14/14)" ($m29bCode -eq 0) "exit=$m29bCode"
     }
 
+    Write-Output "=== E. Tests automatises livraison continue CD & rollback (test-cd-scripts.ps1) ==="
+    $cdTestScript = Join-Path $ScriptsDir "test-cd-scripts.ps1"
+    if (-not (Test-Path -LiteralPath $cdTestScript)) {
+        Assert-TestCase "M30 Suite test-cd-scripts.ps1" $false "script introuvable: $cdTestScript"
+    } else {
+        $prevPrefCd = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $m30Out = & $pwshExeTf -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $cdTestScript -WorkspaceRoot $repoRoot 2>&1
+            $m30Code = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevPrefCd
+        }
+        $m30Out | ForEach-Object { Write-Output "$_" }
+        Assert-TestCase "M30 Suite complete CD provenance/verrou/image/refus/deploiement/smoke/rollback" ($m30Code -eq 0) "exit=$m30Code"
+    }
+
     Write-Output "=== Bilan tests automatises CI : $passed PASS, $failed FAIL ==="
     if ($failed -gt 0) {
         foreach ($f in $failures) { Write-Error "Echec test CI : $f" }
