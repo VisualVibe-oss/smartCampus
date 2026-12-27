@@ -19,6 +19,22 @@ export interface UserResponse {
   createdAt: string;
 }
 
+export interface UserCreateRequest {
+  email: string;
+  password: string;
+  fullName: string;
+  role: Role;
+  active?: boolean;
+}
+
+export interface UserUpdateRequest {
+  email: string;
+  password?: string;
+  fullName: string;
+  role: Role;
+  active?: boolean;
+}
+
 export interface LoginRequest {
   email: string;
   password: string;
@@ -77,6 +93,9 @@ export interface RoomPatchRequest {
   active?: boolean;
   equipmentIds?: string[];
 }
+
+/** Corps complet `RoomRequest.java` attendu par `PUT /api/rooms/{id}` (route historique). */
+export type RoomUpdateRequest = RoomCreateRequest;
 
 export interface RoomAvailabilityResponse {
   roomId: string;
@@ -152,15 +171,26 @@ export const SPRING_BOOT_ENDPOINTS = {
   refresh: "POST /api/auth/refresh",
   logout: "POST /api/auth/logout",
   roomsCatalogue: "GET /api/rooms",
+  legacyCreateRoom: "POST /api/rooms",
   roomDetail: "GET /api/rooms/{id}",
+  legacyUpdateRoom: "PUT /api/rooms/{id}",
+  deleteRoom: "DELETE /api/rooms/{id}",
   roomAvailability: "GET /api/rooms/{id}/availability?startAt=<ISO-8601>",
   equipmentList: "GET /api/equipment",
+  equipmentDetail: "GET /api/equipment/{id}",
   equipmentCreate: "POST /api/equipment",
   equipmentUpdate: "PUT /api/equipment/{id}",
   equipmentDelete: "DELETE /api/equipment/{id}",
+  allReservations: "GET /api/reservations",
   myReservations: "GET /api/reservations/me",
+  reservationDetail: "GET /api/reservations/{id}",
   createReservation: "POST /api/reservations",
   cancelReservation: "PATCH /api/reservations/{id}/cancel",
+  usersList: "GET /api/users",
+  userDetail: "GET /api/users/{id}",
+  userCreate: "POST /api/users",
+  userUpdate: "PUT /api/users/{id}",
+  userDelete: "DELETE /api/users/{id}",
   adminUsers: "GET /api/admin/users",
   adminReservations: "GET /api/admin/reservations",
   adminRevokeReservation: "PATCH /api/admin/reservations/{id}/revoke",

@@ -21,6 +21,15 @@ export function RoomActiveBadge({ active }: { active: boolean }) {
   );
 }
 
+export function UserActiveBadge({ active }: { active: boolean }) {
+  return (
+    <span className={`badge ${active ? "badge-confirmed" : "badge-cancelled"}`}>
+      <span className="badge-dot" aria-hidden="true" />
+      <span>{active ? "Actif" : "Désactivé"}</span>
+    </span>
+  );
+}
+
 export function RoomAvailabilityBadge({ status }: { status: RoomAvailabilityStatus }) {
   const meta = getAvailabilityMeta(status);
   return (
