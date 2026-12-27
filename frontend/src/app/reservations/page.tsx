@@ -1,6 +1,14 @@
 "use client";
 
-import React, { Suspense, useEffect, useId, useMemo, useRef, useState } from "react";
+import React, {
+  Suspense,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import {
@@ -62,6 +70,7 @@ function MyReservationsContent() {
     myReservationsError,
     now,
     fetchApiMyReservations,
+    fetchApiReservationById,
     cancelApiReservation,
     cancelMyReservation,
   } = useSmartCampus();
@@ -78,6 +87,9 @@ function MyReservationsContent() {
 
   const cancelInFlightRef = useRef<boolean>(false);
   const selectedAppliedRef = useRef<string | null>(null);
+  const detailAbortRef = useRef<AbortController | null>(null);
+  const detailSeqRef = useRef<number>(0);
+  const detailIsFreshRef = useRef(false);
 
   const searchInputId = useId();
   const filterSelectId = useId();
@@ -95,6 +107,43 @@ function MyReservationsContent() {
     return () => controller.abort();
   }, [appMode, currentUser, fetchApiMyReservations]);
 
+  const openDetail = useCallback(
+    (reservation: ReservationResponse) => {
+      detailAbortRef.current?.abort();
+      const seq = ++detailSeqRef.current;
+      detailIsFreshRef.current = false;
+      setDetailTarget(reservation);
+      if (appMode !== "api") {
+        return;
+      }
+      const controller = new AbortController();
+      detailAbortRef.current = controller;
+      // Rafraîchit la fiche GET /api/reservations/{id} avant affichage pour refléter l'état serveur
+      void fetchApiReservationById(reservation.id, controller.signal)
+        .then((fresh) => {
+          if (controller.signal.aborted || detailSeqRef.current !== seq) {
+            return;
+          }
+          detailIsFreshRef.current = true;
+          setDetailTarget((current) => (current && current.id === fresh.id ? fresh : current));
+        })
+        .catch(() => {
+          // Non bloquant : la fiche issue de la liste reste exploitable
+        });
+    },
+    [appMode, fetchApiReservationById]
+  );
+
+  const closeDetail = useCallback(() => {
+    detailAbortRef.current?.abort();
+    detailAbortRef.current = null;
+    detailSeqRef.current += 1;
+    detailIsFreshRef.current = false;
+    setDetailTarget(null);
+  }, []);
+
+  useEffect(() => () => detailAbortRef.current?.abort(), []);
+
   // Ouverture directe de la fiche détail si ?selected=<id> est présent dans l'URL
   useEffect(() => {
     const selectedId = searchParams.get("selected");
@@ -104,9 +153,9 @@ function MyReservationsContent() {
     const found = myReservations.find((item) => item.id === selectedId);
     if (found) {
       selectedAppliedRef.current = selectedId;
-      setDetailTarget(found);
+      openDetail(found);
     }
-  }, [searchParams, myReservations]);
+  }, [searchParams, myReservations, openDetail]);
 
   // Synchronise detailTarget si la liste a été rafraîchie depuis le serveur
   useEffect(() => {
@@ -114,7 +163,7 @@ function MyReservationsContent() {
       return;
     }
     const updated = myReservations.find((item) => item.id === detailTarget.id);
-    if (updated && updated !== detailTarget) {
+    if (updated && updated !== detailTarget && !detailIsFreshRef.current) {
       setDetailTarget(updated);
     }
   }, [myReservations, detailTarget]);
@@ -522,7 +571,7 @@ function MyReservationsContent() {
                                 <button
                                   type="button"
                                   className="btn btn-secondary btn-sm"
-                                  onClick={() => setDetailTarget(reservation)}
+                                  onClick={() => openDetail(reservation)}
                                 >
                                   <Eye size={14} aria-hidden="true" />
                                   <span>Détails</span>
@@ -600,7 +649,7 @@ function MyReservationsContent() {
                           <button
                             type="button"
                             className="btn btn-secondary btn-sm"
-                            onClick={() => setDetailTarget(reservation)}
+                            onClick={() => openDetail(reservation)}
                           >
                             <Eye size={14} aria-hidden="true" />
                             <span>Détails</span>
@@ -641,7 +690,7 @@ function MyReservationsContent() {
                 ? `${detailTarget.roomName} · Bâtiment ${detailTarget.roomBuilding}`
                 : undefined
             }
-            onClose={() => setDetailTarget(null)}
+            onClose={closeDetail}
           >
             {detailTarget ? (
               <>
@@ -700,7 +749,7 @@ function MyReservationsContent() {
                   <Link
                     href={`/rooms/${encodeURIComponent(detailTarget.roomId)}`}
                     className="btn btn-secondary"
-                    onClick={() => setDetailTarget(null)}
+                    onClick={() => closeDetail()}
                   >
                     Voir la salle
                   </Link>
@@ -712,7 +761,7 @@ function MyReservationsContent() {
                       className="btn btn-danger-outline"
                       onClick={() => {
                         const target = detailTarget;
-                        setDetailTarget(null);
+                        closeDetail();
                         setCancelTarget(target);
                       }}
                     >
@@ -722,7 +771,7 @@ function MyReservationsContent() {
                   <button
                     type="button"
                     className="btn btn-primary"
-                    onClick={() => setDetailTarget(null)}
+                    onClick={() => closeDetail()}
                   >
                     Fermer
                   </button>

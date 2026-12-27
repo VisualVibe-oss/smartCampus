@@ -278,6 +278,79 @@ describe("Administration réelle /admin — Salles, Réservations, Équipements 
     });
   });
 
+  it("supprime une salle depuis l'espace administrateur et actualise la liste", async () => {
+    const user = userEvent.setup();
+    const room: RoomResponse = {
+      id: ROOM_SCI,
+      code: "SCI-101",
+      name: "Salle Lavoisier",
+      building: "Sciences",
+      capacity: 40,
+      active: true,
+      equipmentIds: [],
+      equipments: [],
+    };
+    let currentRooms: RoomResponse[] = [room];
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/api/auth/login")) {
+        return jsonResponse({
+          token: "tok-admin-delete-room",
+          tokenType: "Bearer",
+          expiresAt: "2027-12-31T23:59:59Z",
+          user: ADMIN_USER,
+        });
+      }
+      if (url === "/api/admin/rooms" && method === "GET") {
+        return jsonResponse(currentRooms);
+      }
+      if (url === "/api/admin/reservations" && method === "GET") {
+        return jsonResponse([]);
+      }
+      if (url === "/api/admin/users" && method === "GET") {
+        return jsonResponse([ADMIN_USER]);
+      }
+      if (url === "/api/users" && method === "GET") {
+        return jsonResponse([ADMIN_USER]);
+      }
+      if (url === "/api/equipment" && method === "GET") {
+        return jsonResponse([]);
+      }
+      if (url === `/api/rooms/${ROOM_SCI}` && method === "DELETE") {
+        currentRooms = [];
+        return new Response(null, { status: 204 });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const client = await createLoggedInClient(fetchMock);
+    render(
+      <SmartCampusProvider
+        mode="api"
+        authClient={client}
+        initialApiUser={ADMIN_USER}
+        initialNow={new Date("2027-01-04T08:00:00Z")}
+      >
+        <AdminDashboardPage />
+      </SmartCampusProvider>
+    );
+
+    const roomRow = await screen.findByTestId("admin-room-row-SCI-101");
+    await user.click(within(roomRow).getByTestId("admin-delete-room-btn"));
+    await user.click(screen.getByTestId("admin-confirm-delete-room-btn"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("admin-feedback")).toHaveTextContent("a été supprimée");
+      expect(screen.queryByTestId("admin-room-row-SCI-101")).not.toBeInTheDocument();
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      `/api/rooms/${ROOM_SCI}`,
+      expect.objectContaining({ method: "DELETE" })
+    );
+  });
+
   it("gère les réservations admin (filtres [from, to), révocation préservant le titulaire, motif <= 1000) et les équipements (création, doublon 409, renommage, conflit suppression 409)", async () => {
     const user = userEvent.setup();
     const sentRevokeBodies: Record<string, unknown>[] = [];

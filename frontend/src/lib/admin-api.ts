@@ -1,5 +1,5 @@
 import { ApiBoundaryError } from "@/lib/api-boundary";
-import { computeDisplayStatus } from "@/lib/format";
+import { computeDisplayStatus, getRoleLabel } from "@/lib/format";
 import { buildAvailabilityStartAtIso, MAX_TEXT_FILTER_LENGTH, parseRoomDetail, UUID_PATTERN } from "@/lib/rooms-api";
 import type {
   AdminReservationResponse,
@@ -13,7 +13,9 @@ import type {
   RoomCreateRequest,
   RoomPatchRequest,
   RoomResponse,
+  UserCreateRequest,
   UserResponse,
+  UserUpdateRequest,
 } from "@/types/contracts";
 
 export const MAX_ROOM_CODE_LENGTH = 30;
@@ -21,6 +23,12 @@ export const MAX_ROOM_NAME_LENGTH = 120;
 export const MAX_ROOM_BUILDING_LENGTH = 120;
 export const MAX_REVOKE_REASON_LENGTH = 1000;
 export const MAX_EQUIPMENT_NAME_LENGTH = 255;
+export const MAX_USER_EMAIL_LENGTH = 255;
+export const MAX_USER_FULL_NAME_LENGTH = 150;
+export const MIN_USER_PASSWORD_LENGTH = 8;
+export const MAX_USER_PASSWORD_BYTES = 72;
+
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const VALID_ROLES = new Set<Role>(["STUDENT", "STAFF", "ADMIN"]);
 const VALID_RESERVATION_STATUSES = new Set<ReservationStatus>([
@@ -100,6 +108,41 @@ export interface AdminRoomFormErrors {
   capacity?: string;
   equipmentIds?: string;
 }
+
+export interface AdminUserFormInput {
+  email: string;
+  fullName: string;
+  role: Role | "";
+  password: string;
+  active: boolean;
+}
+
+export const EMPTY_ADMIN_USER_FORM: AdminUserFormInput = {
+  email: "",
+  fullName: "",
+  role: "",
+  password: "",
+  active: true,
+};
+
+export interface AdminUserFormErrors {
+  email?: string;
+  fullName?: string;
+  role?: string;
+  password?: string;
+}
+
+export interface AdminUserSearchFilters {
+  search: string;
+  role: "" | Role;
+  active: "ALL" | "ACTIVE" | "INACTIVE";
+}
+
+export const EMPTY_ADMIN_USER_FILTERS: AdminUserSearchFilters = {
+  search: "",
+  role: "",
+  active: "ALL",
+};
 
 function isObjectRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -319,6 +362,23 @@ export function buildRoomCreatePayload(input: AdminRoomFormInput): RoomCreateReq
     active: Boolean(input.active),
     equipmentIds: uniqueEquipmentIds,
   };
+}
+
+/**
+ * Construit le corps complet strict `RoomRequest.java` consommé par les routes
+ * historiques/dupliquées `POST /api/rooms` et `PUT /api/rooms/{id}`.
+ * Contrairement au PATCH partiel, tous les champs sont envoyés (y compris `equipmentIds: []`).
+ */
+export function buildRoomFullPayload(request: RoomCreateRequest): RoomCreateRequest {
+  const payload = buildRoomCreatePayload({
+    code: request.code,
+    name: request.name,
+    building: request.building,
+    capacity: String(request.capacity),
+    active: Boolean(request.active ?? true),
+    equipmentIds: [...request.equipmentIds],
+  });
+  return payload;
 }
 
 function areIdSetsEqual(a: readonly string[], b: readonly string[]): boolean {
@@ -554,27 +614,156 @@ export function parseEquipmentResponse(payload: unknown): EquipmentSummary {
   return { id, name };
 }
 
-export function parseAdminUserList(payload: unknown): UserResponse[] {
-  if (!Array.isArray(payload)) {
-    throw new ApiBoundaryError("Liste utilisateurs admin invalide.", 502, "SERVER_ERROR");
+export function validateAdminUserForm(
+  input: AdminUserFormInput,
+  mode: "create" | "edit"
+): AdminUserFormErrors {
+  const errors: AdminUserFormErrors = {};
+  const email = input.email.trim();
+  const fullName = input.fullName.trim();
+
+  if (!email) {
+    errors.email = "L'adresse e-mail est obligatoire.";
+  } else if (email.length > MAX_USER_EMAIL_LENGTH) {
+    errors.email = `L'adresse e-mail ne doit pas dépasser ${MAX_USER_EMAIL_LENGTH} caractères.`;
+  } else if (!EMAIL_PATTERN.test(email)) {
+    errors.email = "Saisis une adresse e-mail valide (ex. prenom.nom@universite.ma).";
   }
-  return payload.map((item) => {
-    if (!isObjectRecord(item)) {
-      throw new ApiBoundaryError("Utilisateur invalide dans la liste admin.", 502, "SERVER_ERROR");
+
+  if (!fullName) {
+    errors.fullName = "Le nom complet est obligatoire.";
+  } else if (fullName.length > MAX_USER_FULL_NAME_LENGTH) {
+    errors.fullName = `Le nom complet ne doit pas dépasser ${MAX_USER_FULL_NAME_LENGTH} caractères.`;
+  }
+
+  if (!input.role || !VALID_ROLES.has(input.role)) {
+    errors.role = "Sélectionne un rôle valide.";
+  }
+
+  // En création le mot de passe est obligatoire ; en modification il est optionnel
+  // (laissé vide = conserved). Contrairement aux autres champs, il n'est jamais trimmé.
+  const passwordProvided = input.password.length > 0;
+  if (mode === "create" && !passwordProvided) {
+    errors.password = "Le mot de passe est obligatoire.";
+  } else if (passwordProvided) {
+    if (input.password.trim().length === 0) {
+      errors.password = "Le mot de passe ne peut pas être composé uniquement d'espaces.";
+    } else if (input.password.length < MIN_USER_PASSWORD_LENGTH) {
+      errors.password = `Le mot de passe doit contenir au moins ${MIN_USER_PASSWORD_LENGTH} caractères.`;
+    } else if (new TextEncoder().encode(input.password).length > MAX_USER_PASSWORD_BYTES) {
+      errors.password = `Le mot de passe ne doit pas dépasser ${MAX_USER_PASSWORD_BYTES} octets UTF-8 (limite BCrypt).`;
     }
-    const { id, email, fullName, role, active, createdAt } = item;
-    if (
-      typeof id !== "string" ||
-      !id.trim() ||
-      typeof email !== "string" ||
-      typeof fullName !== "string" ||
-      typeof role !== "string" ||
-      !VALID_ROLES.has(role as Role) ||
-      typeof active !== "boolean" ||
-      typeof createdAt !== "string"
-    ) {
-      throw new ApiBoundaryError("Contrat UserResponse admin inattendu.", 502, "SERVER_ERROR");
-    }
-    return { id, email, fullName, role: role as Role, active, createdAt };
-  });
+  }
+
+  return errors;
+}
+
+export function hasAdminUserFormErrors(errors: AdminUserFormErrors): boolean {
+  return Boolean(errors.email || errors.fullName || errors.role || errors.password);
+}
+
+/**
+ * Construit le corps strict de `POST /api/users` (`UserCreateRequest.java`).
+ */
+export function buildUserCreatePayload(input: AdminUserFormInput): UserCreateRequest {
+  const errors = validateAdminUserForm(input, "create");
+  if (hasAdminUserFormErrors(errors)) {
+    throw new ApiBoundaryError(
+      Object.values(errors).find(Boolean) ?? "Données utilisateur invalides.",
+      400,
+      "BAD_REQUEST"
+    );
+  }
+  return {
+    email: input.email.trim(),
+    password: input.password,
+    fullName: input.fullName.trim(),
+    role: input.role as Role,
+    active: Boolean(input.active),
+  };
+}
+
+/**
+ * Construit le corps strict de `PUT /api/users/{id}` (`UserUpdateRequest.java`).
+ * Le mot de passe est omis lorsqu'il est laissé vide : le serveur conserve alors le hash existant.
+ */
+export function buildUserUpdatePayload(input: AdminUserFormInput): UserUpdateRequest {
+  const errors = validateAdminUserForm(input, "edit");
+  if (hasAdminUserFormErrors(errors)) {
+    throw new ApiBoundaryError(
+      Object.values(errors).find(Boolean) ?? "Données utilisateur invalides.",
+      400,
+      "BAD_REQUEST"
+    );
+  }
+  return {
+    email: input.email.trim(),
+    fullName: input.fullName.trim(),
+    role: input.role as Role,
+    active: Boolean(input.active),
+    ...(input.password.length > 0 ? { password: input.password } : {}),
+  };
+}
+
+export function parseUserResponse(payload: unknown): UserResponse {
+  if (!isObjectRecord(payload)) {
+    throw new ApiBoundaryError("Réponse utilisateur invalide reçue du serveur.", 502, "SERVER_ERROR");
+  }
+  const { id, email, fullName, role, active, createdAt } = payload;
+  if (
+    typeof id !== "string" ||
+    !id.trim() ||
+    typeof email !== "string" ||
+    !email.trim() ||
+    typeof fullName !== "string" ||
+    !fullName.trim() ||
+    typeof role !== "string" ||
+    !VALID_ROLES.has(role as Role) ||
+    typeof active !== "boolean" ||
+    typeof createdAt !== "string" ||
+    Number.isNaN(Date.parse(createdAt))
+  ) {
+    throw new ApiBoundaryError("Contrat UserResponse inattendu reçu du serveur.", 502, "SERVER_ERROR");
+  }
+  return { id, email, fullName, role: role as Role, active, createdAt };
+}
+
+export function parseUserList(payload: unknown): UserResponse[] {
+  if (!Array.isArray(payload)) {
+    throw new ApiBoundaryError("Liste utilisateurs invalide.", 502, "SERVER_ERROR");
+  }
+  return payload.map(parseUserResponse);
+}
+
+export function parseAdminUserList(payload: unknown): UserResponse[] {
+  return parseUserList(payload);
+}
+
+export function filterAdminUsers(
+  users: readonly UserResponse[],
+  filters: AdminUserSearchFilters
+): UserResponse[] {
+  const q = filters.search.trim().toLowerCase();
+  return users
+    .filter((user) => {
+      if (filters.role && user.role !== filters.role) {
+        return false;
+      }
+      if (filters.active === "ACTIVE" && !user.active) {
+        return false;
+      }
+      if (filters.active === "INACTIVE" && user.active) {
+        return false;
+      }
+      if (
+        q &&
+        !user.fullName.toLowerCase().includes(q) &&
+        !user.email.toLowerCase().includes(q) &&
+        !getRoleLabel(user.role).toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    })
+    .sort((a, b) => a.fullName.localeCompare(b.fullName, "fr", { sensitivity: "base" }));
 }

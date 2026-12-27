@@ -1,14 +1,20 @@
 import {
   buildAdminReservationsQueryParams,
   buildAdminRoomsQueryParams,
+  buildRoomFullPayload,
   buildEquipmentPayload,
   buildRevokePayload,
+  buildUserCreatePayload,
+  buildUserUpdatePayload,
   parseAdminReservationList,
   parseAdminRoomList,
   parseAdminUserList,
   parseEquipmentResponse,
+  parseUserList,
+  parseUserResponse,
   type AdminReservationSearchFilters,
   type AdminRoomSearchFilters,
+  type AdminUserFormInput,
 } from "@/lib/admin-api";
 import {
   ApiBoundaryError,
@@ -38,16 +44,14 @@ import type {
   ReservationCreateRequest,
   ReservationResponse,
   ReservationRevokeRequest,
-  Role,
   RoomAvailabilityResponse,
   RoomCatalogueResponse,
   RoomCreateRequest,
   RoomPatchRequest,
   RoomResponse,
+  RoomUpdateRequest,
   UserResponse,
 } from "@/types/contracts";
-
-const VALID_ROLES = new Set<Role>(["STUDENT", "STAFF", "ADMIN"]);
 
 const GENERIC_INVALID_CREDENTIALS_MSG = "Adresse e-mail ou mot de passe incorrect.";
 const GENERIC_NETWORK_ERROR_MSG =
@@ -79,43 +83,6 @@ function isAbortError(error: unknown): boolean {
     (error instanceof DOMException && error.name === "AbortError") ||
     (error instanceof Error && error.name === "AbortError")
   );
-}
-
-function parseUserResponse(payload: unknown): UserResponse {
-  if (!isObjectRecord(payload)) {
-    throw new ApiBoundaryError(
-      "Réponse utilisateur invalide reçue du serveur.",
-      502,
-      "SERVER_ERROR"
-    );
-  }
-  const { id, email, fullName, role, active, createdAt } = payload;
-  if (
-    typeof id !== "string" ||
-    !id.trim() ||
-    typeof email !== "string" ||
-    !email.trim() ||
-    typeof fullName !== "string" ||
-    !fullName.trim() ||
-    typeof role !== "string" ||
-    !VALID_ROLES.has(role as Role) ||
-    typeof active !== "boolean" ||
-    typeof createdAt !== "string"
-  ) {
-    throw new ApiBoundaryError(
-      "Contrat UserResponse inattendu reçu du serveur.",
-      502,
-      "SERVER_ERROR"
-    );
-  }
-  return {
-    id,
-    email,
-    fullName,
-    role: role as Role,
-    active,
-    createdAt,
-  };
 }
 
 function parseLoginResponse(payload: unknown): LoginResponse {
@@ -567,6 +534,17 @@ export class SmartCampusAuthClient {
     return parseEquipmentList(await response.json());
   }
 
+  async fetchEquipmentById(id: string, signal?: AbortSignal): Promise<EquipmentSummary> {
+    const response = await this.authenticatedRequest(
+      `/api/equipment/${encodeURIComponent(id)}`,
+      { method: "GET", signal }
+    );
+    if (!response.ok) {
+      await this.throwMappedError(response, "Impossible de charger cet équipement.");
+    }
+    return parseEquipmentResponse(await response.json());
+  }
+
   async fetchRoomDetail(id: string, signal?: AbortSignal): Promise<RoomResponse> {
     const response = await this.authenticatedRequest(`/api/rooms/${encodeURIComponent(id)}`, {
       method: "GET",
@@ -594,6 +572,22 @@ export class SmartCampusAuthClient {
     return parseRoomAvailability(await response.json());
   }
 
+  /**
+   * Route historique `GET /api/reservations` : toutes les réservations pour ADMIN,
+   * uniquement les siennes pour STUDENT/STAFF. Préférer `/api/admin/reservations`
+   * (DTO enrichi) pour l'administration et `/api/reservations/me` pour l'espace personnel.
+   */
+  async fetchAllReservations(signal?: AbortSignal): Promise<ReservationResponse[]> {
+    const response = await this.authenticatedRequest("/api/reservations", {
+      method: "GET",
+      signal,
+    });
+    if (!response.ok) {
+      await this.throwMappedError(response, "Impossible de charger les réservations.");
+    }
+    return parseReservationList(await response.json());
+  }
+
   async fetchMyReservations(signal?: AbortSignal): Promise<ReservationResponse[]> {
     const response = await this.authenticatedRequest("/api/reservations/me", {
       method: "GET",
@@ -603,6 +597,17 @@ export class SmartCampusAuthClient {
       await this.throwMappedError(response, "Impossible de charger tes réservations.");
     }
     return parseReservationList(await response.json());
+  }
+
+  async fetchReservationById(id: string, signal?: AbortSignal): Promise<ReservationResponse> {
+    const response = await this.authenticatedRequest(
+      `/api/reservations/${encodeURIComponent(id)}`,
+      { method: "GET", signal }
+    );
+    if (!response.ok) {
+      await this.throwMappedError(response, "Impossible de charger cette réservation.");
+    }
+    return parseReservationResponse(await response.json());
   }
 
   async createReservation(
@@ -702,6 +707,56 @@ export class SmartCampusAuthClient {
     return parseRoomDetail(await response.json());
   }
 
+  /**
+   * Route historique/dupliquée `POST /api/rooms` (ADMIN), conservée pour
+   * rétro-compatibilité avec `POST /api/admin/rooms`. Corps complet `RoomRequest`.
+   */
+  async createRoom(request: RoomCreateRequest, signal?: AbortSignal): Promise<RoomResponse> {
+    const strictPayload = buildRoomFullPayload(request);
+    const response = await this.authenticatedRequest("/api/rooms", {
+      method: "POST",
+      body: JSON.stringify(strictPayload),
+      signal,
+    });
+    if (!response.ok) {
+      await this.throwMappedError(response, "Impossible de créer cette salle.");
+    }
+    return parseRoomDetail(await response.json());
+  }
+
+  /**
+   * Route historique/dupliquée `PUT /api/rooms/{id}` (ADMIN), conservée pour
+   * rétro-compatibilité. Remplace intégralement la salle (corps complet `RoomRequest`) :
+   * contrairement au `PATCH /api/admin/rooms/{id}`, tous les champs doivent être fournis.
+   */
+  async updateRoom(
+    id: string,
+    request: RoomUpdateRequest,
+    signal?: AbortSignal
+  ): Promise<RoomResponse> {
+    const strictPayload = buildRoomFullPayload(request);
+    const response = await this.authenticatedRequest(`/api/rooms/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify(strictPayload),
+      signal,
+    });
+    if (!response.ok) {
+      await this.throwMappedError(response, "Impossible de modifier cette salle.");
+    }
+    return parseRoomDetail(await response.json());
+  }
+
+  /** Suppression définitive d'une salle (`DELETE /api/rooms/{id}`, ADMIN uniquement). */
+  async deleteRoom(id: string, signal?: AbortSignal): Promise<void> {
+    const response = await this.authenticatedRequest(`/api/rooms/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+      signal,
+    });
+    if (!response.ok) {
+      await this.throwMappedError(response, "Impossible de supprimer cette salle.");
+    }
+  }
+
   async fetchAdminReservations(
     filters?: Partial<AdminReservationSearchFilters>,
     signal?: AbortSignal
@@ -747,6 +802,65 @@ export class SmartCampusAuthClient {
       await this.throwMappedError(response, "Impossible de charger la liste des titulaires.");
     }
     return parseAdminUserList(await response.json());
+  }
+
+  async fetchUsers(signal?: AbortSignal): Promise<UserResponse[]> {
+    const response = await this.authenticatedRequest("/api/users", { method: "GET", signal });
+    if (!response.ok) {
+      await this.throwMappedError(response, "Impossible de charger les utilisateurs.");
+    }
+    return parseUserList(await response.json());
+  }
+
+  async fetchUserById(id: string, signal?: AbortSignal): Promise<UserResponse> {
+    const response = await this.authenticatedRequest(`/api/users/${encodeURIComponent(id)}`, {
+      method: "GET",
+      signal,
+    });
+    if (!response.ok) {
+      await this.throwMappedError(response, "Impossible de charger cet utilisateur.");
+    }
+    return parseUserResponse(await response.json());
+  }
+
+  async createUser(input: AdminUserFormInput, signal?: AbortSignal): Promise<UserResponse> {
+    const strictPayload = buildUserCreatePayload(input);
+    const response = await this.authenticatedRequest("/api/users", {
+      method: "POST",
+      body: JSON.stringify(strictPayload),
+      signal,
+    });
+    if (!response.ok) {
+      await this.throwMappedError(response, "Impossible de créer cet utilisateur.");
+    }
+    return parseUserResponse(await response.json());
+  }
+
+  async updateUser(
+    id: string,
+    input: AdminUserFormInput,
+    signal?: AbortSignal
+  ): Promise<UserResponse> {
+    const strictPayload = buildUserUpdatePayload(input);
+    const response = await this.authenticatedRequest(`/api/users/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify(strictPayload),
+      signal,
+    });
+    if (!response.ok) {
+      await this.throwMappedError(response, "Impossible de modifier cet utilisateur.");
+    }
+    return parseUserResponse(await response.json());
+  }
+
+  async deleteUser(id: string, signal?: AbortSignal): Promise<void> {
+    const response = await this.authenticatedRequest(`/api/users/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+      signal,
+    });
+    if (!response.ok) {
+      await this.throwMappedError(response, "Impossible de supprimer cet utilisateur.");
+    }
   }
 
   async createEquipment(name: string, signal?: AbortSignal): Promise<EquipmentSummary> {

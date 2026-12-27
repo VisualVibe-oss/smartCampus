@@ -586,6 +586,68 @@ describe("Mes réservations (/reservations) & annulation en mode API (SC-35 / SC
     });
   });
 
+  it("charge les détails frais d'une réservation et ferme la modale sans erreur", async () => {
+    const user = userEvent.setup();
+    mockPathname = "/reservations";
+    const reservation = makeReservation({
+      id: "res-detail-fresh",
+      roomCode: "SCI-101",
+      roomName: "Salle Lavoisier",
+      startAt: "2027-06-08T08:00:00Z",
+      endAt: "2027-06-15T08:00:00Z",
+    });
+    const freshReservation = {
+      ...reservation,
+      status: "REVOKED" as const,
+      displayStatus: "REVOKED" as const,
+      revokedAt: "2027-01-05T08:00:00Z",
+      revocationReason: "Mise à jour serveur",
+    };
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/api/auth/login")) {
+        return jsonResponse({
+          token: "tok-detail-fresh",
+          tokenType: "Bearer",
+          expiresAt: "2027-12-31T23:59:59Z",
+          user: STUDENT_A,
+        });
+      }
+      if (url === "/api/reservations/me" && (init?.method ?? "GET") === "GET") {
+        return jsonResponse([reservation]);
+      }
+      if (url === `/api/reservations/${reservation.id}`) {
+        return jsonResponse(freshReservation);
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const client = await createLoggedInClient(fetchMock);
+    render(
+      <SmartCampusProvider
+        mode="api"
+        authClient={client}
+        initialApiUser={STUDENT_A}
+        initialNow={new Date("2027-01-04T08:00:00Z")}
+      >
+        <MyReservationsPage />
+      </SmartCampusProvider>
+    );
+
+    const row = await screen.findByTestId("my-res-row-res-detail-fresh");
+    await user.click(within(row).getByRole("button", { name: "Détails" }));
+
+    await screen.findByRole("dialog");
+    expect(await screen.findByText("Mise à jour serveur")).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledWith(
+      `/api/reservations/${reservation.id}`,
+      expect.objectContaining({ method: "GET" })
+    );
+
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Fermer" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  });
+
   it("gère une erreur réseau avec reprise puis une expiration de session 401", async () => {
     const user = userEvent.setup();
     mockPathname = "/reservations";

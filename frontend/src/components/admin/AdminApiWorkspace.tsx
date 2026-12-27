@@ -18,28 +18,42 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Trash2,
+  Users,
   Wrench,
 } from "lucide-react";
 import { ModalDialog } from "@/components/ModalDialog";
 import { EmptyState, ErrorState } from "@/components/StateView";
-import { ReservationStatusBadge, RoomActiveBadge } from "@/components/StatusBadge";
+import {
+  ReservationStatusBadge,
+  RoomActiveBadge,
+  UserActiveBadge,
+} from "@/components/StatusBadge";
 import { useSmartCampus } from "@/context/SmartCampusContext";
 import {
   buildRoomCreatePayload,
   buildRoomPatchPayload,
   EMPTY_ADMIN_RESERVATION_FILTERS,
   EMPTY_ADMIN_ROOM_FILTERS,
+  EMPTY_ADMIN_USER_FILTERS,
+  EMPTY_ADMIN_USER_FORM,
+  filterAdminUsers,
   hasAdminReservationFilterErrors,
   hasAdminRoomFormErrors,
+  hasAdminUserFormErrors,
   MAX_EQUIPMENT_NAME_LENGTH,
   MAX_REVOKE_REASON_LENGTH,
   MAX_ROOM_BUILDING_LENGTH,
   MAX_ROOM_CODE_LENGTH,
   MAX_ROOM_NAME_LENGTH,
+  MAX_USER_EMAIL_LENGTH,
+  MAX_USER_FULL_NAME_LENGTH,
+  MAX_USER_PASSWORD_BYTES,
   mergeRevokedReservationIntoAdminList,
+  MIN_USER_PASSWORD_LENGTH,
   validateAdminReservationSearchFilters,
   validateAdminRoomForm,
   validateAdminRoomSearchFilters,
+  validateAdminUserForm,
   validateEquipmentName,
   validateRevokeReason,
   type AdminReservationFilterErrors,
@@ -48,6 +62,9 @@ import {
   type AdminRoomFormErrors,
   type AdminRoomFormInput,
   type AdminRoomSearchFilters,
+  type AdminUserFormErrors,
+  type AdminUserFormInput,
+  type AdminUserSearchFilters,
 } from "@/lib/admin-api";
 import { ApiBoundaryError, type AdminAccessCheckResult } from "@/lib/api-boundary";
 import {
@@ -55,6 +72,7 @@ import {
   formatDateTime,
   formatShortDate,
   formatTime,
+  getRoleLabel,
   resolveReservationEndAt,
 } from "@/lib/format";
 import { resolveEffectiveDisplayStatus } from "@/lib/reservations-api";
@@ -64,13 +82,14 @@ import type {
   EquipmentSummary,
   ReservationDisplayStatus,
   ReservationStatus,
+  Role,
   RoomResponse,
   UserResponse,
 } from "@/types/contracts";
 
-type ApiAdminTab = "rooms" | "reservations" | "equipments";
+type ApiAdminTab = "rooms" | "reservations" | "equipments" | "users";
 
-const TAB_ORDER: readonly ApiAdminTab[] = ["rooms", "reservations", "equipments"];
+const TAB_ORDER: readonly ApiAdminTab[] = ["rooms", "reservations", "equipments", "users"];
 
 function isAbortError(error: unknown): boolean {
   return (
@@ -88,6 +107,8 @@ const EMPTY_ROOM_FORM: AdminRoomFormInput = {
   equipmentIds: [],
 };
 
+const ROLE_OPTIONS: readonly Role[] = ["STUDENT", "STAFF", "ADMIN"];
+
 interface AdminApiWorkspaceProps {
   guardResult: AdminAccessCheckResult;
 }
@@ -99,12 +120,19 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
     now,
     equipments,
     fetchApiEquipments,
+    fetchApiEquipmentById,
     fetchApiAdminRooms,
     createApiAdminRoom,
     patchApiAdminRoom,
+    deleteApiRoom,
     fetchApiAdminReservations,
     revokeApiAdminReservation,
     fetchApiAdminUsers,
+    fetchApiUsers,
+    fetchApiUserById,
+    createApiUser,
+    updateApiUser,
+    deleteApiUser,
     createApiEquipment,
     updateApiEquipment,
     deleteApiEquipment,
@@ -121,6 +149,7 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(false);
   const [mobileRoomFiltersOpen, setMobileRoomFiltersOpen] = useState<boolean>(false);
   const [mobileResFiltersOpen, setMobileResFiltersOpen] = useState<boolean>(false);
+  const [mobileUserFiltersOpen, setMobileUserFiltersOpen] = useState<boolean>(false);
   const [advancedResFiltersOpen, setAdvancedResFiltersOpen] = useState<boolean>(false);
 
   useEffect(() => {
@@ -138,6 +167,7 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
     rooms: null,
     reservations: null,
     equipments: null,
+    users: null,
   });
 
   const selectTab = useCallback((nextTab: ApiAdminTab) => {
@@ -163,6 +193,9 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
   const [roomSaving, setRoomSaving] = useState(false);
   const [toggleRoomTarget, setToggleRoomTarget] = useState<RoomResponse | null>(null);
   const [toggleRoomSubmitting, setToggleRoomSubmitting] = useState(false);
+  const [deleteRoomTarget, setDeleteRoomTarget] = useState<RoomResponse | null>(null);
+  const [deleteRoomError, setDeleteRoomError] = useState<string | null>(null);
+  const [deleteRoomSubmitting, setDeleteRoomSubmitting] = useState(false);
 
   // ===== État Réservations =====
   const [resFilters, setResFilters] = useState<AdminReservationSearchFilters>(
@@ -195,9 +228,29 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
   const [eqNameError, setEqNameError] = useState<string | null>(null);
   const [eqServerError, setEqServerError] = useState<string | null>(null);
   const [eqSaving, setEqSaving] = useState(false);
+  const eqDetailAbortRef = useRef<AbortController | null>(null);
+  const eqFormDirtyRef = useRef(false);
   const [eqDeleteTarget, setEqDeleteTarget] = useState<EquipmentSummary | null>(null);
   const [eqDeleteError, setEqDeleteError] = useState<string | null>(null);
   const [eqDeleting, setEqDeleting] = useState(false);
+
+  // ===== État Utilisateurs =====
+  const [userFilters, setUserFilters] = useState<AdminUserSearchFilters>(EMPTY_ADMIN_USER_FILTERS);
+  const [users, setUsers] = useState<UserResponse[]>([]);
+  const [usersLoaded, setUsersLoaded] = useState(false);
+  const [usersLoading, setUsersLoading] = useState(true);
+  const [usersError, setUsersError] = useState<string | null>(null);
+
+  // Modales Utilisateurs
+  const [userModalMode, setUserModalMode] = useState<"create" | "edit" | null>(null);
+  const [editUserTarget, setEditUserTarget] = useState<UserResponse | null>(null);
+  const [userForm, setUserForm] = useState<AdminUserFormInput>(EMPTY_ADMIN_USER_FORM);
+  const [userFormErrors, setUserFormErrors] = useState<AdminUserFormErrors>({});
+  const [userFormServerError, setUserFormServerError] = useState<string | null>(null);
+  const [userSaving, setUserSaving] = useState(false);
+  const [userDeleteTarget, setUserDeleteTarget] = useState<UserResponse | null>(null);
+  const [userDeleteError, setUserDeleteError] = useState<string | null>(null);
+  const [userDeleting, setUserDeleting] = useState(false);
 
   // Refs de concurrence & anti-double soumission
   const roomsSeqRef = useRef(0);
@@ -208,13 +261,20 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
   const reservationsAbortRef = useRef<AbortController | null>(null);
   const equipmentsSeqRef = useRef(0);
   const equipmentsAbortRef = useRef<AbortController | null>(null);
+  const holderUsersAbortRef = useRef<AbortController | null>(null);
+  const usersSeqRef = useRef(0);
   const usersAbortRef = useRef<AbortController | null>(null);
+  const userDetailAbortRef = useRef<AbortController | null>(null);
+  const userFormDirtyRef = useRef(false);
 
   const roomSaveInFlightRef = useRef(false);
   const toggleRoomInFlightRef = useRef(false);
+  const deleteRoomInFlightRef = useRef(false);
   const revokeInFlightRef = useRef(false);
   const eqSaveInFlightRef = useRef(false);
   const eqDeleteInFlightRef = useRef(false);
+  const userSaveInFlightRef = useRef(false);
+  const userDeleteInFlightRef = useRef(false);
   const equipmentsSyncedRef = useRef(false);
 
   const roomFiltersRef = useRef(roomFilters);
@@ -243,6 +303,14 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
   const formBuildingId = useId();
   const formCapacityId = useId();
   const formActiveId = useId();
+  const userSearchId = useId();
+  const userRoleFilterId = useId();
+  const userActiveFilterId = useId();
+  const formUserEmailId = useId();
+  const formUserFullNameId = useId();
+  const formUserRoleId = useId();
+  const formUserPasswordId = useId();
+  const formUserActiveId = useId();
 
   const loadAllRoomsReference = useCallback(async () => {
     allRoomsAbortRef.current?.abort();
@@ -440,6 +508,66 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
     [fetchApiEquipments]
   );
 
+  const refreshHolderUsers = useCallback(async () => {
+    holderUsersAbortRef.current?.abort();
+    const controller = new AbortController();
+    holderUsersAbortRef.current = controller;
+    try {
+      const list = await fetchApiAdminUsers(controller.signal);
+      if (!controller.signal.aborted) {
+        setAdminUsers(list);
+      }
+    } catch {
+      // Non bloquant : le sélecteur titulaire reste alimenté par les réservations chargées
+    }
+  }, [fetchApiAdminUsers]);
+
+  const loadUsers = useCallback(
+    async (options: { silentOnError?: boolean } = {}) => {
+      const silent = options.silentOnError === true;
+      usersAbortRef.current?.abort();
+      const controller = new AbortController();
+      usersAbortRef.current = controller;
+      const mySeq = ++usersSeqRef.current;
+
+      if (!silent) {
+        setUsersLoading(true);
+        setUsersError(null);
+      }
+
+      try {
+        const list = await fetchApiUsers(controller.signal);
+        if (usersSeqRef.current !== mySeq) {
+          return;
+        }
+        usersAbortRef.current = null;
+        setUsers(list);
+        setUsersLoaded(true);
+        setUsersError(null);
+      } catch (error) {
+        if (isAbortError(error) || usersSeqRef.current !== mySeq) {
+          return;
+        }
+        usersAbortRef.current = null;
+        if (error instanceof ApiBoundaryError && (error.status === 401 || error.code === "SESSION_EXPIRED")) {
+          return;
+        }
+        if (!silent) {
+          setUsersError(
+            error instanceof ApiBoundaryError
+              ? error.message
+              : "Impossible de charger les utilisateurs."
+          );
+        }
+      } finally {
+        if (usersSeqRef.current === mySeq) {
+          setUsersLoading(false);
+        }
+      }
+    },
+    [fetchApiUsers]
+  );
+
   // Chargement initial + purge complète lors d'un changement de compte ou démontage
   useEffect(() => {
     if (!currentUser) {
@@ -449,40 +577,44 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
     void loadRooms(EMPTY_ADMIN_ROOM_FILTERS);
     void loadReservations(EMPTY_ADMIN_RESERVATION_FILTERS);
     void loadEquipments();
-
-    usersAbortRef.current?.abort();
-    const usersCtrl = new AbortController();
-    usersAbortRef.current = usersCtrl;
-    void fetchApiAdminUsers(usersCtrl.signal)
-      .then((list) => {
-        if (!usersCtrl.signal.aborted) {
-          setAdminUsers(list);
-        }
-      })
-      .catch(() => {
-        // Non bloquant : le sélecteur titulaire reste alimenté par les réservations chargées
-      });
+    void loadUsers();
+    void refreshHolderUsers();
 
     return () => {
       roomsSeqRef.current += 1;
       allRoomsSeqRef.current += 1;
       reservationsSeqRef.current += 1;
       equipmentsSeqRef.current += 1;
+      usersSeqRef.current += 1;
       roomsAbortRef.current?.abort();
       allRoomsAbortRef.current?.abort();
       reservationsAbortRef.current?.abort();
       equipmentsAbortRef.current?.abort();
+      holderUsersAbortRef.current?.abort();
+      eqDetailAbortRef.current?.abort();
       usersAbortRef.current?.abort();
+      userDetailAbortRef.current?.abort();
       setRooms([]);
       setAllRooms([]);
+      setDeleteRoomTarget(null);
       setReservations([]);
       setAdminUsers([]);
+      setUsers([]);
       setRoomsLoaded(false);
       setReservationsLoaded(false);
       equipmentsSyncedRef.current = false;
       setEquipmentsLoaded(false);
+      setUsersLoaded(false);
     };
-  }, [currentUser?.id, currentUser, loadRooms, loadReservations, loadEquipments, fetchApiAdminUsers]);
+  }, [
+    currentUser?.id,
+    currentUser,
+    loadRooms,
+    loadReservations,
+    loadEquipments,
+    loadUsers,
+    refreshHolderUsers,
+  ]);
 
   // Liste consolidée des titulaires pour le filtre userId (GET /api/admin/users + réservations chargées)
   const holderOptions = useMemo(() => {
@@ -513,6 +645,14 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
     }
     return sortedEquipments.filter((eq) => eq.name.toLowerCase().includes(q));
   }, [sortedEquipments, equipmentSearch]);
+
+  const filteredUsers = useMemo(() => filterAdminUsers(users, userFilters), [users, userFilters]);
+
+  const activeUserFilterCount =
+    (userFilters.search.trim() ? 1 : 0) +
+    (userFilters.role ? 1 : 0) +
+    (userFilters.active !== "ALL" ? 1 : 0);
+  const hasUserFiltersActive = activeUserFilterCount > 0;
 
   const activeRoomFilterCount =
     (roomFilters.active !== "ALL" ? 1 : 0) +
@@ -708,6 +848,48 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
     }
   };
 
+  const handleConfirmDeleteRoom = async () => {
+    if (!deleteRoomTarget || deleteRoomInFlightRef.current || deleteRoomSubmitting) {
+      return;
+    }
+    const target = deleteRoomTarget;
+    deleteRoomInFlightRef.current = true;
+    setDeleteRoomSubmitting(true);
+    setDeleteRoomError(null);
+
+    try {
+      await deleteApiRoom(target.id);
+      setDeleteRoomTarget(null);
+      setFeedback({
+        tab: "rooms",
+        type: "success",
+        text: `La salle ${target.code} (${target.name}) a été supprimée.`,
+      });
+      void loadRooms(roomFiltersRef.current, { silentOnError: true });
+      void loadAllRoomsReference();
+      void loadReservations(resFiltersRef.current, { silentOnError: true });
+    } catch (error) {
+      if (
+        error instanceof ApiBoundaryError &&
+        (error.status === 401 || error.code === "SESSION_EXPIRED")
+      ) {
+        return;
+      }
+      if (error instanceof ApiBoundaryError && error.status === 409) {
+        // Salle encore référencée par une réservation : resynchronise la liste des réservations
+        void loadReservations(resFiltersRef.current, { silentOnError: true });
+      }
+      setDeleteRoomError(
+        error instanceof ApiBoundaryError
+          ? error.message
+          : "Impossible de supprimer cette salle."
+      );
+    } finally {
+      deleteRoomInFlightRef.current = false;
+      setDeleteRoomSubmitting(false);
+    }
+  };
+
   // ===== Handlers Onglet Réservations =====
   const handleSubmitResFilters = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -774,6 +956,8 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
 
   // ===== Handlers Onglet Équipements =====
   const openCreateEquipmentModal = () => {
+    eqDetailAbortRef.current?.abort();
+    eqFormDirtyRef.current = false;
     setEqEditTarget(null);
     setEqNameInput("");
     setEqNameError(null);
@@ -782,11 +966,28 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
   };
 
   const openRenameEquipmentModal = (eq: EquipmentSummary) => {
+    eqDetailAbortRef.current?.abort();
+    const controller = new AbortController();
+    eqDetailAbortRef.current = controller;
+    eqFormDirtyRef.current = false;
     setEqEditTarget(eq);
     setEqNameInput(eq.name);
     setEqNameError(null);
     setEqServerError(null);
     setEqModalMode("rename");
+
+    // Rafraîchit la fiche avant renommage pour éviter d'écraser une modification concurrente
+    void fetchApiEquipmentById(eq.id, controller.signal)
+      .then((fresh) => {
+        if (controller.signal.aborted || eqFormDirtyRef.current) {
+          return;
+        }
+        setEqEditTarget(fresh);
+        setEqNameInput(fresh.name);
+      })
+      .catch(() => {
+        // Non bloquant : les données de la liste restent utilisables pour le renommage
+      });
   };
 
   const handleSubmitEquipmentModal = async (event: React.FormEvent<HTMLFormElement>) => {
@@ -880,6 +1081,169 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
     }
   };
 
+  // ===== Handlers Onglet Utilisateurs =====
+  const refreshUserRelatedData = useCallback(() => {
+    void loadUsers({ silentOnError: true });
+    void refreshHolderUsers();
+    void loadReservations(resFiltersRef.current, { silentOnError: true });
+  }, [loadUsers, refreshHolderUsers, loadReservations]);
+
+  const openCreateUserModal = () => {
+    setEditUserTarget(null);
+    setUserForm(EMPTY_ADMIN_USER_FORM);
+    setUserFormErrors({});
+    setUserFormServerError(null);
+    userFormDirtyRef.current = false;
+    setUserModalMode("create");
+  };
+
+  const openEditUserModal = (user: UserResponse) => {
+    userDetailAbortRef.current?.abort();
+    const controller = new AbortController();
+    userDetailAbortRef.current = controller;
+    userFormDirtyRef.current = false;
+    setEditUserTarget(user);
+    setUserForm({
+      email: user.email,
+      fullName: user.fullName,
+      role: user.role,
+      password: "",
+      active: user.active,
+    });
+    setUserFormErrors({});
+    setUserFormServerError(null);
+    setUserModalMode("edit");
+
+    // Rafraîchit la fiche avant édition pour éviter d'écraser des changements concurrents
+    void fetchApiUserById(user.id, controller.signal)
+      .then((fresh) => {
+        if (controller.signal.aborted || userFormDirtyRef.current) {
+          return;
+        }
+        setEditUserTarget(fresh);
+        setUserForm({
+          email: fresh.email,
+          fullName: fresh.fullName,
+          role: fresh.role,
+          password: "",
+          active: fresh.active,
+        });
+      })
+      .catch(() => {
+        // Non bloquant : les données de la liste restent utilisables pour la modification
+      });
+  };
+
+  const updateUserFormField = <K extends keyof AdminUserFormInput>(
+    field: K,
+    value: AdminUserFormInput[K]
+  ) => {
+    userFormDirtyRef.current = true;
+    setUserForm((prev) => ({ ...prev, [field]: value }));
+    setUserFormErrors((prev) => ({ ...prev, [field]: undefined }));
+    setUserFormServerError(null);
+  };
+
+  const handleSubmitUserModal = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (userSaveInFlightRef.current || userSaving) {
+      return;
+    }
+
+    const mode = userModalMode;
+    const errors = validateAdminUserForm(userForm, mode ?? "edit");
+    setUserFormErrors(errors);
+    setUserFormServerError(null);
+    if (hasAdminUserFormErrors(errors)) {
+      return;
+    }
+
+    userSaveInFlightRef.current = true;
+    setUserSaving(true);
+    try {
+      if (mode === "edit" && editUserTarget) {
+        // Sécurité : un administrateur ne peut pas désactiver son propre compte
+        const effectiveForm: AdminUserFormInput = {
+          ...userForm,
+          active: editUserTarget.id === currentUser?.id ? true : userForm.active,
+        };
+        const updated = await updateApiUser(editUserTarget.id, effectiveForm);
+        setUserModalMode(null);
+        setEditUserTarget(null);
+        setFeedback({
+          tab: "users",
+          type: "success",
+          text: `Le compte de ${updated.fullName} (${updated.email}) a été mis à jour.`,
+        });
+        refreshUserRelatedData();
+      } else if (mode === "create") {
+        const created = await createApiUser(userForm);
+        setUserModalMode(null);
+        setFeedback({
+          tab: "users",
+          type: "success",
+          text: `Le compte de ${created.fullName} (${created.email}) a été créé.`,
+        });
+        refreshUserRelatedData();
+      }
+    } catch (error) {
+      if (error instanceof ApiBoundaryError && (error.status === 401 || error.code === "SESSION_EXPIRED")) {
+        return;
+      }
+      setUserFormServerError(
+        error instanceof ApiBoundaryError
+          ? error.message
+          : "Impossible d'enregistrer cet utilisateur."
+      );
+    } finally {
+      userSaveInFlightRef.current = false;
+      setUserSaving(false);
+    }
+  };
+
+  const handleConfirmDeleteUser = async () => {
+    if (!userDeleteTarget || userDeleteInFlightRef.current || userDeleting) {
+      return;
+    }
+    if (userDeleteTarget.id === currentUser?.id) {
+      setUserDeleteError("Tu ne peux pas supprimer ton propre compte administrateur.");
+      return;
+    }
+    const target = userDeleteTarget;
+    userDeleteInFlightRef.current = true;
+    setUserDeleting(true);
+    setUserDeleteError(null);
+
+    try {
+      await deleteApiUser(target.id);
+      setUserDeleteTarget(null);
+      setFeedback({
+        tab: "users",
+        type: "success",
+        text: `Le compte de ${target.fullName} (${target.email}) a été supprimé.`,
+      });
+      refreshUserRelatedData();
+    } catch (error) {
+      if (error instanceof ApiBoundaryError && (error.status === 401 || error.code === "SESSION_EXPIRED")) {
+        return;
+      }
+      if (error instanceof ApiBoundaryError && error.status === 409) {
+        setUserDeleteTarget(null);
+        setFeedback({ tab: "users", type: "error", text: error.message });
+        refreshUserRelatedData();
+      } else {
+        setUserDeleteError(
+          error instanceof ApiBoundaryError
+            ? error.message
+            : "Impossible de supprimer cet utilisateur."
+        );
+      }
+    } finally {
+      userDeleteInFlightRef.current = false;
+      setUserDeleting(false);
+    }
+  };
+
   const handleTabKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, current: ApiAdminTab) => {
     const idx = TAB_ORDER.indexOf(current);
     let nextTab: ApiAdminTab | null = null;
@@ -901,6 +1265,7 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
 
   const showRoomFilters = !isMobileViewport || mobileRoomFiltersOpen;
   const showResFilters = !isMobileViewport || mobileResFiltersOpen;
+  const showUserFilters = !isMobileViewport || mobileUserFiltersOpen;
   const visibleFeedback = feedback && feedback.tab === activeTab ? feedback : null;
 
   return (
@@ -910,8 +1275,8 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
           <div>
             <h1 className="page-title">Gestion du campus</h1>
             <p className="page-subtitle">
-              Administre les salles, supervise les réservations des membres et gère les équipements
-              du campus.
+              Administre les salles, supervise les réservations, gère les équipements et les comptes
+              utilisateurs du campus.
             </p>
           </div>
           <span className="badge badge-confirmed" data-testid="admin-server-verified">
@@ -993,6 +1358,25 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
         >
           <Wrench size={16} aria-hidden="true" />
           <span>Équipements</span>
+        </button>
+
+        <button
+          ref={(el) => {
+            tabButtonRefs.current.users = el;
+          }}
+          type="button"
+          id="tab-admin-users"
+          role="tab"
+          tabIndex={activeTab === "users" ? 0 : -1}
+          aria-selected={activeTab === "users"}
+          aria-controls="panel-admin-users"
+          className="tab-btn"
+          data-testid="admin-tab-users"
+          onClick={() => selectTab("users")}
+          onKeyDown={(event) => handleTabKeyDown(event, "users")}
+        >
+          <Users size={16} aria-hidden="true" />
+          <span>Utilisateurs</span>
         </button>
       </div>
 
@@ -1258,6 +1642,18 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
                                 <span>Réactiver</span>
                               </button>
                             )}
+                            <button
+                              type="button"
+                              className="btn btn-danger-outline btn-sm"
+                              onClick={() => {
+                                setDeleteRoomTarget(room);
+                                setDeleteRoomError(null);
+                              }}
+                              data-testid="admin-delete-room-btn"
+                            >
+                              <Trash2 size={14} aria-hidden="true" />
+                              <span>Supprimer</span>
+                            </button>
                           </div>
                         </td>
                       </tr>
@@ -1323,6 +1719,18 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
                           <span>Réactiver</span>
                         </button>
                       )}
+                      <button
+                        type="button"
+                        className="btn btn-danger-outline btn-sm"
+                        onClick={() => {
+                          setDeleteRoomTarget(room);
+                          setDeleteRoomError(null);
+                        }}
+                        data-testid="admin-delete-room-card-btn"
+                      >
+                        <Trash2 size={14} aria-hidden="true" />
+                        <span>Supprimer</span>
+                      </button>
                     </div>
                   </article>
                 ))}
@@ -2028,6 +2436,335 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
         </section>
       ) : null}
 
+      {/* ==================== ONGLET 4 : UTILISATEURS ==================== */}
+      {activeTab === "users" ? (
+        <section
+          id="panel-admin-users"
+          role="tabpanel"
+          aria-labelledby="tab-admin-users"
+          className="card"
+        >
+          <div className="mobile-filter-bar">
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              aria-expanded={showUserFilters}
+              aria-controls="admin-users-filters-panel"
+              data-testid="admin-users-filters-toggle"
+              onClick={() => setMobileUserFiltersOpen((prev) => !prev)}
+            >
+              <SlidersHorizontal size={14} aria-hidden="true" />
+              <span>
+                {activeUserFilterCount > 0
+                  ? `Filtres (${activeUserFilterCount} actif${activeUserFilterCount > 1 ? "s" : ""})`
+                  : "Filtres"}
+              </span>
+              {showUserFilters ? (
+                <ChevronUp size={14} aria-hidden="true" />
+              ) : (
+                <ChevronDown size={14} aria-hidden="true" />
+              )}
+            </button>
+            {isMobileViewport ? (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={openCreateUserModal}
+                data-testid="admin-add-user-btn"
+              >
+                <Plus size={14} aria-hidden="true" />
+                <span>Ajouter un utilisateur</span>
+              </button>
+            ) : null}
+          </div>
+
+          {showUserFilters ? (
+            <div
+              id="admin-users-filters-panel"
+              className="filter-grid"
+              style={{ gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))" }}
+            >
+              <div className="field">
+                <label htmlFor={userSearchId} className="field-label">
+                  Rechercher un compte
+                </label>
+                <div className="input-wrap">
+                  <span className="input-icon" aria-hidden="true">
+                    <Search size={16} />
+                  </span>
+                  <input
+                    id={userSearchId}
+                    type="search"
+                    className="input has-left-icon"
+                    placeholder="Nom, e-mail ou rôle…"
+                    value={userFilters.search}
+                    onChange={(event) =>
+                      setUserFilters((prev) => ({ ...prev, search: event.target.value }))
+                    }
+                  />
+                </div>
+              </div>
+
+              <div className="field">
+                <label htmlFor={userRoleFilterId} className="field-label">
+                  Rôle
+                </label>
+                <select
+                  id={userRoleFilterId}
+                  className="select"
+                  value={userFilters.role}
+                  onChange={(event) =>
+                    setUserFilters((prev) => ({
+                      ...prev,
+                      role: event.target.value as "" | Role,
+                    }))
+                  }
+                >
+                  <option value="">Tous les rôles</option>
+                  {ROLE_OPTIONS.map((role) => (
+                    <option key={role} value={role}>
+                      {getRoleLabel(role)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="field">
+                <label htmlFor={userActiveFilterId} className="field-label">
+                  État du compte
+                </label>
+                <select
+                  id={userActiveFilterId}
+                  className="select"
+                  value={userFilters.active}
+                  onChange={(event) =>
+                    setUserFilters((prev) => ({
+                      ...prev,
+                      active: event.target.value as AdminUserSearchFilters["active"],
+                    }))
+                  }
+                >
+                  <option value="ALL">Tous les comptes</option>
+                  <option value="ACTIVE">Actifs uniquement</option>
+                  <option value="INACTIVE">Désactivés uniquement</option>
+                </select>
+              </div>
+            </div>
+          ) : null}
+
+          <div
+            className="table-footer"
+            style={{
+              borderTop: showUserFilters ? "1px solid var(--sc-border)" : "none",
+              borderBottom: "1px solid var(--sc-border)",
+            }}
+          >
+            <span role="status" aria-live="polite" data-testid="admin-users-count">
+              {usersLoading
+                ? "Chargement des utilisateurs…"
+                : `${filteredUsers.length} utilisateur${filteredUsers.length > 1 ? "s" : ""} affiché${
+                    filteredUsers.length > 1 ? "s" : ""
+                  }`}
+            </span>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              {hasUserFiltersActive ? (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setUserFilters(EMPTY_ADMIN_USER_FILTERS)}
+                >
+                  <RotateCcw size={14} aria-hidden="true" />
+                  <span>Réinitialiser</span>
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={usersLoading}
+                onClick={() => void loadUsers()}
+                data-testid="admin-refresh-users-btn"
+              >
+                <RefreshCw size={14} aria-hidden="true" />
+                <span>Actualiser</span>
+              </button>
+              {!isMobileViewport ? (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={openCreateUserModal}
+                  data-testid="admin-add-user-btn"
+                >
+                  <Plus size={14} aria-hidden="true" />
+                  <span>Ajouter un utilisateur</span>
+                </button>
+              ) : null}
+            </div>
+          </div>
+
+          {usersError ? (
+            <ErrorState
+              title="Impossible de charger les utilisateurs"
+              description={usersError}
+              onRetry={() => void loadUsers()}
+            />
+          ) : usersLoading && !usersLoaded ? (
+            <div className="card-pad" role="status" aria-busy="true">
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div className="skeleton-line" style={{ width: "45%" }} />
+                <div className="skeleton-line" style={{ width: "100%", height: 40 }} />
+                <div className="skeleton-line" style={{ width: "100%", height: 40 }} />
+              </div>
+            </div>
+          ) : filteredUsers.length === 0 ? (
+            <EmptyState
+              title="Aucun utilisateur trouvé"
+              description={
+                hasUserFiltersActive
+                  ? "Aucun compte ne correspond aux filtres en cours."
+                  : "Aucun utilisateur n'est encore enregistré."
+              }
+              actionLabel={hasUserFiltersActive ? "Réinitialiser les filtres" : "Ajouter un utilisateur"}
+              onAction={
+                hasUserFiltersActive
+                  ? () => setUserFilters(EMPTY_ADMIN_USER_FILTERS)
+                  : openCreateUserModal
+              }
+            />
+          ) : (
+            <>
+              <div className="data-table-wrap">
+                <table className="data-table admin-users-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Utilisateur</th>
+                      <th scope="col">Rôle</th>
+                      <th scope="col">Statut</th>
+                      <th scope="col">Créé le</th>
+                      <th scope="col">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredUsers.map((user) => {
+                      const isSelf = user.id === currentUser?.id;
+                      return (
+                        <tr key={user.id} data-testid={`admin-user-row-${user.email}`}>
+                          <td>
+                            <p className="cell-primary">
+                              {user.fullName}
+                              {isSelf ? " (toi)" : ""}
+                            </p>
+                            <p className="cell-secondary">{user.email}</p>
+                          </td>
+                          <td>
+                            <span className="chip">{getRoleLabel(user.role)}</span>
+                          </td>
+                          <td>
+                            <UserActiveBadge active={user.active} />
+                          </td>
+                          <td className="cell-nowrap">
+                            <p className="cell-primary">{formatShortDate(user.createdAt)}</p>
+                            <p className="cell-secondary">
+                              <span className="time-nowrap">{formatTime(user.createdAt)}</span>
+                            </p>
+                          </td>
+                          <td>
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                onClick={() => openEditUserModal(user)}
+                              >
+                                <Pencil size={14} aria-hidden="true" />
+                                <span>Modifier</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-danger-outline btn-sm"
+                                disabled={isSelf}
+                                title={
+                                  isSelf
+                                    ? "Tu ne peux pas supprimer ton propre compte administrateur."
+                                    : `Supprimer le compte de ${user.fullName}`
+                                }
+                                onClick={() => {
+                                  setUserDeleteTarget(user);
+                                  setUserDeleteError(null);
+                                }}
+                              >
+                                <Trash2 size={14} aria-hidden="true" />
+                                <span>Supprimer</span>
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="mobile-cards-list">
+                {filteredUsers.map((user) => {
+                  const isSelf = user.id === currentUser?.id;
+                  return (
+                    <article
+                      key={user.id}
+                      className="mobile-record-card"
+                      data-testid={`admin-user-card-${user.email}`}
+                    >
+                      <div className="mobile-record-head">
+                        <div style={{ minWidth: 0 }}>
+                          <p className="cell-primary">
+                            {user.fullName}
+                            {isSelf ? " (toi)" : ""}
+                          </p>
+                          <p className="cell-secondary">{user.email}</p>
+                        </div>
+                        <UserActiveBadge active={user.active} />
+                      </div>
+                      <div className="chips-list">
+                        <span className="chip">{getRoleLabel(user.role)}</span>
+                        <span className="cell-secondary">
+                          Créé le {formatShortDate(user.createdAt)} à{" "}
+                          <span className="time-nowrap">{formatTime(user.createdAt)}</span>
+                        </span>
+                      </div>
+                      <div className="mobile-record-actions">
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => openEditUserModal(user)}
+                        >
+                          <Pencil size={14} aria-hidden="true" />
+                          <span>Modifier</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-danger-outline btn-sm"
+                          disabled={isSelf}
+                          title={
+                            isSelf
+                              ? "Tu ne peux pas supprimer ton propre compte administrateur."
+                              : `Supprimer le compte de ${user.fullName}`
+                          }
+                          onClick={() => {
+                            setUserDeleteTarget(user);
+                            setUserDeleteError(null);
+                          }}
+                        >
+                          <Trash2 size={14} aria-hidden="true" />
+                          <span>Supprimer</span>
+                        </button>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </section>
+      ) : null}
+
       {/* ==================== MODALE CRÉATION / ÉDITION SALLE ==================== */}
       <ModalDialog
         open={roomModalMode !== null}
@@ -2278,6 +3015,67 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
         ) : null}
       </ModalDialog>
 
+      {/* ==================== MODALE SUPPRESSION SALLE ==================== */}
+      <ModalDialog
+        open={deleteRoomTarget !== null}
+        title="Confirmer la suppression"
+        description="La suppression est définitive. Elle est refusée par le serveur si cette salle est encore référencée par une réservation."
+        onClose={() => {
+          if (!deleteRoomSubmitting) {
+            setDeleteRoomTarget(null);
+          }
+        }}
+      >
+        {deleteRoomTarget ? (
+          <>
+            {deleteRoomError ? (
+              <div className="alert alert-error" role="alert" data-testid="admin-delete-room-error">
+                <AlertCircle size={17} aria-hidden="true" style={{ flexShrink: 0, marginTop: 1 }} />
+                <span>{deleteRoomError}</span>
+              </div>
+            ) : null}
+
+            <div className="modal-summary-box">
+              <div className="modal-summary-row">
+                <span className="cell-secondary">Salle</span>
+                <strong>
+                  {deleteRoomTarget.code} · {deleteRoomTarget.name}
+                </strong>
+              </div>
+              <div className="modal-summary-row">
+                <span className="cell-secondary">Bâtiment</span>
+                <span>Bâtiment {deleteRoomTarget.building}</span>
+              </div>
+              <div className="modal-summary-row">
+                <span className="cell-secondary">État actuel</span>
+                <RoomActiveBadge active={deleteRoomTarget.active} />
+              </div>
+            </div>
+
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={deleteRoomSubmitting}
+                onClick={() => setDeleteRoomTarget(null)}
+              >
+                Annuler
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger-solid"
+                disabled={deleteRoomSubmitting}
+                aria-busy={deleteRoomSubmitting}
+                onClick={() => void handleConfirmDeleteRoom()}
+                data-testid="admin-confirm-delete-room-btn"
+              >
+                {deleteRoomSubmitting ? "Suppression…" : "Confirmer la suppression"}
+              </button>
+            </div>
+          </>
+        ) : null}
+      </ModalDialog>
+
       {/* ==================== MODALE RÉVOCATION RÉSERVATION ==================== */}
       <ModalDialog
         open={revokeTarget !== null}
@@ -2423,6 +3221,7 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
               value={eqNameInput}
               aria-invalid={Boolean(eqNameError)}
               onChange={(event) => {
+                eqFormDirtyRef.current = true;
                 setEqNameInput(event.target.value);
                 setEqNameError(null);
               }}
@@ -2505,6 +3304,255 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
                 data-testid="admin-confirm-delete-eq-btn"
               >
                 {eqDeleting ? "Suppression…" : "Confirmer la suppression"}
+              </button>
+            </div>
+          </>
+        ) : null}
+      </ModalDialog>
+
+      {/* ==================== MODALE CRÉATION / ÉDITION UTILISATEUR ==================== */}
+      <ModalDialog
+        open={userModalMode !== null}
+        title={
+          userModalMode === "create"
+            ? "Ajouter un utilisateur"
+            : editUserTarget
+              ? `Modifier le compte de ${editUserTarget.fullName}`
+              : "Modifier l'utilisateur"
+        }
+        description={
+          userModalMode === "create"
+            ? "Crée un compte avec son adresse e-mail, son rôle et son mot de passe initial."
+            : "Laisse le mot de passe vide pour le conserver. La modification du rôle, du mot de passe ou la désactivation révoque immédiatement les sessions actives du compte."
+        }
+        onClose={() => {
+          if (!userSaving) {
+            userDetailAbortRef.current?.abort();
+            setUserModalMode(null);
+          }
+        }}
+      >
+        <form
+          onSubmit={(event) => void handleSubmitUserModal(event)}
+          style={{ display: "flex", flexDirection: "column", gap: 14 }}
+          noValidate
+        >
+          {userFormServerError ? (
+            <div className="alert alert-error" role="alert" data-testid="admin-user-modal-error">
+              <AlertCircle size={17} aria-hidden="true" style={{ flexShrink: 0, marginTop: 1 }} />
+              <span>{userFormServerError}</span>
+            </div>
+          ) : null}
+
+          <div className="field">
+            <label htmlFor={formUserFullNameId} className="field-label">
+              Nom complet
+            </label>
+            <input
+              id={formUserFullNameId}
+              type="text"
+              maxLength={MAX_USER_FULL_NAME_LENGTH}
+              className="input"
+              placeholder="Ex. Amina Benali"
+              value={userForm.fullName}
+              aria-invalid={Boolean(userFormErrors.fullName)}
+              onChange={(event) => updateUserFormField("fullName", event.target.value)}
+            />
+            {userFormErrors.fullName ? (
+              <p className="field-error" role="alert">
+                {userFormErrors.fullName}
+              </p>
+            ) : null}
+          </div>
+
+          <div className="dashboard-grid-2">
+            <div className="field">
+              <label htmlFor={formUserEmailId} className="field-label">
+                Adresse e-mail
+              </label>
+              <input
+                id={formUserEmailId}
+                type="email"
+                maxLength={MAX_USER_EMAIL_LENGTH}
+                className="input"
+                placeholder="Ex. amina.benali@universite.ma"
+                value={userForm.email}
+                aria-invalid={Boolean(userFormErrors.email)}
+                onChange={(event) => updateUserFormField("email", event.target.value)}
+              />
+              {userFormErrors.email ? (
+                <p className="field-error" role="alert">
+                  {userFormErrors.email}
+                </p>
+              ) : null}
+            </div>
+
+            <div className="field">
+              <label htmlFor={formUserRoleId} className="field-label">
+                Rôle
+              </label>
+              <select
+                id={formUserRoleId}
+                className="select"
+                value={userForm.role}
+                aria-invalid={Boolean(userFormErrors.role)}
+                onChange={(event) =>
+                  updateUserFormField("role", event.target.value as Role | "")
+                }
+              >
+                <option value="">Sélectionner un rôle…</option>
+                {ROLE_OPTIONS.map((role) => (
+                  <option key={role} value={role}>
+                    {getRoleLabel(role)}
+                  </option>
+                ))}
+              </select>
+              {userFormErrors.role ? (
+                <p className="field-error" role="alert">
+                  {userFormErrors.role}
+                </p>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="field">
+            <label htmlFor={formUserPasswordId} className="field-label">
+              {userModalMode === "create" ? "Mot de passe initial" : "Nouveau mot de passe (facultatif)"}
+            </label>
+            <input
+              id={formUserPasswordId}
+              type="password"
+              autoComplete="new-password"
+              className="input"
+              placeholder={
+                userModalMode === "create"
+                  ? "Au moins 8 caractères"
+                  : "Laisse vide pour ne pas le modifier"
+              }
+              value={userForm.password}
+              aria-invalid={Boolean(userFormErrors.password)}
+              onChange={(event) => updateUserFormField("password", event.target.value)}
+            />
+            {userFormErrors.password ? (
+              <p className="field-error" role="alert">
+                {userFormErrors.password}
+              </p>
+            ) : (
+              <p className="field-hint">
+                {MIN_USER_PASSWORD_LENGTH} caractères minimum, {MAX_USER_PASSWORD_BYTES} octets UTF-8
+                maximum (limite BCrypt).
+                {userModalMode === "edit" ? " Laisser vide conserve le mot de passe actuel." : ""}
+              </p>
+            )}
+          </div>
+
+          <label htmlFor={formUserActiveId} className="checkbox-item">
+            <input
+              id={formUserActiveId}
+              type="checkbox"
+              checked={
+                userModalMode === "edit" && editUserTarget?.id === currentUser?.id
+                  ? true
+                  : userForm.active
+              }
+              disabled={userModalMode === "edit" && editUserTarget?.id === currentUser?.id}
+              onChange={(event) => updateUserFormField("active", event.target.checked)}
+            />
+            <span>Compte actif (autorise la connexion au campus)</span>
+          </label>
+          {userModalMode === "edit" && editUserTarget?.id === currentUser?.id ? (
+            <p className="field-hint">
+              Tu ne peux pas désactiver ton propre compte : un administrateur déconnecté ne pourrait
+              plus administrer le campus.
+            </p>
+          ) : null}
+
+          <div className="modal-actions">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={userSaving}
+              onClick={() => {
+                userDetailAbortRef.current?.abort();
+                setUserModalMode(null);
+              }}
+            >
+              Annuler
+            </button>
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={userSaving}
+              aria-busy={userSaving}
+              data-testid="admin-user-modal-submit"
+            >
+              {userSaving
+                ? "Enregistrement…"
+                : userModalMode === "create"
+                  ? "Créer l'utilisateur"
+                  : "Enregistrer les modifications"}
+            </button>
+          </div>
+        </form>
+      </ModalDialog>
+
+      {/* ==================== MODALE SUPPRESSION UTILISATEUR ==================== */}
+      <ModalDialog
+        open={userDeleteTarget !== null}
+        title="Confirmer la suppression"
+        description="La suppression est définitive et révoque toutes les sessions du compte. Elle est refusée par le serveur si cet utilisateur est encore référencé par une réservation (comme titulaire ou auteur d'une révocation)."
+        onClose={() => {
+          if (!userDeleting) {
+            setUserDeleteTarget(null);
+          }
+        }}
+      >
+        {userDeleteTarget ? (
+          <>
+            {userDeleteError ? (
+              <div className="alert alert-error" role="alert" data-testid="admin-user-delete-error">
+                <AlertCircle size={17} aria-hidden="true" style={{ flexShrink: 0, marginTop: 1 }} />
+                <span>{userDeleteError}</span>
+              </div>
+            ) : null}
+
+            <div className="modal-summary-box">
+              <div className="modal-summary-row">
+                <span className="cell-secondary">Utilisateur</span>
+                <strong>{userDeleteTarget.fullName}</strong>
+              </div>
+              <div className="modal-summary-row">
+                <span className="cell-secondary">E-mail</span>
+                <span>{userDeleteTarget.email}</span>
+              </div>
+              <div className="modal-summary-row">
+                <span className="cell-secondary">Rôle</span>
+                <span className="chip">{getRoleLabel(userDeleteTarget.role)}</span>
+              </div>
+              <div className="modal-summary-row">
+                <span className="cell-secondary">Statut</span>
+                <UserActiveBadge active={userDeleteTarget.active} />
+              </div>
+            </div>
+
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={userDeleting}
+                onClick={() => setUserDeleteTarget(null)}
+              >
+                Annuler
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger-solid"
+                disabled={userDeleting}
+                aria-busy={userDeleting}
+                onClick={() => void handleConfirmDeleteUser()}
+                data-testid="admin-confirm-delete-user-btn"
+              >
+                {userDeleting ? "Suppression…" : "Confirmer la suppression"}
               </button>
             </div>
           </>

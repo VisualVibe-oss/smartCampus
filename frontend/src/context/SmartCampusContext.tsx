@@ -34,6 +34,7 @@ import {
 import type {
   AdminReservationSearchFilters,
   AdminRoomSearchFilters,
+  AdminUserFormInput,
 } from "@/lib/admin-api";
 import type { RoomSearchFilters } from "@/lib/rooms-api";
 import { validateRoomEdit } from "@/lib/validation";
@@ -47,6 +48,7 @@ import type {
   RoomCreateRequest,
   RoomPatchRequest,
   RoomResponse,
+  RoomUpdateRequest,
   UserResponse,
 } from "@/types/contracts";
 
@@ -80,16 +82,19 @@ export interface SmartCampusContextValue {
     signal?: AbortSignal
   ) => Promise<RoomCatalogueResponse[]>;
   fetchApiEquipments: (signal?: AbortSignal) => Promise<EquipmentSummary[]>;
+  fetchApiEquipmentById: (id: string, signal?: AbortSignal) => Promise<EquipmentSummary>;
   fetchApiRoomDetail: (id: string, signal?: AbortSignal) => Promise<RoomResponse>;
   fetchApiRoomAvailability: (
     id: string,
     startAtIso: string,
     signal?: AbortSignal
   ) => Promise<RoomAvailabilityResponse>;
+  fetchApiAllReservations: (signal?: AbortSignal) => Promise<ReservationResponse[]>;
   fetchApiMyReservations: (
     signal?: AbortSignal,
     options?: { silentOnError?: boolean }
   ) => Promise<ReservationResponse[]>;
+  fetchApiReservationById: (id: string, signal?: AbortSignal) => Promise<ReservationResponse>;
   createApiReservation: (
     roomId: string,
     startAtIso: string,
@@ -109,6 +114,14 @@ export interface SmartCampusContextValue {
     patch: RoomPatchRequest,
     signal?: AbortSignal
   ) => Promise<RoomResponse>;
+  /** Routes historiques/dupliquées `POST /api/rooms`, `PUT /api/rooms/{id}`, `DELETE /api/rooms/{id}`. */
+  createApiRoom: (request: RoomCreateRequest, signal?: AbortSignal) => Promise<RoomResponse>;
+  updateApiRoom: (
+    id: string,
+    request: RoomUpdateRequest,
+    signal?: AbortSignal
+  ) => Promise<RoomResponse>;
+  deleteApiRoom: (id: string, signal?: AbortSignal) => Promise<void>;
   fetchApiAdminReservations: (
     filters?: Partial<AdminReservationSearchFilters>,
     signal?: AbortSignal
@@ -119,6 +132,15 @@ export interface SmartCampusContextValue {
     signal?: AbortSignal
   ) => Promise<ReservationResponse>;
   fetchApiAdminUsers: (signal?: AbortSignal) => Promise<UserResponse[]>;
+  fetchApiUsers: (signal?: AbortSignal) => Promise<UserResponse[]>;
+  fetchApiUserById: (id: string, signal?: AbortSignal) => Promise<UserResponse>;
+  createApiUser: (input: AdminUserFormInput, signal?: AbortSignal) => Promise<UserResponse>;
+  updateApiUser: (
+    id: string,
+    input: AdminUserFormInput,
+    signal?: AbortSignal
+  ) => Promise<UserResponse>;
+  deleteApiUser: (id: string, signal?: AbortSignal) => Promise<void>;
   createApiEquipment: (name: string, signal?: AbortSignal) => Promise<EquipmentSummary>;
   updateApiEquipment: (
     id: string,
@@ -181,6 +203,8 @@ export interface SmartCampusProviderProps {
   initialProfileKey?: DemoProfileKey | null;
   initialApiUser?: UserResponse | null;
   disableAuthDelay?: boolean;
+  /** Bascule la création/édition administrative des salles vers les routes historiques `/api/rooms`. */
+  legacyRoomApi?: boolean;
 }
 
 export function SmartCampusProvider({
@@ -192,6 +216,7 @@ export function SmartCampusProvider({
   initialProfileKey,
   initialApiUser = null,
   disableAuthDelay = false,
+  legacyRoomApi = false,
 }: SmartCampusProviderProps) {
   const isDemoActive =
     process.env.NODE_ENV !== "production" &&
@@ -498,6 +523,23 @@ export function SmartCampusProvider({
     [handleApiReadError]
   );
 
+  const fetchApiEquipmentById = useCallback(
+    async (id: string, signal?: AbortSignal): Promise<EquipmentSummary> => {
+      const client = clientRef.current!;
+      const genAtStart = uiSessionGenRef.current;
+      try {
+        const equipment = await client.fetchEquipmentById(id, signal);
+        if (uiSessionGenRef.current !== genAtStart) {
+          throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
+        }
+        return equipment;
+      } catch (error) {
+        return handleApiReadError(error, genAtStart);
+      }
+    },
+    [handleApiReadError]
+  );
+
   const fetchApiRoomDetail = useCallback(
     async (id: string, signal?: AbortSignal): Promise<RoomResponse> => {
       const client = clientRef.current!;
@@ -529,6 +571,23 @@ export function SmartCampusProvider({
           throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
         }
         return result;
+      } catch (error) {
+        return handleApiReadError(error, genAtStart);
+      }
+    },
+    [handleApiReadError]
+  );
+
+  const fetchApiAllReservations = useCallback(
+    async (signal?: AbortSignal): Promise<ReservationResponse[]> => {
+      const client = clientRef.current!;
+      const genAtStart = uiSessionGenRef.current;
+      try {
+        const list = await client.fetchAllReservations(signal);
+        if (uiSessionGenRef.current !== genAtStart) {
+          throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
+        }
+        return list;
       } catch (error) {
         return handleApiReadError(error, genAtStart);
       }
@@ -611,6 +670,23 @@ export function SmartCampusProvider({
       }
     },
     [apiUser, handleApiReadError]
+  );
+
+  const fetchApiReservationById = useCallback(
+    async (id: string, signal?: AbortSignal): Promise<ReservationResponse> => {
+      const client = clientRef.current!;
+      const genAtStart = uiSessionGenRef.current;
+      try {
+        const reservation = await client.fetchReservationById(id, signal);
+        if (uiSessionGenRef.current !== genAtStart) {
+          throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
+        }
+        return reservation;
+      } catch (error) {
+        return handleApiReadError(error, genAtStart);
+      }
+    },
+    [handleApiReadError]
   );
 
   const createApiReservation = useCallback(
@@ -719,7 +795,76 @@ export function SmartCampusProvider({
       const client = clientRef.current!;
       const genAtStart = uiSessionGenRef.current;
       try {
-        const created = await client.createAdminRoom(request, signal);
+        const created = legacyRoomApi
+          ? await client.createRoom(request, signal)
+          : await client.createAdminRoom(request, signal);
+        if (uiSessionGenRef.current !== genAtStart) {
+          throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
+        }
+        if (created.active) {
+          setKnownApiBuildings((prev) =>
+            prev.includes(created.building)
+              ? prev
+              : [...prev, created.building].sort((a, b) => a.localeCompare(b, "fr"))
+          );
+        }
+        return created;
+      } catch (error) {
+        return handleApiReadError(error, genAtStart);
+      }
+    },
+    [handleApiReadError, legacyRoomApi]
+  );
+
+  const patchApiAdminRoom = useCallback(
+    async (
+      id: string,
+      patch: RoomPatchRequest,
+      signal?: AbortSignal
+    ): Promise<RoomResponse> => {
+      const client = clientRef.current!;
+      const genAtStart = uiSessionGenRef.current;
+      try {
+        let updated: RoomResponse;
+        if (legacyRoomApi) {
+          // PUT /api/rooms/{id} remplace la salle entièrement : on relit l'état courant avant de merger le patch.
+          const current = await client.fetchRoomDetail(id, signal);
+          const fullRequest: RoomUpdateRequest = {
+            code: patch.code ?? current.code,
+            name: patch.name ?? current.name,
+            building: patch.building ?? current.building,
+            capacity: patch.capacity ?? current.capacity,
+            active: patch.active ?? current.active,
+            equipmentIds: patch.equipmentIds ?? current.equipmentIds,
+          };
+          updated = await client.updateRoom(id, fullRequest, signal);
+        } else {
+          updated = await client.patchAdminRoom(id, patch, signal);
+        }
+        if (uiSessionGenRef.current !== genAtStart) {
+          throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
+        }
+        if (updated.active) {
+          setKnownApiBuildings((prev) =>
+            prev.includes(updated.building)
+              ? prev
+              : [...prev, updated.building].sort((a, b) => a.localeCompare(b, "fr"))
+          );
+        }
+        return updated;
+      } catch (error) {
+        return handleApiReadError(error, genAtStart);
+      }
+    },
+    [handleApiReadError, legacyRoomApi]
+  );
+
+  const createApiRoom = useCallback(
+    async (request: RoomCreateRequest, signal?: AbortSignal): Promise<RoomResponse> => {
+      const client = clientRef.current!;
+      const genAtStart = uiSessionGenRef.current;
+      try {
+        const created = await client.createRoom(request, signal);
         if (uiSessionGenRef.current !== genAtStart) {
           throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
         }
@@ -738,16 +883,16 @@ export function SmartCampusProvider({
     [handleApiReadError]
   );
 
-  const patchApiAdminRoom = useCallback(
+  const updateApiRoom = useCallback(
     async (
       id: string,
-      patch: RoomPatchRequest,
+      request: RoomUpdateRequest,
       signal?: AbortSignal
     ): Promise<RoomResponse> => {
       const client = clientRef.current!;
       const genAtStart = uiSessionGenRef.current;
       try {
-        const updated = await client.patchAdminRoom(id, patch, signal);
+        const updated = await client.updateRoom(id, request, signal);
         if (uiSessionGenRef.current !== genAtStart) {
           throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
         }
@@ -759,6 +904,22 @@ export function SmartCampusProvider({
           );
         }
         return updated;
+      } catch (error) {
+        return handleApiReadError(error, genAtStart);
+      }
+    },
+    [handleApiReadError]
+  );
+
+  const deleteApiRoom = useCallback(
+    async (id: string, signal?: AbortSignal): Promise<void> => {
+      const client = clientRef.current!;
+      const genAtStart = uiSessionGenRef.current;
+      try {
+        await client.deleteRoom(id, signal);
+        if (uiSessionGenRef.current !== genAtStart) {
+          throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
+        }
       } catch (error) {
         return handleApiReadError(error, genAtStart);
       }
@@ -823,6 +984,94 @@ export function SmartCampusProvider({
           throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
         }
         return users;
+      } catch (error) {
+        return handleApiReadError(error, genAtStart);
+      }
+    },
+    [handleApiReadError]
+  );
+
+  const fetchApiUsers = useCallback(
+    async (signal?: AbortSignal): Promise<UserResponse[]> => {
+      const client = clientRef.current!;
+      const genAtStart = uiSessionGenRef.current;
+      try {
+        const users = await client.fetchUsers(signal);
+        if (uiSessionGenRef.current !== genAtStart) {
+          throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
+        }
+        return users;
+      } catch (error) {
+        return handleApiReadError(error, genAtStart);
+      }
+    },
+    [handleApiReadError]
+  );
+
+  const fetchApiUserById = useCallback(
+    async (id: string, signal?: AbortSignal): Promise<UserResponse> => {
+      const client = clientRef.current!;
+      const genAtStart = uiSessionGenRef.current;
+      try {
+        const user = await client.fetchUserById(id, signal);
+        if (uiSessionGenRef.current !== genAtStart) {
+          throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
+        }
+        return user;
+      } catch (error) {
+        return handleApiReadError(error, genAtStart);
+      }
+    },
+    [handleApiReadError]
+  );
+
+  const createApiUser = useCallback(
+    async (input: AdminUserFormInput, signal?: AbortSignal): Promise<UserResponse> => {
+      const client = clientRef.current!;
+      const genAtStart = uiSessionGenRef.current;
+      try {
+        const created = await client.createUser(input, signal);
+        if (uiSessionGenRef.current !== genAtStart) {
+          throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
+        }
+        return created;
+      } catch (error) {
+        return handleApiReadError(error, genAtStart);
+      }
+    },
+    [handleApiReadError]
+  );
+
+  const updateApiUser = useCallback(
+    async (id: string, input: AdminUserFormInput, signal?: AbortSignal): Promise<UserResponse> => {
+      const client = clientRef.current!;
+      const genAtStart = uiSessionGenRef.current;
+      try {
+        const updated = await client.updateUser(id, input, signal);
+        if (uiSessionGenRef.current !== genAtStart) {
+          throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
+        }
+        // Si l'administrateur modifie son propre compte, synchronise l'identité affichée
+        if (apiUser && updated.id === apiUser.id) {
+          setApiUser(updated);
+        }
+        return updated;
+      } catch (error) {
+        return handleApiReadError(error, genAtStart);
+      }
+    },
+    [apiUser, handleApiReadError]
+  );
+
+  const deleteApiUser = useCallback(
+    async (id: string, signal?: AbortSignal): Promise<void> => {
+      const client = clientRef.current!;
+      const genAtStart = uiSessionGenRef.current;
+      try {
+        await client.deleteUser(id, signal);
+        if (uiSessionGenRef.current !== genAtStart) {
+          throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
+        }
       } catch (error) {
         return handleApiReadError(error, genAtStart);
       }
@@ -1249,17 +1498,28 @@ export function SmartCampusProvider({
       verifyAdminAccess,
       fetchApiRooms,
       fetchApiEquipments,
+      fetchApiEquipmentById,
       fetchApiRoomDetail,
       fetchApiRoomAvailability,
+      fetchApiAllReservations,
       fetchApiMyReservations,
+      fetchApiReservationById,
       createApiReservation,
       cancelApiReservation,
       fetchApiAdminRooms,
       createApiAdminRoom,
       patchApiAdminRoom,
+      createApiRoom,
+      updateApiRoom,
+      deleteApiRoom,
       fetchApiAdminReservations,
       revokeApiAdminReservation,
       fetchApiAdminUsers,
+      fetchApiUsers,
+      fetchApiUserById,
+      createApiUser,
+      updateApiUser,
+      deleteApiUser,
       createApiEquipment,
       updateApiEquipment,
       deleteApiEquipment,
@@ -1297,17 +1557,28 @@ export function SmartCampusProvider({
       verifyAdminAccess,
       fetchApiRooms,
       fetchApiEquipments,
+      fetchApiEquipmentById,
       fetchApiRoomDetail,
       fetchApiRoomAvailability,
+      fetchApiAllReservations,
       fetchApiMyReservations,
+      fetchApiReservationById,
       createApiReservation,
       cancelApiReservation,
       fetchApiAdminRooms,
       createApiAdminRoom,
       patchApiAdminRoom,
+      createApiRoom,
+      updateApiRoom,
+      deleteApiRoom,
       fetchApiAdminReservations,
       revokeApiAdminReservation,
       fetchApiAdminUsers,
+      fetchApiUsers,
+      fetchApiUserById,
+      createApiUser,
+      updateApiUser,
+      deleteApiUser,
       createApiEquipment,
       updateApiEquipment,
       deleteApiEquipment,
