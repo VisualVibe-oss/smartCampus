@@ -715,6 +715,302 @@ describe("Mes réservations (/reservations) & annulation en mode API (SC-35 / SC
     expect(screen.queryByText("Impossible de charger tes réservations")).not.toBeInTheDocument();
     expect(screen.getByTestId("my-res-row-res-cancel-bg-fail")).toBeInTheDocument();
   });
+
+  it("UI-04C : débloque le bouton Actualiser après annulation pendant un rafraîchissement en attente (succès du refresh silencieux + réponse tardive ignorée)", async () => {
+    const user = userEvent.setup();
+    mockPathname = "/reservations";
+    let meCalls = 0;
+    const pendingManualRefresh = createDeferred<Response>();
+    const pendingSilentRefresh = createDeferred<Response>();
+
+    const activeRes = makeReservation({
+      id: "res-refresh-lock-ok",
+      roomCode: "SCI-101",
+      startAt: "2027-06-08T08:00:00Z",
+      endAt: "2027-06-15T08:00:00Z",
+    });
+    const cancelledRes: ReservationResponse = {
+      ...activeRes,
+      status: "CANCELLED",
+      displayStatus: "CANCELLED",
+      cancelledAt: "2027-01-05T10:00:00Z",
+    };
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/api/auth/login")) {
+        return jsonResponse({
+          token: "tok-ui04c-ok",
+          tokenType: "Bearer",
+          expiresAt: "2027-12-31T23:59:59Z",
+          user: STUDENT_A,
+        });
+      }
+      if (url === "/api/reservations/me" && method === "GET") {
+        meCalls += 1;
+        if (meCalls === 1) {
+          return jsonResponse([activeRes]);
+        }
+        if (meCalls === 2) {
+          // Lecture visible « Actualiser » maintenue en attente (ignore AbortSignal)
+          return pendingManualRefresh.promise;
+        }
+        if (meCalls === 3) {
+          // Lecture silencieuse déclenchée après le PATCH /cancel
+          return pendingSilentRefresh.promise;
+        }
+        return jsonResponse([cancelledRes]);
+      }
+      if (url === "/api/reservations/res-refresh-lock-ok/cancel" && method === "PATCH") {
+        return jsonResponse(cancelledRes, 200);
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const client = await createLoggedInClient(fetchMock);
+    render(
+      <SmartCampusProvider
+        mode="api"
+        authClient={client}
+        initialApiUser={STUDENT_A}
+        initialNow={new Date("2027-01-04T08:00:00Z")}
+      >
+        <MyReservationsPage />
+      </SmartCampusProvider>
+    );
+
+    const row = await screen.findByTestId("my-res-row-res-refresh-lock-ok");
+    const refreshBtn = screen.getByTestId("refresh-reservations-btn");
+
+    // 1) Lance Actualiser et garde GET /me (#2) en attente
+    await user.click(refreshBtn);
+    await waitFor(() => {
+      expect(meCalls).toBe(2);
+      expect(refreshBtn).toBeDisabled();
+    });
+
+    // 2) Confirme l'annulation pendant que Actualiser est en attente -> PATCH 200 + refresh silencieux (#3)
+    await user.click(within(row).getByRole("button", { name: "Annuler" }));
+    await user.click(screen.getByTestId("confirm-cancel-btn"));
+
+    await waitFor(() => {
+      expect(meCalls).toBe(3);
+      expect(screen.getByTestId("my-res-row-res-refresh-lock-ok")).toHaveTextContent("Annulée");
+    });
+
+    // 3) Le refresh silencieux (#3) réussit -> le bouton Actualiser DOIT redevenir actif
+    await act(async () => {
+      pendingSilentRefresh.resolve(jsonResponse([cancelledRes]));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(refreshBtn).not.toBeDisabled();
+      expect(refreshBtn).toHaveTextContent("Actualiser");
+    });
+
+    // 4) L'ancienne réponse tardive (#2, encore CONFIRMED) revient : elle DOIT être ignorée
+    await act(async () => {
+      pendingManualRefresh.resolve(jsonResponse([activeRes]));
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("my-res-row-res-refresh-lock-ok")).toHaveTextContent("Annulée");
+
+    // 5) Un nouveau clic sur Actualiser déclenche bien une nouvelle lecture (#4)
+    await user.click(refreshBtn);
+    await waitFor(() => {
+      expect(meCalls).toBe(4);
+      expect(refreshBtn).not.toBeDisabled();
+    });
+  });
+
+  it("UI-04C : débloque le bouton Actualiser après annulation pendant un rafraîchissement en attente (échec réseau du refresh silencieux + réponse tardive ignorée)", async () => {
+    const user = userEvent.setup();
+    mockPathname = "/reservations";
+    let meCalls = 0;
+    const pendingManualRefresh = createDeferred<Response>();
+    const pendingSilentRefresh = createDeferred<Response>();
+
+    const activeRes = makeReservation({
+      id: "res-refresh-lock-err",
+      roomCode: "SCI-101",
+      startAt: "2027-06-08T08:00:00Z",
+      endAt: "2027-06-15T08:00:00Z",
+    });
+    const cancelledRes: ReservationResponse = {
+      ...activeRes,
+      status: "CANCELLED",
+      displayStatus: "CANCELLED",
+      cancelledAt: "2027-01-05T10:00:00Z",
+    };
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/api/auth/login")) {
+        return jsonResponse({
+          token: "tok-ui04c-err",
+          tokenType: "Bearer",
+          expiresAt: "2027-12-31T23:59:59Z",
+          user: STUDENT_A,
+        });
+      }
+      if (url === "/api/reservations/me" && method === "GET") {
+        meCalls += 1;
+        if (meCalls === 1) {
+          return jsonResponse([activeRes]);
+        }
+        if (meCalls === 2) {
+          return pendingManualRefresh.promise;
+        }
+        if (meCalls === 3) {
+          return pendingSilentRefresh.promise;
+        }
+        return jsonResponse([cancelledRes]);
+      }
+      if (url === "/api/reservations/res-refresh-lock-err/cancel" && method === "PATCH") {
+        return jsonResponse(cancelledRes, 200);
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const client = await createLoggedInClient(fetchMock);
+    render(
+      <SmartCampusProvider
+        mode="api"
+        authClient={client}
+        initialApiUser={STUDENT_A}
+        initialNow={new Date("2027-01-04T08:00:00Z")}
+      >
+        <MyReservationsPage />
+      </SmartCampusProvider>
+    );
+
+    const row = await screen.findByTestId("my-res-row-res-refresh-lock-err");
+    const refreshBtn = screen.getByTestId("refresh-reservations-btn");
+
+    // 1) Actualiser en attente (#2)
+    await user.click(refreshBtn);
+    await waitFor(() => {
+      expect(meCalls).toBe(2);
+      expect(refreshBtn).toBeDisabled();
+    });
+
+    // 2) Annulation confirmée pendant l'attente -> PATCH 200 + refresh silencieux (#3)
+    await user.click(within(row).getByRole("button", { name: "Annuler" }));
+    await user.click(screen.getByTestId("confirm-cancel-btn"));
+    await waitFor(() => {
+      expect(meCalls).toBe(3);
+    });
+
+    // 3) Le refresh silencieux (#3) échoue en erreur réseau : la liste reste intacte ET Actualiser redevient actif
+    await act(async () => {
+      pendingSilentRefresh.reject(new TypeError("Silent refresh network drop"));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(refreshBtn).not.toBeDisabled();
+      expect(refreshBtn).toHaveTextContent("Actualiser");
+    });
+    expect(screen.queryByText("Impossible de charger tes réservations")).not.toBeInTheDocument();
+    expect(screen.getByTestId("my-res-row-res-refresh-lock-err")).toHaveTextContent("Annulée");
+
+    // 4) L'ancienne réponse tardive (#2) arrive en retard : ignorée
+    await act(async () => {
+      pendingManualRefresh.resolve(jsonResponse([activeRes]));
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("my-res-row-res-refresh-lock-err")).toHaveTextContent("Annulée");
+
+    // 5) Un nouveau clic sur Actualiser déclenche une nouvelle lecture (#4)
+    await user.click(refreshBtn);
+    await waitFor(() => {
+      expect(meCalls).toBe(4);
+      expect(refreshBtn).not.toBeDisabled();
+    });
+  });
+
+  it("UI-04C : une requête périmée qui se termine ne masque pas un chargement plus récent", async () => {
+    const user = userEvent.setup();
+    mockPathname = "/reservations";
+    let meCalls = 0;
+    const firstPending = createDeferred<Response>();
+    const secondPending = createDeferred<Response>();
+
+    const activeRes = makeReservation({ id: "res-seq-guard" });
+
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/auth/login")) {
+        return jsonResponse({
+          token: "tok-ui04c-seq",
+          tokenType: "Bearer",
+          expiresAt: "2027-12-31T23:59:59Z",
+          user: STUDENT_A,
+        });
+      }
+      if (url === "/api/reservations/me") {
+        meCalls += 1;
+        if (meCalls === 1) return jsonResponse([activeRes]);
+        if (meCalls === 2) return firstPending.promise;
+        return secondPending.promise;
+      }
+      return jsonResponse({}, 404);
+    });
+
+    function TriggerTwiceHarness() {
+      const { fetchApiMyReservations } = useSmartCampus();
+      return (
+        <div>
+          <button type="button" onClick={() => void fetchApiMyReservations().catch(() => {})}>
+            trigger-visible-refresh
+          </button>
+          <MyReservationsPage />
+        </div>
+      );
+    }
+
+    const client = await createLoggedInClient(fetchMock);
+    render(
+      <SmartCampusProvider
+        mode="api"
+        authClient={client}
+        initialApiUser={STUDENT_A}
+        initialNow={new Date("2027-01-04T08:00:00Z")}
+      >
+        <TriggerTwiceHarness />
+      </SmartCampusProvider>
+    );
+
+    await screen.findByTestId("my-res-row-res-seq-guard");
+    const refreshBtn = screen.getByTestId("refresh-reservations-btn");
+
+    // Lance deux lectures visibles successives (#2 puis #3)
+    await user.click(screen.getByRole("button", { name: "trigger-visible-refresh" }));
+    await user.click(screen.getByRole("button", { name: "trigger-visible-refresh" }));
+    await waitFor(() => {
+      expect(meCalls).toBe(3);
+      expect(refreshBtn).toBeDisabled();
+    });
+
+    // La requête périmée (#2) se termine en premier -> le chargement de #3 doit rester actif
+    await act(async () => {
+      firstPending.resolve(jsonResponse([activeRes]));
+      await Promise.resolve();
+    });
+    expect(refreshBtn).toBeDisabled();
+
+    // La requête la plus récente (#3) se termine -> le bouton se débloque
+    await act(async () => {
+      secondPending.resolve(jsonResponse([activeRes]));
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(refreshBtn).not.toBeDisabled();
+    });
+  });
 });
 
 describe("Tableau de bord (/) & isolation après déconnexion / changement d'utilisateur", () => {

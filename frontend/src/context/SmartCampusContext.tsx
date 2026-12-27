@@ -563,7 +563,6 @@ export function SmartCampusProvider({
       } finally {
         externalSignal?.removeEventListener("abort", onExternalAbort);
         if (
-          !silentOnError &&
           myReservationsSeqRef.current === mySeq &&
           uiSessionGenRef.current === genAtStart
         ) {
