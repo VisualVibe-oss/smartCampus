@@ -231,14 +231,14 @@ export function getAvailabilityMeta(status: RoomAvailabilityStatus): {
         label: "Disponible (libre)",
         tone: "confirmed",
         description:
-          "Salle active sans réservation confirmée qui chevauche l'intervalle [début, fin) de 168 heures.",
+          "Salle active sans réservation confirmée qui chevauche cette période de 168 heures (fin exclue).",
       };
     case "OCCUPIED":
       return {
         label: "Occupée",
         tone: "revoked",
         description:
-          "Au moins une réservation confirmée chevauche déjà cet intervalle [début, fin) de 168 heures.",
+          "Au moins une réservation confirmée chevauche déjà cette période de 168 heures (fin exclue).",
       };
     case "UNAVAILABLE":
       return {

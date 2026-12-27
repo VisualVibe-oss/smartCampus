@@ -861,8 +861,12 @@ test.describe("Intégration réelle Next.js ↔ Spring Boot (mode opaque par dé
     await expect(page.getByTestId(`admin-res-row-${studentReservation.id}`)).toBeVisible();
     await maybeCapture(page, "ui05b-real-admin-reservations-1440.png");
 
-    // Vue desktop des filtres avancés ouverts (Période + explication + Statut brut + Titulaire)
+    // Vue desktop des filtres avancés ouverts (Période + explication + Statut enregistré + Titulaire)
     await page.getByTestId("admin-res-advanced-toggle").click();
+    await expect(page.getByLabel("Statut enregistré")).toBeVisible();
+    await expect(
+      page.getByText(/Les réservations terminées peuvent rester enregistrées comme confirmées/i)
+    ).toBeVisible();
     await expect(page.getByText("Période", { exact: true })).toBeVisible();
     await expect(page.getByLabel("Date de début")).toBeVisible();
     await expect(page.getByLabel("Heure de début")).toBeVisible();
@@ -879,6 +883,13 @@ test.describe("Intégration réelle Next.js ↔ Spring Boot (mode opaque par dé
       .getByTestId(`admin-res-row-${studentReservation.id}`)
       .getByRole("button", { name: "Révoquer" })
       .click();
+    // Vérifie le piège clavier Shift+Tab dans la modale de révocation
+    await page.keyboard.press("Shift+Tab");
+    const focusInRevokeDialog = await page.evaluate(() => {
+      const d = document.querySelector('[role="dialog"]');
+      return Boolean(d && d.contains(document.activeElement));
+    });
+    expect(focusInRevokeDialog).toBe(true);
     await page
       .getByRole("dialog")
       .getByLabel("Motif de révocation (facultatif)")
@@ -890,6 +901,9 @@ test.describe("Intégration réelle Next.js ↔ Spring Boot (mode opaque par dé
     );
     await page.getByTestId("admin-confirm-revoke-btn").click();
     expect((await revokeResPromise).status()).toBe(200);
+    await expect(page.getByTestId("admin-feedback")).toContainText(
+      `Réservation révoquée pour Étudiant Démo. Le créneau de la salle ${roomCode} a été libéré.`
+    );
 
     // La ligne préserve le nom du titulaire et bascule en Révoquée avec le motif
     const revokedRow = page.getByTestId(`admin-res-row-${studentReservation.id}`);
@@ -968,11 +982,12 @@ test.describe("Intégration réelle Next.js ↔ Spring Boot (mode opaque par dé
       }
 
       if (vp.name === "mobile-360") {
-        // Sur mobile, filtres repliés par défaut avec indicateur du nombre d'actifs
+        // Sur mobile, filtres repliés par défaut avec indicateur du nombre d'actifs et résumé lisible
         const resToggle = page.getByTestId("admin-res-filters-toggle");
         await expect(resToggle).toBeVisible();
         await expect(resToggle).toHaveAttribute("aria-expanded", "false");
         await expect(resToggle).toContainText("Filtres (1 actif)");
+        await expect(page.getByTestId("admin-res-collapsed-summary")).toContainText(roomCode);
         await maybeCapture(page, "ui05b-real-admin-reservations-360.png");
 
         // Déplie filtres + filtres avancés sur mobile pour vérifier l'ergonomie et capturer
