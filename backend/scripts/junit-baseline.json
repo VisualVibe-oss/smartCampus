@@ -1,0 +1,6 @@
+{
+  "minSurefireTests": 232,
+  "minFailsafeTests": 163,
+  "minTotalTests": 395,
+  "description": "Reference minimale versionnee SmartCampus (H2 Surefire + PostgreSQL 17 Failsafe). Les augmentations du nombre de tests sont acceptees ; toute baisse sous ces seuils est refusee sauf mise a jour explicitement documentee et revue."
+}
