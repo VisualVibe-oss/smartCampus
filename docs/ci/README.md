@@ -2,7 +2,7 @@
 
 Ce document décrit le pipeline déclaratif Jenkins du backend SmartCampus, la référence minimale JUnit centralisée, les scripts CI versionnés, la sécurité des builds non fiables au niveau Jenkins, la configuration des jobs (dont `Poll SCM`) et la procédure de validation (exécution verte et scénario d'échec contrôlé).
 
-> **Périmètre Missions 28 / 28B** : intégration continue (CI) uniquement. Aucune publication d'image vers un registre externe ni aucun déploiement automatique (`SC-47`) n'est activé à ce stade.
+> **Périmètre CI (`SC-27`, `SC-28`) & séparation CD (`SC-47`)** : `backend/demo/Jenkinsfile` reste dédié à l'intégration continue (8 étapes inchangées, aucun identifiant de déploiement ni publication externe). La livraison continue (CD) est isolée dans le job séparé **`SmartCampus-CD`** ([`infra/cd/Jenkinsfile.cd`](../../infra/cd/Jenkinsfile.cd)) documenté dans [`docs/ci/cd-pipeline.md`](./cd-pipeline.md).
 
 ---
 
@@ -37,7 +37,8 @@ Le dépôt conserve un **unique** Jenkinsfile au chemin historique **`backend/de
    - Ne lance le nettoyage Docker (`ci-compose-cleanup.ps1`) **que si `COMPOSE_INITIALIZED == 'true'`** (évite tout appel Docker inutile si le build échoue avant Compose).
    - Supprime toujours les fichiers `.env` temporaires (même si Docker échoue), vérifie la disparition effective des conteneurs, volumes et réseaux du projet CI (`label=com.docker.compose.project=<projet>`), et ne masque jamais un échec (`exit 1` si incomplet).
    - En cas d'échec de nettoyage : **conserve `FAILURE`/`ABORTED`** si le build était déjà en échec, sinon passe le build au minimum à **`UNSTABLE`**.
-   - **Réécrit le bilan `ci-artifacts/ci-summary.json` dans `post { always }` après le nettoyage** afin que le champ `result` (ainsi que `cleanupStatus`, `cleanupAnomaly` et `terraformValidated`) reflète exactement le résultat final réel du build (`SUCCESS`, `UNSTABLE`, `FAILURE` ou `ABORTED`).
+   - **Réécrit le bilan `ci-artifacts/ci-summary.json` dans `post { always }` après le nettoyage** afin que le champ `result` (ainsi que `cleanupStatus`, `cleanupAnomaly`, `terraformValidated` et `cdHandoffEligible`) reflète exactement le résultat final réel du build (`SUCCESS`, `UNSTABLE`, `FAILURE` ou `ABORTED`), et génère le manifeste de passation non sensible `ci-artifacts/cd-release-manifest.json`.
+   - Si le paramètre optionnel `TRIGGER_CD_HANDOFF=true` est activé sur `SmartCampus-CI` (`main`) et que `cdHandoffEligible=true`, transmet de manière asynchrone l'identité du build réussi (`SOURCE_CI_JOB`, `SOURCE_CI_BUILD_NUMBER`, `EXPECTED_GIT_SHA`) au job séparé `SmartCampus-CD` (voir [`docs/ci/cd-pipeline.md`](./cd-pipeline.md)).
    - Archive uniquement les bilans JSON non sensibles (`ci-artifacts/*.json`).
 
 ---
