@@ -470,7 +470,7 @@ function RoomDetailContent({ id }: { id: string }) {
                 />
                 <span>
                   Cette salle est actuellement <strong>désactivée</strong> et n&apos;est plus
-                  réservable (statut <code>UNAVAILABLE</code>).
+                  réservable.
                 </span>
               </div>
             ) : null}
@@ -543,7 +543,7 @@ function RoomDetailContent({ id }: { id: string }) {
                   Disponibilité sur {RESERVATION_DURATION_HOURS} h
                 </h2>
                 <p className="cell-secondary">
-                  Intervalle semi-ouvert [début, fin) de 168 heures écoulées (7 jours).
+                  Durée fixe de 168 heures écoulées (7 jours, fin exclue).
                 </p>
               </div>
             </div>
@@ -663,7 +663,7 @@ function RoomDetailContent({ id }: { id: string }) {
                 <div className="modal-summary-box" data-testid="slot-preview-box">
                   <div className="timeline-row">
                     <div>
-                      <p className="timeline-label">Début choisi [</p>
+                      <p className="timeline-label">Début</p>
                       <p className="timeline-value" data-testid="preview-start">
                         {formatDateTimeInExplicitZone(slotPreview.startIso, timezoneOffset)}
                       </p>
@@ -675,7 +675,7 @@ function RoomDetailContent({ id }: { id: string }) {
                       style={{ color: "var(--sc-text-secondary)" }}
                     />
                     <div>
-                      <p className="timeline-label">Fin obligatoire (+168 h) )</p>
+                      <p className="timeline-label">Fin (+168 h)</p>
                       <p className="timeline-value" data-testid="preview-end">
                         {formatDateTimeInExplicitZone(slotPreview.endIso, timezoneOffset)}
                       </p>
@@ -752,7 +752,7 @@ function RoomDetailContent({ id }: { id: string }) {
 
                 <div className="timeline-row" style={{ marginTop: 4 }}>
                   <div>
-                    <p className="timeline-label">Début inclus [</p>
+                    <p className="timeline-label">Début</p>
                     <p className="timeline-value" data-testid="availability-start">
                       {formatDateTimeInExplicitZone(activeAvailability.startAt, timezoneOffset)}
                     </p>
@@ -764,7 +764,7 @@ function RoomDetailContent({ id }: { id: string }) {
                     style={{ color: "var(--sc-text-secondary)" }}
                   />
                   <div>
-                    <p className="timeline-label">Fin (+168 h) exclue )</p>
+                    <p className="timeline-label">Fin (+168 h, fin exclue)</p>
                     <p className="timeline-value" data-testid="availability-end">
                       {formatDateTimeInExplicitZone(activeAvailability.endAt, timezoneOffset)}
                     </p>
@@ -784,6 +784,7 @@ function RoomDetailContent({ id }: { id: string }) {
         open={bookingConfirmIso !== null && room !== null}
         title="Confirmer la réservation"
         description="Vérifie le récapitulatif de ton créneau de 168 heures avant validation serveur."
+        closeDisabled={bookingSubmitting}
         onClose={() => {
           if (!bookingSubmitting) {
             setBookingConfirmIso(null);

@@ -437,17 +437,19 @@ describe("Administration réelle /admin — Salles, Réservations, Équipements 
       screen.getByText(/chevauchent la période choisie et exclut la borne de fin/i)
     ).toBeInTheDocument();
 
-    // Validation intervalle invalide [from, to)
+    // Validation intervalle invalide [from, to) (message sans jargon technique)
     await user.type(screen.getByLabelText("Date de début"), "2027-06-15");
     await user.type(screen.getByLabelText("Date de fin"), "2027-06-10");
     await user.click(screen.getByTestId("admin-res-filter-submit"));
-    expect(screen.getByTestId("admin-res-filter-error")).toHaveTextContent("strictement antérieure");
+    expect(screen.getByTestId("admin-res-filter-error")).toHaveTextContent(
+      "La date de début doit être strictement antérieure à la date de fin."
+    );
 
     // Préserve la distinction des paramètres displayStatus et status
     await user.clear(screen.getByLabelText("Date de début"));
     await user.clear(screen.getByLabelText("Date de fin"));
     await user.selectOptions(screen.getByLabelText("Statut"), "CONFIRMED");
-    await user.selectOptions(screen.getByLabelText("Statut brut (base)"), "CONFIRMED");
+    await user.selectOptions(screen.getByLabelText("Statut enregistré"), "CONFIRMED");
     await user.click(screen.getByTestId("admin-res-filter-submit"));
     await waitFor(() => {
       expect(requestedReservationUrls.at(-1)).toContain("status=CONFIRMED");
