@@ -118,12 +118,12 @@ if (-not (Test-Path -LiteralPath $OutputArtifactsDir)) {
 }
 $requiredArtifacts = @(
     "ci-summary.json",
+    "cd-release-manifest.json",
     "junit-summary.json",
     "docker-image-summary.json",
     "compose-smoke-summary.json",
     "terraform-validate-summary.json"
 )
-$optionalArtifacts = @("cd-release-manifest.json")
 
 $availableMap = @{}
 foreach ($art in @($buildInfo.artifacts)) {
@@ -139,14 +139,6 @@ foreach ($reqName in $requiredArtifacts) {
     $relPath = $availableMap[$reqName]
     $content = Invoke-JenkinsGet -Uri "$base/job/$SourceJobName/$SourceBuildNumber/artifact/$relPath"
     Set-Content -Path (Join-Path $OutputArtifactsDir $reqName) -Value $content -Encoding UTF8
-}
-
-foreach ($optName in $optionalArtifacts) {
-    if ($availableMap.ContainsKey($optName)) {
-        $relPath = $availableMap[$optName]
-        $content = Invoke-JenkinsGet -Uri "$base/job/$SourceJobName/$SourceBuildNumber/artifact/$relPath"
-        Set-Content -Path (Join-Path $OutputArtifactsDir $optName) -Value $content -Encoding UTF8
-    }
 }
 
 $meta = [ordered]@{
@@ -168,5 +160,5 @@ if (-not [string]::IsNullOrWhiteSpace($MetadataOutJson)) {
     $meta | ConvertTo-Json -Depth 5 | Set-Content -Path $MetadataOutJson -Encoding UTF8
 }
 
-Write-Output "[PASS] Build source verifie cote Jenkins : $ExpectedJobName #$SourceBuildNumber (result=$buildResult, sha=$scmSha, branch=$scmBranch, 5 artefacts telecharges)."
+Write-Output "[PASS] Build source verifie cote Jenkins : $ExpectedJobName #$SourceBuildNumber (result=$buildResult, sha=$scmSha, branch=$scmBranch, 6 artefacts obligatoires telecharges dont cd-release-manifest.json)."
 exit 0

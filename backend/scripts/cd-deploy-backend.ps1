@@ -1,23 +1,20 @@
 ﻿<#
 .SYNOPSIS
-    Planifie ou deploie de maniere ciblee UNIQUEMENT le Deployment backend 'smartcampus' sur Kubernetes (SC-47).
+    Planifie ou deploie de maniere ciblee UNIQUEMENT le Deployment backend 'smartcampus' sur Kubernetes (SC-47 / Mission 30B).
 .DESCRIPTION
     Protections integrees :
       - Lit un contrat cible filtre (5 sorties Terraform non sensibles uniquement) et refuse tout .tfstate.
       - Cible exclusivement --context docker-desktop (ne modifie jamais le contexte global minikube).
-      - Cible smartcampus-test par defaut (ou un laboratoire jetable smartcampus-* si -AllowDisposableLab).
-      - Controle les droits RBAC (kubectl auth can-i) sans jamais elargir les permissions automatiquement.
-      - Verifie Namespace Active, PVC Bound + StorageClass, Secret smartcampus-db-secret present (sans jamais le creer,
-        le modifier, le tourner ni l'afficher ; aucun -AllowInitialSecretCreation), ConfigMap present, PostgreSQL 1/1.
-      - Empeche les doubles livraisons du meme build CI / SHA / imageId (sauf -AllowIdempotentRedeploy).
-      - Sauvegarde un instantane verifie de la version precedente (previous-release.json) pour le rollback.
-      - Rend Kustomize et extrait EXCLUSIVEMENT Deployment/smartcampus (refuse latest, sha-replace-me,
-        PVC, Secret, ConfigMap, postgres ou toute ressource hors perimetre).
-      - Execute une validation serveur (--dry-run=server) avant toute ecriture.
-      - En mode -PlanOnly : s'arrete apres --dry-run=server sans aucune ecriture cluster (avant approbation humaine).
-      - En mode deploiement : applique uniquement Deployment/smartcampus, attend 3/3 Ready (delai borne),
-        controle PostgreSQL 1/1, Flyway V1-V10, Pod Security restricted, imageID de chaque pod (sensible au runtime)
-        et Service smartcampus port 80 -> 8080.
+      - Controle les droits RBAC strictement alignes sur infra/cd/rbac-smartcampus-cd.yaml :
+          * PVC nomme du contrat : persistentvolumeclaims/<postgres_pvc_name> (jamais la categorie generique)
+          * Sous-ressource Flyway : kubectl auth can-i create pods --subresource=exec (uniquement si Flyway actif ; jamais create pods)
+          * Droits exacts de lecture/ecriture sur Deployment/smartcampus, lecture postgres, pods, service, configmap, secret nomme, namespace, nodes.
+      - Ne masque jamais un controle Flyway ignore (-SkipFlywayCheck -> flywayVerified=false, UNVERIFIED_SKIPPED).
+      - Empeche les doubles livraisons et verifie apres approbation humaine que le Deployment n'a pas derive
+        (ExpectedLiveRevision / ExpectedLiveResourceVersion / ExpectedLiveImageRef).
+      - Separe strictement l'instantane de plan (previous-release.json) de la preuve de mutation attribuable
+        a ce build (mutation-receipt.json : NOT_APPLIED -> APPLY_UNCERTAIN -> APPLIED_CONFIRMED -> ROLLOUT_FAILED / DEPLOY_SUCCEEDED).
+      - En cas de resultat d'application incertain, effectue une reconciliation en lecture seule avant toute conclusion.
 #>
 param(
     [Parameter(Mandatory = $true)]
@@ -42,7 +39,12 @@ param(
 
     [string]$WorkspaceRoot = "",
     [string]$KubeconfigPath = "",
+    [string]$OperationId = "",
+    [string]$ExpectedLiveRevision = "",
+    [string]$ExpectedLiveResourceVersion = "",
+    [string]$ExpectedLiveImageRef = "",
     [string]$PreviousReleasePath = "",
+    [string]$MutationReceiptPath = "",
     [string]$RenderedManifestOutPath = "",
     [string]$OutputJson = "",
     [switch]$PlanOnly,
@@ -57,6 +59,9 @@ $ErrorActionPreference = 'Stop'
 
 if ([string]::IsNullOrWhiteSpace($WorkspaceRoot)) {
     $WorkspaceRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+}
+if ([string]::IsNullOrWhiteSpace($OperationId)) {
+    $OperationId = "cd-op-" + (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ") + "-" + [Guid]::NewGuid().ToString("N").Substring(0, 8)
 }
 
 function Invoke-NativeCapture {
@@ -122,6 +127,15 @@ function Extract-ImageSha256 {
     return ""
 }
 
+function Write-MutationReceipt {
+    param([System.Collections.IDictionary]$Receipt)
+    if (-not [string]::IsNullOrWhiteSpace($MutationReceiptPath)) {
+        $rDir = Split-Path -Parent $MutationReceiptPath
+        if ($rDir -and -not (Test-Path -LiteralPath $rDir)) { New-Item -ItemType Directory -Path $rDir -Force | Out-Null }
+        $Receipt | ConvertTo-Json -Depth 5 | Set-Content -Path $MutationReceiptPath -Encoding UTF8
+    }
+}
+
 function Test-FilteredTerraformContract {
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
@@ -133,7 +147,6 @@ function Test-FilteredTerraformContract {
     $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
     $obj = $raw | ConvertFrom-Json
 
-    # Rejeter tout contenu ressemblant a un terraform.tfstate ou contenant des champs sensibles
     $propNames = @($obj.PSObject.Properties | ForEach-Object { $_.Name })
     $forbiddenStateKeys = @("terraform_version", "serial", "lineage", "resources", "check_results", "outputs")
     foreach ($fk in $forbiddenStateKeys) {
@@ -174,6 +187,9 @@ function Test-FilteredTerraformContract {
     if ($envName -in @('prod', 'production')) {
         throw "REFUS SECURITE : Deploiement en production strictement interdit ('$envName')."
     }
+    if ($pvc -notmatch '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$') {
+        throw "REFUS CONTRAT : Nom de PVC invalide ('$pvc')."
+    }
 
     return [PSCustomObject]@{
         KubernetesContext = $ctx
@@ -188,41 +204,60 @@ function Test-CdRbacPermissions {
     param(
         [string]$Context,
         [string]$Namespace,
+        [string]$PostgresPvcName,
         [bool]$RequireFlywayExec
     )
+    # Controles strictement alignes sur infra/cd/rbac-smartcampus-cd.yaml et les commandes reellement emises
     $requiredPerms = @(
-        @{ Verb = "get";    Resource = "deployments.apps/smartcampus"; Scoped = $true;  Label = "get deployment/smartcampus" },
-        @{ Verb = "patch";  Resource = "deployments.apps/smartcampus"; Scoped = $true;  Label = "patch deployment/smartcampus" },
-        @{ Verb = "update"; Resource = "deployments.apps/smartcampus"; Scoped = $true;  Label = "update deployment/smartcampus" },
-        @{ Verb = "get";    Resource = "deployments.apps/postgres";    Scoped = $true;  Label = "get deployment/postgres" },
-        @{ Verb = "list";   Resource = "pods";                         Scoped = $true;  Label = "list pods" },
-        @{ Verb = "get";    Resource = "services/smartcampus";         Scoped = $true;  Label = "get service/smartcampus" },
-        @{ Verb = "get";    Resource = "configmaps/smartcampus-config";Scoped = $true;  Label = "get configmap/smartcampus-config" },
-        @{ Verb = "get";    Resource = "secrets/smartcampus-db-secret";Scoped = $true;  Label = "get secret/smartcampus-db-secret" },
-        @{ Verb = "get";    Resource = "persistentvolumeclaims";       Scoped = $true;  Label = "get persistentvolumeclaims" }
+        @{ Verb = "get";    Resource = "namespaces/$Namespace";                    Subresource = "";     Namespaced = $false; Label = "get namespace/$Namespace" },
+        @{ Verb = "get";    Resource = "deployments.apps/smartcampus";             Subresource = "";     Namespaced = $true;  Label = "get deployment/smartcampus" },
+        @{ Verb = "patch";  Resource = "deployments.apps/smartcampus";             Subresource = "";     Namespaced = $true;  Label = "patch deployment/smartcampus" },
+        @{ Verb = "update"; Resource = "deployments.apps/smartcampus";             Subresource = "";     Namespaced = $true;  Label = "update deployment/smartcampus" },
+        @{ Verb = "list";   Resource = "deployments.apps";                         Subresource = "";     Namespaced = $true;  Label = "list deployments (rollout status)" },
+        @{ Verb = "watch";  Resource = "deployments.apps";                         Subresource = "";     Namespaced = $true;  Label = "watch deployments (rollout status)" },
+        @{ Verb = "get";    Resource = "deployments.apps/postgres";                Subresource = "";     Namespaced = $true;  Label = "get deployment/postgres" },
+        @{ Verb = "list";   Resource = "replicasets.apps";                         Subresource = "";     Namespaced = $true;  Label = "list replicasets" },
+        @{ Verb = "list";   Resource = "pods";                                     Subresource = "";     Namespaced = $true;  Label = "list pods" },
+        @{ Verb = "get";    Resource = "services/smartcampus";                     Subresource = "";     Namespaced = $true;  Label = "get service/smartcampus" },
+        @{ Verb = "get";    Resource = "configmaps/smartcampus-config";            Subresource = "";     Namespaced = $true;  Label = "get configmap/smartcampus-config" },
+        @{ Verb = "get";    Resource = "secrets/smartcampus-db-secret";            Subresource = "";     Namespaced = $true;  Label = "get secret/smartcampus-db-secret" },
+        @{ Verb = "get";    Resource = "persistentvolumeclaims/$PostgresPvcName";  Subresource = "";     Namespaced = $true;  Label = "get pvc/$PostgresPvcName" }
     )
     if ($RequireFlywayExec) {
-        $requiredPerms += @{ Verb = "create"; Resource = "pods/exec"; Scoped = $true; Label = "create pods/exec (controle Flyway)" }
+        # Forme Kubernetes exacte de controle de sous-ressource (ne demande jamais 'create pods')
+        $requiredPerms += @{ Verb = "create"; Resource = "pods"; Subresource = "exec"; Namespaced = $true; Label = "create pods --subresource=exec (controle Flyway)" }
     }
 
     $missing = New-Object System.Collections.Generic.List[string]
     foreach ($perm in $requiredPerms) {
-        $args = (Get-KubectlBaseArgs -Context $Context -Namespace $Namespace) + @("auth", "can-i", $perm.Verb, $perm.Resource, "--request-timeout=${RequestTimeoutSeconds}s")
-        $res = Invoke-NativeCapture -FilePath "kubectl" -Arguments $args
+        $baseArgs = if ($perm.Namespaced) {
+            Get-KubectlBaseArgs -Context $Context -Namespace $Namespace
+        } else {
+            Get-KubectlBaseArgs -Context $Context
+        }
+        $cmdArgs = $baseArgs + @("auth", "can-i", $perm.Verb, $perm.Resource)
+        if (-not [string]::IsNullOrWhiteSpace($perm.Subresource)) {
+            $cmdArgs += "--subresource=$($perm.Subresource)"
+        }
+        $cmdArgs += "--request-timeout=${RequestTimeoutSeconds}s"
+
+        $res = Invoke-NativeCapture -FilePath "kubectl" -Arguments $cmdArgs
         $ans = ($res.Output -split "`r?`n")[0].Trim().ToLower()
         if ($res.ExitCode -ne 0 -or $ans -ne "yes") {
             $cat = Get-KubectlErrorCategory -OutputText $res.Output
             if ($cat -in @("ClusterUnreachable", "Timeout")) {
                 throw "REFUS CLUSTER ($cat) : impossible de verifier les droits RBAC sur '$Context/$Namespace' : $($res.Output)"
             }
-            $missing.Add("$($perm.Label) (verb=$($perm.Verb), resource=$($perm.Resource), namespace=$Namespace)")
+            $subTxt = if ($perm.Subresource) { " --subresource=$($perm.Subresource)" } else { "" }
+            $scopeTxt = if ($perm.Namespaced) { "namespace=$Namespace" } else { "cluster-scoped" }
+            $missing.Add("$($perm.Label) (verb=$($perm.Verb), resource=$($perm.Resource)$subTxt, $scopeTxt)")
         }
     }
     if ($missing.Count -gt 0) {
         $joined = ($missing -join "; ")
         throw "REFUS RBAC : Droits Kubernetes manquants pour le compte de deploiement dans '$Namespace' (aucun elargissement automatique effectue ; appliquez infra/cd/rbac-smartcampus-cd.yaml) : $joined"
     }
-    Write-Output "[PASS] Prerequis RBAC moindre privilege verifies dans '$Namespace'."
+    Write-Output "[PASS] Prerequis RBAC moindre privilege verifies dans '$Namespace' (PVC nomme '$PostgresPvcName', sous-ressource exec=$($RequireFlywayExec))."
 }
 
 function Get-FlywayState {
@@ -256,7 +291,33 @@ function Get-FlywayState {
     }
 }
 
-Write-Output "=== Phase CD Backend SmartCampus ($(if ($PlanOnly) { 'PLAN / DRY-RUN SERVEUR' } else { 'DEPLOIEMENT CIBLE' })) ==="
+Write-Output "=== Phase CD Backend SmartCampus ($(if ($PlanOnly) { 'PLAN / DRY-RUN SERVEUR' } else { 'DEPLOIEMENT CIBLE' }), op=$OperationId) ==="
+
+# Initialiser la preuve de mutation a NOT_APPLIED en mode deploiement (jamais de rollback sur erreur pre-apply)
+$receipt = [ordered]@{
+    schemaVersion          = "1.0"
+    operationId            = $OperationId
+    mode                   = if ($PlanOnly) { "PLAN_ONLY" } else { "DEPLOY" }
+    mutationState          = if ($PlanOnly) { "PLAN_ONLY" } else { "NOT_APPLIED" }
+    clusterWriteAttempted  = $false
+    clusterWriteConfirmed  = $false
+    updatedAtUtc           = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    kubernetesContext      = ""
+    namespace              = ""
+    deploymentName         = "smartcampus"
+    targetImageRef         = $DeployImageRef.Trim()
+    targetPodDigest        = $ExpectedPodDigest
+    gitCommitSha           = $GitCommitSha
+    sourceCiBuildNumber    = $SourceCiBuildNumber
+    preApplyRevision       = ""
+    preApplyResourceVersion = ""
+    appliedRevision        = ""
+    appliedResourceVersion = ""
+    reconciliationNote     = ""
+}
+if (-not $PlanOnly) {
+    Write-MutationReceipt -Receipt $receipt
+}
 
 # 1. Valider les parametres d'image et SHA
 if ($GitCommitSha -notmatch '^[0-9a-f]{40}$') {
@@ -285,10 +346,13 @@ if ($isDigestRef -and $imgQualifier -ne $ExpectedPodDigest) {
 
 # 2. Valider le contrat filtre Terraform
 $contract = Test-FilteredTerraformContract -Path $ContractPath
+$receipt['kubernetesContext'] = $contract.KubernetesContext
+$receipt['namespace']         = $contract.Namespace
+if (-not $PlanOnly) { Write-MutationReceipt -Receipt $receipt }
 Write-Output "[PASS] Contrat cible valide : context=$($contract.KubernetesContext), namespace=$($contract.Namespace), pvc=$($contract.PostgresPvcName), sc=$($contract.StorageClassName), env=$($contract.Environment)"
 
 # 3. Controle RBAC preflight (avant toute ecriture)
-Test-CdRbacPermissions -Context $contract.KubernetesContext -Namespace $contract.Namespace -RequireFlywayExec (-not $SkipFlywayCheck)
+Test-CdRbacPermissions -Context $contract.KubernetesContext -Namespace $contract.Namespace -PostgresPvcName $contract.PostgresPvcName -RequireFlywayExec (-not $SkipFlywayCheck)
 
 # 4. Controle Namespace Active + labels + PVC Bound + StorageClass (sans jamais les recreer)
 $nsRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments ((Get-KubectlBaseArgs -Context $contract.KubernetesContext) + @(
@@ -357,17 +421,21 @@ if ($pgDesired -ne 1 -or $pgReady -ne 1) {
 }
 Write-Output "[PASS] ConfigMap 'smartcampus-config' present et Deployment 'postgres' $pgReady/$pgDesired pret (non modifie par la CD)."
 
-# 7. Controle Flyway pre-deploiement
+# 7. Controle Flyway pre-deploiement (ne jamais masquer un controle ignore par un succes)
 $flywayBefore = $null
+$flywayVerified = $false
 if (-not $SkipFlywayCheck) {
     $flywayBefore = Get-FlywayState -Context $contract.KubernetesContext -Namespace $contract.Namespace
     if (-not $flywayBefore.AllSuccess -or $flywayBefore.MinVersion -ne 1 -or $flywayBefore.MaxVersion -lt 10 -or $flywayBefore.Count -lt 10) {
         throw "REFUS FLYWAY : Etat Flyway pre-deploiement inattendu ($($flywayBefore.Raw))."
     }
+    $flywayVerified = $true
     Write-Output "[PASS] Etat Flyway pre-deploiement valide : $($flywayBefore.Raw)"
+} else {
+    Write-Output "[WARN] Controle Flyway explicitement ignore (-SkipFlywayCheck) : statut marque UNVERIFIED_SKIPPED (le rollback automatique sera bloque)."
 }
 
-# 8. Capturer la version precedente verifiee + controle anti-double-livraison
+# 8. Capturer la version precedente verifiee + controle de derive post-approbation + anti-double-livraison
 $liveDepRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments ((Get-KubectlBaseArgs -Context $contract.KubernetesContext -Namespace $contract.Namespace) + @(
     "get", "deployment", "smartcampus", "-o", "json", "--request-timeout=${RequestTimeoutSeconds}s"
 ))
@@ -378,6 +446,7 @@ $liveDep = $liveDepRes.Output | ConvertFrom-Json
 $prevRevision = if ($liveDep.metadata.annotations -and $liveDep.metadata.annotations.PSObject.Properties['deployment.kubernetes.io/revision']) {
     [string]$liveDep.metadata.annotations.'deployment.kubernetes.io/revision'
 } else { "unknown" }
+$prevResourceVersion = if ($liveDep.metadata.PSObject.Properties['resourceVersion']) { [string]$liveDep.metadata.resourceVersion } else { "" }
 $prevImageRef = [string]$liveDep.spec.template.spec.containers[0].image
 $prevBuildAnn = if ($liveDep.metadata.annotations -and $liveDep.metadata.annotations.PSObject.Properties['smartcampus.io/deployed-ci-build']) {
     [string]$liveDep.metadata.annotations.'smartcampus.io/deployed-ci-build'
@@ -388,6 +457,24 @@ $prevShaAnn = if ($liveDep.metadata.annotations -and $liveDep.metadata.annotatio
 $prevImgIdAnn = if ($liveDep.metadata.annotations -and $liveDep.metadata.annotations.PSObject.Properties['smartcampus.io/deployed-image-id']) {
     [string]$liveDep.metadata.annotations.'smartcampus.io/deployed-image-id'
 } else { "" }
+$prevDeployedAtAnn = if ($liveDep.metadata.annotations -and $liveDep.metadata.annotations.PSObject.Properties['smartcampus.io/deployed-at-utc']) {
+    [string]$liveDep.metadata.annotations.'smartcampus.io/deployed-at-utc'
+} else { "" }
+
+# Verification anti-derive post-approbation (changement concurrent entre plan et application)
+if (-not [string]::IsNullOrWhiteSpace($ExpectedLiveRevision) -and $prevRevision -ne $ExpectedLiveRevision) {
+    throw "REFUS CHANGEMENT CONCURRENT : La revision live de deployment/smartcampus ('$prevRevision') a change depuis le plan approuve ('$ExpectedLiveRevision'). Aucune ecriture effectuee ; generer un nouveau plan."
+}
+if (-not [string]::IsNullOrWhiteSpace($ExpectedLiveResourceVersion) -and $prevResourceVersion -ne $ExpectedLiveResourceVersion) {
+    throw "REFUS CHANGEMENT CONCURRENT : Le resourceVersion live de deployment/smartcampus ('$prevResourceVersion') a change depuis le plan approuve ('$ExpectedLiveResourceVersion'). Aucune ecriture effectuee ; generer un nouveau plan."
+}
+if (-not [string]::IsNullOrWhiteSpace($ExpectedLiveImageRef) -and $prevImageRef -ne $ExpectedLiveImageRef) {
+    throw "REFUS CHANGEMENT CONCURRENT : L'image live de deployment/smartcampus ('$prevImageRef') a change depuis le plan approuve ('$ExpectedLiveImageRef'). Aucune ecriture effectuee ; generer un nouveau plan."
+}
+
+$receipt['preApplyRevision']        = $prevRevision
+$receipt['preApplyResourceVersion'] = $prevResourceVersion
+if (-not $PlanOnly) { Write-MutationReceipt -Receipt $receipt }
 
 # Lire l'imageID reelle des pods courants pour verrouiller la reference de rollback
 $prevPodsRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments ((Get-KubectlBaseArgs -Context $contract.KubernetesContext -Namespace $contract.Namespace) + @(
@@ -419,16 +506,20 @@ if ($sameImageAndSha -and -not $AllowIdempotentRedeploy) {
 }
 
 $previousSnapshot = [ordered]@{
-    capturedAtUtc       = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-    kubernetesContext   = $contract.KubernetesContext
-    namespace           = $contract.Namespace
-    deploymentName      = "smartcampus"
-    previousRevision    = $prevRevision
-    previousImageRef    = $prevImageRef
-    previousImageDigest = $prevVerifiedDigest
-    previousGitSha      = $prevShaAnn
-    previousCiBuild     = $prevBuildAnn
-    flywayBefore        = if ($flywayBefore) {
+    capturedAtUtc           = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    snapshotType            = if ($PlanOnly) { "PLAN_SNAPSHOT_ONLY" } else { "PRE_APPLY_SNAPSHOT" }
+    kubernetesContext       = $contract.KubernetesContext
+    namespace               = $contract.Namespace
+    deploymentName          = "smartcampus"
+    previousRevision        = $prevRevision
+    previousResourceVersion = $prevResourceVersion
+    previousImageRef        = $prevImageRef
+    previousImageDigest     = $prevVerifiedDigest
+    previousGitSha          = $prevShaAnn
+    previousCiBuild         = $prevBuildAnn
+    previousDeployedAtUtc   = $prevDeployedAtAnn
+    flywayVerified          = $flywayVerified
+    flywayBefore            = if ($flywayBefore) {
         [ordered]@{
             raw        = $flywayBefore.Raw
             count      = $flywayBefore.Count
@@ -443,7 +534,7 @@ if (-not [string]::IsNullOrWhiteSpace($PreviousReleasePath)) {
     $pDir = Split-Path -Parent $PreviousReleasePath
     if ($pDir -and -not (Test-Path -LiteralPath $pDir)) { New-Item -ItemType Directory -Path $pDir -Force | Out-Null }
     $previousSnapshot | ConvertTo-Json -Depth 5 | Set-Content -Path $PreviousReleasePath -Encoding UTF8
-    Write-Output "[PASS] Reference precedente verifiee sauvegardee : rev=$prevRevision image=$prevImageRef digest=$prevVerifiedDigest"
+    Write-Output "[PASS] Instantane de reference precedente sauvegarde ($($previousSnapshot.snapshotType)) : rev=$prevRevision rv=$prevResourceVersion image=$prevImageRef digest=$prevVerifiedDigest"
 }
 
 # 9. Rendre l'overlay Kustomize et extraire EXCLUSIVEMENT Deployment/smartcampus
@@ -495,6 +586,7 @@ patches:
           smartcampus.io/deployed-ci-build: "$SourceCiBuildNumber"
           smartcampus.io/deployed-image-id: "$ExpectedPodDigest"
           smartcampus.io/deployed-at-utc: "$deployedAtUtc"
+          smartcampus.io/cd-operation-id: "$OperationId"
 "@
     Set-Content -Path (Join-Path $tempOverlayDir "kustomization.yaml") -Value $ephemeralKust -Encoding UTF8
     $kustRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments @("kustomize", $tempOverlayDir)
@@ -503,7 +595,6 @@ patches:
     }
     $allDocs = @($kustRes.Output -split '(?m)^---\s*$' | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 
-    # Extraire STRICTEMENT le document Deployment/smartcampus
     $matchedDocs = @()
     foreach ($d in $allDocs) {
         if ($d -match '(?m)^kind:\s*Deployment\s*$' -and $d -match '(?m)^metadata:\r?\n(?:[ \t]+.+\r?\n)*?[ \t]+name:\s*smartcampus\s*$') {
@@ -563,23 +654,26 @@ try {
 
     if ($PlanOnly) {
         $planReport = [ordered]@{
-            generatedAtUtc       = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-            mode                 = "PLAN_ONLY"
-            clusterWriteExecuted = $false
-            passed               = $true
-            kubernetesContext    = $contract.KubernetesContext
-            namespace            = $contract.Namespace
-            postgresPvcName      = $contract.PostgresPvcName
-            storageClassName     = $contract.StorageClassName
-            podSecurityEnforce   = $psaEnforce
-            previousRevision     = $prevRevision
-            previousImageRef     = $prevImageRef
-            previousImageDigest  = $prevVerifiedDigest
-            targetImageRef       = $trimmedImg
-            targetPodDigest      = $ExpectedPodDigest
-            gitCommitSha         = $GitCommitSha
-            sourceCiBuildNumber  = $SourceCiBuildNumber
-            flywayBefore         = if ($flywayBefore) { $flywayBefore.Raw } else { "skipped" }
+            generatedAtUtc          = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            mode                    = "PLAN_ONLY"
+            operationId             = $OperationId
+            clusterWriteExecuted    = $false
+            passed                  = $true
+            kubernetesContext       = $contract.KubernetesContext
+            namespace               = $contract.Namespace
+            postgresPvcName         = $contract.PostgresPvcName
+            storageClassName        = $contract.StorageClassName
+            podSecurityEnforce      = $psaEnforce
+            previousRevision        = $prevRevision
+            previousResourceVersion = $prevResourceVersion
+            previousImageRef        = $prevImageRef
+            previousImageDigest     = $prevVerifiedDigest
+            targetImageRef          = $trimmedImg
+            targetPodDigest         = $ExpectedPodDigest
+            gitCommitSha            = $GitCommitSha
+            sourceCiBuildNumber     = $SourceCiBuildNumber
+            flywayVerified          = $flywayVerified
+            flywayBefore            = if ($flywayBefore) { $flywayBefore.Raw } else { "UNVERIFIED_SKIPPED" }
         }
         if (-not [string]::IsNullOrWhiteSpace($OutputJson)) {
             $oDir = Split-Path -Parent $OutputJson
@@ -590,146 +684,206 @@ try {
         exit 0
     }
 
-    # 12. Application ciblee de UNIQUEMENT Deployment/smartcampus
-    Write-Output "=== Application ciblee de Deployment/smartcampus dans '$($contract.Namespace)' ==="
+    # 12. Application ciblee de UNIQUEMENT Deployment/smartcampus + preuve de mutation attribuable a ce build
+    Write-Output "=== Application ciblee de Deployment/smartcampus dans '$($contract.Namespace)' (op=$OperationId) ==="
+    $receipt['mutationState']         = "APPLY_UNCERTAIN"
+    $receipt['clusterWriteAttempted'] = $true
+    $receipt['updatedAtUtc']          = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    Write-MutationReceipt -Receipt $receipt
+
     $applyRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments ((Get-KubectlBaseArgs -Context $contract.KubernetesContext -Namespace $contract.Namespace) + @(
         "apply", "-f", $tmpManifestFile, "--request-timeout=${RequestTimeoutSeconds}s"
     ))
     if ($applyRes.ExitCode -ne 0) {
-        throw "ECHEC DEPLOIEMENT : kubectl apply sur Deployment/smartcampus a echoue : $($applyRes.Output)"
+        # Reconciliation en lecture seule pour distinguer echec avant ecriture vs etat incertain
+        $recRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments ((Get-KubectlBaseArgs -Context $contract.KubernetesContext -Namespace $contract.Namespace) + @(
+            "get", "deployment", "smartcampus", "-o", "json", "--request-timeout=${RequestTimeoutSeconds}s"
+        ))
+        if ($recRes.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($recRes.Output)) {
+            $recDep = $recRes.Output | ConvertFrom-Json
+            $recOp  = if ($recDep.metadata.annotations -and $recDep.metadata.annotations.PSObject.Properties['smartcampus.io/cd-operation-id']) { [string]$recDep.metadata.annotations.'smartcampus.io/cd-operation-id' } else { "" }
+            $recRv  = if ($recDep.metadata.PSObject.Properties['resourceVersion']) { [string]$recDep.metadata.resourceVersion } else { "" }
+            $recRev = if ($recDep.metadata.annotations -and $recDep.metadata.annotations.PSObject.Properties['deployment.kubernetes.io/revision']) { [string]$recDep.metadata.annotations.'deployment.kubernetes.io/revision' } else { "" }
+            if ($recOp -eq $OperationId) {
+                $receipt['mutationState']          = "APPLIED_CONFIRMED"
+                $receipt['clusterWriteConfirmed']  = $true
+                $receipt['appliedRevision']        = $recRev
+                $receipt['appliedResourceVersion'] = $recRv
+                $receipt['reconciliationNote']     = "Reconciliation lecture seule : operation '$OperationId' bien appliquee malgre erreur kubectl apply."
+            } elseif ($recRv -eq $prevResourceVersion -and $recRev -eq $prevRevision) {
+                $receipt['mutationState']          = "NOT_APPLIED"
+                $receipt['clusterWriteConfirmed']  = $false
+                $receipt['reconciliationNote']     = "Reconciliation lecture seule : aucune modification cluster (resourceVersion=$recRv et revision=$recRev inchanges)."
+            } else {
+                $receipt['mutationState']          = "APPLY_UNCERTAIN"
+                $receipt['clusterWriteConfirmed']  = $false
+                $receipt['reconciliationNote']     = "Reconciliation lecture seule : etat ambigu (liveOp='$recOp', liveRv='$recRv', preRv='$prevResourceVersion'). Reprise manuelle requise."
+            }
+        } else {
+            $receipt['mutationState']          = "APPLY_UNCERTAIN"
+            $receipt['clusterWriteConfirmed']  = $false
+            $receipt['reconciliationNote']     = "Reconciliation lecture seule impossible (cluster inaccessible ou timeout). Reprise manuelle requise."
+        }
+        $receipt['updatedAtUtc'] = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+        Write-MutationReceipt -Receipt $receipt
+        throw "ECHEC DEPLOIEMENT (mutationState=$($receipt['mutationState'])) : kubectl apply sur Deployment/smartcampus a echoue : $($applyRes.Output)"
     }
     Write-Output "[PASS] kubectl apply Deployment/smartcampus : $($applyRes.Output)"
 } finally {
     Remove-Item -LiteralPath $tmpManifestFile -Force -ErrorAction SilentlyContinue
 }
 
-# 13. Attente bornee du rollout 3/3
-$rolloutRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments ((Get-KubectlBaseArgs -Context $contract.KubernetesContext -Namespace $contract.Namespace) + @(
-    "rollout", "status", "deployment/smartcampus", "--timeout=${RolloutTimeoutSeconds}s"
-))
-if ($rolloutRes.ExitCode -ne 0) {
-    throw "ECHEC ROLLOUT : Le rollout de deployment/smartcampus n'a pas converge dans ${RolloutTimeoutSeconds}s : $($rolloutRes.Output)"
-}
-Write-Output "[PASS] Rollout termine : $($rolloutRes.Output)"
-
-# 14. Verifications post-deploiement strictes (backend 3/3, imageID runtime, Pod Security, Postgres 1/1, Flyway, Service 80->8080)
-$postDepRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments ((Get-KubectlBaseArgs -Context $contract.KubernetesContext -Namespace $contract.Namespace) + @(
+# Confirmer la mutation attribuable a ce build en relisant le Deployment
+$confirmRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments ((Get-KubectlBaseArgs -Context $contract.KubernetesContext -Namespace $contract.Namespace) + @(
     "get", "deployment", "smartcampus", "-o", "json", "--request-timeout=${RequestTimeoutSeconds}s"
 ))
-if ($postDepRes.ExitCode -ne 0) {
-    throw "ECHEC VERIFICATION : Impossible de relire deployment/smartcampus : $($postDepRes.Output)"
+if ($confirmRes.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($confirmRes.Output)) {
+    $cDep = $confirmRes.Output | ConvertFrom-Json
+    $receipt['appliedRevision']        = if ($cDep.metadata.annotations -and $cDep.metadata.annotations.PSObject.Properties['deployment.kubernetes.io/revision']) { [string]$cDep.metadata.annotations.'deployment.kubernetes.io/revision' } else { "" }
+    $receipt['appliedResourceVersion'] = if ($cDep.metadata.PSObject.Properties['resourceVersion']) { [string]$cDep.metadata.resourceVersion } else { "" }
 }
-$postDep = $postDepRes.Output | ConvertFrom-Json
-$newRevision   = [string]$postDep.metadata.annotations.'deployment.kubernetes.io/revision'
-$readyReplicas = [int]$postDep.status.readyReplicas
-$updReplicas   = [int]$postDep.status.updatedReplicas
-$availReplicas = [int]$postDep.status.availableReplicas
-if ($readyReplicas -ne 3 -or $updReplicas -ne 3 -or $availReplicas -ne 3) {
-    throw "ECHEC VERIFICATION : Deployment smartcampus non conforme 3/3 (ready=$readyReplicas, updated=$updReplicas, available=$availReplicas)."
-}
-Write-Output "[PASS] Deployment smartcampus : 3/3 Ready (revision=$newRevision)"
+$receipt['mutationState']         = "APPLIED_CONFIRMED"
+$receipt['clusterWriteConfirmed'] = $true
+$receipt['updatedAtUtc']          = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+Write-MutationReceipt -Receipt $receipt
 
-# Verifier les pods actifs : 3 pods Ready, Pod Security restricted, imageID exacte
-$postPodsRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments ((Get-KubectlBaseArgs -Context $contract.KubernetesContext -Namespace $contract.Namespace) + @(
-    "get", "pods", "-l", "app=smartcampus", "-o", "json", "--request-timeout=${RequestTimeoutSeconds}s"
-))
-if ($postPodsRes.ExitCode -ne 0) {
-    throw "ECHEC VERIFICATION : Impossible de lire les pods smartcampus : $($postPodsRes.Output)"
-}
-$postPods = @((($postPodsRes.Output | ConvertFrom-Json).items) | Where-Object { $_.status.phase -eq 'Running' -and -not $_.metadata.deletionTimestamp })
-if ($postPods.Count -ne 3) {
-    throw "ECHEC VERIFICATION : Attendu 3 pods smartcampus en cours d'execution, trouve $($postPods.Count)."
-}
+# 13. Attente bornee du rollout 3/3 + verifications post-deploiement strictes
+try {
+    $rolloutRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments ((Get-KubectlBaseArgs -Context $contract.KubernetesContext -Namespace $contract.Namespace) + @(
+        "rollout", "status", "deployment/smartcampus", "--timeout=${RolloutTimeoutSeconds}s"
+    ))
+    if ($rolloutRes.ExitCode -ne 0) {
+        throw "ECHEC ROLLOUT : Le rollout de deployment/smartcampus n'a pas converge dans ${RolloutTimeoutSeconds}s : $($rolloutRes.Output)"
+    }
+    Write-Output "[PASS] Rollout termine : $($rolloutRes.Output)"
 
-$podEvidences = @()
-foreach ($pod in $postPods) {
-    $pName = [string]$pod.metadata.name
-    $cs = $pod.status.containerStatuses | Where-Object { $_.name -eq 'smartcampus' } | Select-Object -First 1
-    if ($null -eq $cs -or $cs.ready -ne $true) {
-        throw "ECHEC VERIFICATION : Le pod '$pName' n'est pas Ready."
+    $postDepRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments ((Get-KubectlBaseArgs -Context $contract.KubernetesContext -Namespace $contract.Namespace) + @(
+        "get", "deployment", "smartcampus", "-o", "json", "--request-timeout=${RequestTimeoutSeconds}s"
+    ))
+    if ($postDepRes.ExitCode -ne 0) {
+        throw "ECHEC VERIFICATION : Impossible de relire deployment/smartcampus : $($postDepRes.Output)"
     }
-    $rawImgId = [string]$cs.imageID
-    $extractedDigest = Extract-ImageSha256 -RuntimeImageId $rawImgId
-    if ($extractedDigest -ne $ExpectedPodDigest) {
-        throw "ECHEC IDENTITE IMAGE POD : Pod '$pName' execute imageID='$rawImgId' (digest='$extractedDigest'), attendu '$ExpectedPodDigest'."
+    $postDep = $postDepRes.Output | ConvertFrom-Json
+    $newRevision   = [string]$postDep.metadata.annotations.'deployment.kubernetes.io/revision'
+    $readyReplicas = [int]$postDep.status.readyReplicas
+    $updReplicas   = [int]$postDep.status.updatedReplicas
+    $availReplicas = [int]$postDep.status.availableReplicas
+    if ($readyReplicas -ne 3 -or $updReplicas -ne 3 -or $availReplicas -ne 3) {
+        throw "ECHEC VERIFICATION : Deployment smartcampus non conforme 3/3 (ready=$readyReplicas, updated=$updReplicas, available=$availReplicas)."
     }
-    # Controle Pod Security restricted sur la spec du pod
-    $podSec = $pod.spec.securityContext
-    $cSpec  = $pod.spec.containers | Where-Object { $_.name -eq 'smartcampus' } | Select-Object -First 1
-    $cSec   = $cSpec.securityContext
-    $secOk = ($podSec.runAsNonRoot -eq $true) -and
-             ([string]$podSec.seccompProfile.type -eq 'RuntimeDefault') -and
-             ($cSec.allowPrivilegeEscalation -eq $false) -and
-             ($cSec.readOnlyRootFilesystem -eq $true) -and
-             (@($cSec.capabilities.drop) -contains 'ALL')
-    if (-not $secOk) {
-        throw "ECHEC POD SECURITY : Le pod '$pName' ne respecte pas le profil Pod Security restricted."
-    }
-    $podEvidences += [ordered]@{
-        name    = $pName
-        image   = [string]$cs.image
-        imageID = $rawImgId
-        digest  = $extractedDigest
-        ready   = $true
-    }
-}
-Write-Output "[PASS] 3/3 pods verifies : imageID correspond exactement a $ExpectedPodDigest et Pod Security restricted conforme."
+    Write-Output "[PASS] Deployment smartcampus : 3/3 Ready (revision=$newRevision)"
 
-# Verifier Service smartcampus port 80 -> 8080
-$svcRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments ((Get-KubectlBaseArgs -Context $contract.KubernetesContext -Namespace $contract.Namespace) + @(
-    "get", "service", "smartcampus", "-o", "json", "--request-timeout=${RequestTimeoutSeconds}s"
-))
-if ($svcRes.ExitCode -ne 0) {
-    throw "ECHEC VERIFICATION : Service 'smartcampus' introuvable : $($svcRes.Output)"
-}
-$svcObj = $svcRes.Output | ConvertFrom-Json
-$svcPort = $svcObj.spec.ports | Where-Object { [int]$_.port -eq 80 } | Select-Object -First 1
-if ($null -eq $svcPort -or ([string]$svcPort.targetPort -notin @("8080", "http"))) {
-    throw "ECHEC VERIFICATION : Service 'smartcampus' ne route pas le port 80 vers 8080."
-}
-Write-Output "[PASS] Service 'smartcampus' verifie : port 80 -> targetPort $($svcPort.targetPort)"
-
-# Verifier PostgreSQL 1/1 et Flyway apres deploiement
-$pgPostRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments ((Get-KubectlBaseArgs -Context $contract.KubernetesContext -Namespace $contract.Namespace) + @(
-    "get", "deployment", "postgres", "-o", "json", "--request-timeout=${RequestTimeoutSeconds}s"
-))
-$pgPost = $pgPostRes.Output | ConvertFrom-Json
-if ([int]$pgPost.status.readyReplicas -ne 1 -or [int]$pgPost.spec.replicas -ne 1) {
-    throw "ECHEC VERIFICATION : Deployment postgres n'est plus 1/1 apres deploiement."
-}
-$flywayAfter = $null
-if (-not $SkipFlywayCheck) {
-    $flywayAfter = Get-FlywayState -Context $contract.KubernetesContext -Namespace $contract.Namespace
-    if (-not $flywayAfter.AllSuccess -or $flywayAfter.Count -lt 10) {
-        throw "ECHEC FLYWAY POST-DEPLOIEMENT : Etat Flyway invalide ($($flywayAfter.Raw))."
+    $postPodsRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments ((Get-KubectlBaseArgs -Context $contract.KubernetesContext -Namespace $contract.Namespace) + @(
+        "get", "pods", "-l", "app=smartcampus", "-o", "json", "--request-timeout=${RequestTimeoutSeconds}s"
+    ))
+    if ($postPodsRes.ExitCode -ne 0) {
+        throw "ECHEC VERIFICATION : Impossible de lire les pods smartcampus : $($postPodsRes.Output)"
     }
-    Write-Output "[PASS] PostgreSQL 1/1 et Flyway post-deploiement valides ($($flywayAfter.Raw))."
+    $postPods = @((($postPodsRes.Output | ConvertFrom-Json).items) | Where-Object { $_.status.phase -eq 'Running' -and -not $_.metadata.deletionTimestamp })
+    if ($postPods.Count -ne 3) {
+        throw "ECHEC VERIFICATION : Attendu 3 pods smartcampus en cours d'execution, trouve $($postPods.Count)."
+    }
+
+    $podEvidences = @()
+    foreach ($pod in $postPods) {
+        $pName = [string]$pod.metadata.name
+        $cs = $pod.status.containerStatuses | Where-Object { $_.name -eq 'smartcampus' } | Select-Object -First 1
+        if ($null -eq $cs -or $cs.ready -ne $true) {
+            throw "ECHEC VERIFICATION : Le pod '$pName' n'est pas Ready."
+        }
+        $rawImgId = [string]$cs.imageID
+        $extractedDigest = Extract-ImageSha256 -RuntimeImageId $rawImgId
+        if ($extractedDigest -ne $ExpectedPodDigest) {
+            throw "ECHEC IDENTITE IMAGE POD : Pod '$pName' execute imageID='$rawImgId' (digest='$extractedDigest'), attendu '$ExpectedPodDigest'."
+        }
+        $podSec = $pod.spec.securityContext
+        $cSpec  = $pod.spec.containers | Where-Object { $_.name -eq 'smartcampus' } | Select-Object -First 1
+        $cSec   = $cSpec.securityContext
+        $secOk = ($podSec.runAsNonRoot -eq $true) -and
+                 ([string]$podSec.seccompProfile.type -eq 'RuntimeDefault') -and
+                 ($cSec.allowPrivilegeEscalation -eq $false) -and
+                 ($cSec.readOnlyRootFilesystem -eq $true) -and
+                 (@($cSec.capabilities.drop) -contains 'ALL')
+        if (-not $secOk) {
+            throw "ECHEC POD SECURITY : Le pod '$pName' ne respecte pas le profil Pod Security restricted."
+        }
+        $podEvidences += [ordered]@{
+            name    = $pName
+            image   = [string]$cs.image
+            imageID = $rawImgId
+            digest  = $extractedDigest
+            ready   = $true
+        }
+    }
+    Write-Output "[PASS] 3/3 pods verifies : imageID correspond exactement a $ExpectedPodDigest et Pod Security restricted conforme."
+
+    $svcRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments ((Get-KubectlBaseArgs -Context $contract.KubernetesContext -Namespace $contract.Namespace) + @(
+        "get", "service", "smartcampus", "-o", "json", "--request-timeout=${RequestTimeoutSeconds}s"
+    ))
+    if ($svcRes.ExitCode -ne 0) {
+        throw "ECHEC VERIFICATION : Service 'smartcampus' introuvable : $($svcRes.Output)"
+    }
+    $svcObj = $svcRes.Output | ConvertFrom-Json
+    $svcPort = $svcObj.spec.ports | Where-Object { [int]$_.port -eq 80 } | Select-Object -First 1
+    if ($null -eq $svcPort -or ([string]$svcPort.targetPort -notin @("8080", "http"))) {
+        throw "ECHEC VERIFICATION : Service 'smartcampus' ne route pas le port 80 vers 8080."
+    }
+    Write-Output "[PASS] Service 'smartcampus' verifie : port 80 -> targetPort $($svcPort.targetPort)"
+
+    $pgPostRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments ((Get-KubectlBaseArgs -Context $contract.KubernetesContext -Namespace $contract.Namespace) + @(
+        "get", "deployment", "postgres", "-o", "json", "--request-timeout=${RequestTimeoutSeconds}s"
+    ))
+    $pgPost = $pgPostRes.Output | ConvertFrom-Json
+    if ([int]$pgPost.status.readyReplicas -ne 1 -or [int]$pgPost.spec.replicas -ne 1) {
+        throw "ECHEC VERIFICATION : Deployment postgres n'est plus 1/1 apres deploiement."
+    }
+
+    $flywayAfter = $null
+    if (-not $SkipFlywayCheck) {
+        $flywayAfter = Get-FlywayState -Context $contract.KubernetesContext -Namespace $contract.Namespace
+        if (-not $flywayAfter.AllSuccess -or $flywayAfter.Count -lt 10) {
+            throw "ECHEC FLYWAY POST-DEPLOIEMENT : Etat Flyway invalide ($($flywayAfter.Raw))."
+        }
+        Write-Output "[PASS] PostgreSQL 1/1 et Flyway post-deploiement valides ($($flywayAfter.Raw))."
+    }
+
+    $receipt['mutationState']   = "DEPLOY_SUCCEEDED"
+    $receipt['appliedRevision'] = $newRevision
+    $receipt['updatedAtUtc']    = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    Write-MutationReceipt -Receipt $receipt
+} catch {
+    $receipt['mutationState'] = "ROLLOUT_FAILED"
+    $receipt['updatedAtUtc']  = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    Write-MutationReceipt -Receipt $receipt
+    throw
 }
 
 $deployReport = [ordered]@{
-    generatedAtUtc       = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-    mode                 = "DEPLOY"
-    outcome              = "DEPLOY_SUCCEEDED"
-    deploymentSucceeded  = $true
-    clusterWriteExecuted = $true
-    kubernetesContext    = $contract.KubernetesContext
-    namespace            = $contract.Namespace
-    postgresPvcName      = $contract.PostgresPvcName
-    storageClassName     = $contract.StorageClassName
-    podSecurityEnforce   = $psaEnforce
-    gitCommitSha         = $GitCommitSha
-    sourceCiBuildNumber  = $SourceCiBuildNumber
-    previousRevision     = $prevRevision
-    previousImageRef     = $prevImageRef
-    newRevision          = $newRevision
-    deployedImageRef     = $trimmedImg
-    expectedPodDigest    = $ExpectedPodDigest
-    backendReadyReplicas = $readyReplicas
-    postgresReadyReplicas= 1
-    servicePortMapping   = "80->$($svcPort.targetPort)"
-    flywayBefore         = if ($flywayBefore) { $flywayBefore.Raw } else { "skipped" }
-    flywayAfter          = if ($flywayAfter) { $flywayAfter.Raw } else { "skipped" }
-    pods                 = $podEvidences
+    generatedAtUtc        = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    mode                  = "DEPLOY"
+    operationId           = $OperationId
+    outcome               = "DEPLOY_SUCCEEDED"
+    deploymentSucceeded   = $true
+    clusterWriteExecuted  = $true
+    kubernetesContext     = $contract.KubernetesContext
+    namespace             = $contract.Namespace
+    postgresPvcName       = $contract.PostgresPvcName
+    storageClassName      = $contract.StorageClassName
+    podSecurityEnforce    = $psaEnforce
+    gitCommitSha          = $GitCommitSha
+    sourceCiBuildNumber   = $SourceCiBuildNumber
+    previousRevision      = $prevRevision
+    previousImageRef      = $prevImageRef
+    newRevision           = $newRevision
+    deployedImageRef      = $trimmedImg
+    expectedPodDigest     = $ExpectedPodDigest
+    backendReadyReplicas  = $readyReplicas
+    postgresReadyReplicas = 1
+    servicePortMapping    = "80->$($svcPort.targetPort)"
+    flywayVerified        = $flywayVerified
+    flywayBefore          = if ($flywayBefore) { $flywayBefore.Raw } else { "UNVERIFIED_SKIPPED" }
+    flywayAfter           = if ($flywayAfter) { $flywayAfter.Raw } else { "UNVERIFIED_SKIPPED" }
+    pods                  = $podEvidences
 }
 
 if (-not [string]::IsNullOrWhiteSpace($OutputJson)) {

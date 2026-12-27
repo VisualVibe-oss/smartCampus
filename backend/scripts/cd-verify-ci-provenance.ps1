@@ -113,18 +113,13 @@ if (-not [string]::IsNullOrWhiteSpace($env:CHANGE_ID) -or -not [string]::IsNullO
     throw "REFUS PROVENANCE CI : Contexte Pull Request / fork detecte (CHANGE_ID='$($env:CHANGE_ID)', CHANGE_FORK='$($env:CHANGE_FORK)')."
 }
 
-# 2. Chargement des 5 artefacts CI obligatoires (+ manifeste CD optionnel si present)
+# 2. Chargement des 6 artefacts CI obligatoires (cd-release-manifest.json strictement obligatoire en Mission 30B)
 $ciSummary      = Read-RequiredJson "ci-summary.json"
+$cdManifest     = Read-RequiredJson "cd-release-manifest.json"
 $junitSummary   = Read-RequiredJson "junit-summary.json"
 $imageSummary   = Read-RequiredJson "docker-image-summary.json"
 $composeSummary = Read-RequiredJson "compose-smoke-summary.json"
 $tfSummary      = Read-RequiredJson "terraform-validate-summary.json"
-
-$cdManifestPath = Join-Path $ArtifactsDir "cd-release-manifest.json"
-$cdManifest = $null
-if (Test-Path -LiteralPath $cdManifestPath -PathType Leaf) {
-    $cdManifest = Read-RequiredJson "cd-release-manifest.json"
-}
 
 # 3. Controle ci-summary.json
 Assert-Condition ([string]$ciSummary.jobName -eq $ExpectedJobName) "ci-summary.json jobName invalide : '$($ciSummary.jobName)' (attendu '$ExpectedJobName')."
@@ -164,12 +159,21 @@ $resolvedRepoUrl = if (-not [string]::IsNullOrWhiteSpace($JenkinsSourceRepoUrl))
 }
 Assert-Condition (Test-TrustedRepoUrl -RepoUrl $resolvedRepoUrl -ExpectedSlug $ExpectedRepoSlug) "Depot Git source non autorise ou non verifie : '$resolvedRepoUrl' (attendu '$ExpectedRepoSlug')."
 
-if ($null -ne $cdManifest) {
-    Assert-Condition ($cdManifest.eligibleForCd -eq $true) "cd-release-manifest.json marque eligibleForCd != true."
-    Assert-Condition ([string]$cdManifest.sourceJobName -eq $ExpectedJobName) "cd-release-manifest.json sourceJobName incoherent."
-    Assert-Condition ([string]$cdManifest.sourceBuildNumber -eq $SourceBuildNumber) "cd-release-manifest.json sourceBuildNumber incoherent."
-    Assert-Condition ([string]$cdManifest.gitCommitSha -eq $ExpectedGitSha) "cd-release-manifest.json gitCommitSha incoherent."
-}
+# 3b. Verification stricte et obligatoire de cd-release-manifest.json (coherence complete avec Jenkins et tous les bilans)
+Assert-Condition ($cdManifest.eligibleForCd -eq $true) "cd-release-manifest.json marque eligibleForCd != true (livraison refusee)."
+Assert-Condition ([string]$cdManifest.ciResult -eq "SUCCESS") "cd-release-manifest.json ciResult refuse : '$($cdManifest.ciResult)' (attendu 'SUCCESS')."
+Assert-Condition ([string]$cdManifest.sourceJobName -eq $ExpectedJobName) "cd-release-manifest.json sourceJobName incoherent : '$($cdManifest.sourceJobName)' != '$ExpectedJobName'."
+Assert-Condition ([string]$cdManifest.sourceBuildNumber -eq $SourceBuildNumber) "cd-release-manifest.json sourceBuildNumber incoherent : '$($cdManifest.sourceBuildNumber)' != '$SourceBuildNumber'."
+Assert-Condition ([string]$cdManifest.sourceBuildUrl -eq [string]$ciSummary.buildUrl) "cd-release-manifest.json sourceBuildUrl incoherent avec ci-summary.json."
+Assert-Condition ([string]$cdManifest.gitCommitSha -eq $ExpectedGitSha) "cd-release-manifest.json gitCommitSha incoherent : '$($cdManifest.gitCommitSha)' != '$ExpectedGitSha'."
+Assert-Condition (Test-TrustedMainBranch -BranchValue ([string]$cdManifest.gitBranch)) "cd-release-manifest.json indique une branche non autorisee : '$($cdManifest.gitBranch)'."
+Assert-Condition (Test-TrustedRepoUrl -RepoUrl ([string]$cdManifest.gitRepoUrl) -ExpectedSlug $ExpectedRepoSlug) "cd-release-manifest.json indique un depot Git non autorise : '$($cdManifest.gitRepoUrl)'."
+Assert-Condition ([string]$cdManifest.imageRef -eq [string]$imageSummary.imageRef) "cd-release-manifest.json imageRef incoherent avec docker-image-summary.json."
+Assert-Condition ([string]$cdManifest.imageTag -eq [string]$imageSummary.imageTag) "cd-release-manifest.json imageTag incoherent avec docker-image-summary.json."
+Assert-Condition ([string]$cdManifest.imageId -eq [string]$imageSummary.imageId) "cd-release-manifest.json imageId incoherent avec docker-image-summary.json."
+Assert-Condition ($cdManifest.terraformValidated -eq $true) "cd-release-manifest.json terraformValidated != true."
+Assert-Condition ([string]$cdManifest.cleanupStatus -eq "PASSED" -and $cdManifest.cleanupAnomaly -eq $false) "cd-release-manifest.json cleanupStatus/cleanupAnomaly non conforme."
+Assert-Condition ($cdManifest.controlledFailureDrill -eq $false) "cd-release-manifest.json controlledFailureDrill != false."
 
 # 4. Controle junit-summary.json contre la reference centralisee (232 + 163 = 395 par defaut)
 $minSurefire = 232

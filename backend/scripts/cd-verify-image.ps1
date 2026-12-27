@@ -1,18 +1,21 @@
 <#
 .SYNOPSIS
-    Verifie la tracabilite stricte de l'image Docker validee par la CI sans jamais la reconstruire (SC-47).
+    Verifie la tracabilite stricte de l'image Docker validee par la CI sans jamais la reconstruire (SC-47 / Mission 30B).
 .DESCRIPTION
     - Ne lance JAMAIS 'docker build'.
     - Lit docker-image-summary.json, controle SHA Git complet (40 hex), tag 'sha-<SHA>' et imageId (sha256:...).
     - Refuse 'latest', 'sha-replace-me', tout tag mutable et toute publication vers un registre public.
+    - En mode 'registry' :
+        * Verifie OBLIGATOIREMENT la liste positive versionnee (infra/cd/contracts/registry-allowlist.json,
+          geree hors parametres de build) AVANT tout acces aux credentials ou appel docker login/push.
+        * Bloque immediatement si registryModeEnabled != true ou si l'hote n'est pas dans allowedPrivateRegistries.
+        * En mode -VerifyOnly (utilise en DRY_RUN_ONLY ou avant approbation humaine) : verifie uniquement
+          l'image locale et la politique sans jamais executer docker login/tag/push.
+        * Sans -VerifyOnly (post-approbation uniquement) : pousse l'image locale deja verifiee via stdin,
+          capture le digest immuable (@sha256:...) et retourne la reference deployable par digest.
     - En mode 'local-docker-desktop' :
-        Verifie que l'image locale existe dans Docker Desktop avec EXACTEMENT le meme ID et les memes labels OCI,
-        et prouve que le noeud Kubernetes docker-desktop partage le runtime Docker (docker://...) ou dispose du meme digest.
-        Marque externalRegistryPublish = false (critere publication SC-47 reste ouvert).
-    - En mode 'registry' (registre prive autorise uniquement) :
-        Pousse l'image locale deja verifiee (sans reconstruction) vers le registre prive autorise via
-        un identifiant Jenkins distinct (stdin, jamais en clair dans les arguments), capture le digest immuable
-        (@sha256:...) et retourne la reference deployable par digest.
+        * Verifie l'image locale (ID + labels OCI) et le noeud Kubernetes docker-desktop (docker://...).
+        * Marque externalRegistryPublish = false et sc47PublishCriterionMet = false.
 #>
 param(
     [Parameter(Mandatory = $true)]
@@ -30,11 +33,13 @@ param(
     [ValidateSet("local-docker-desktop", "registry")]
     [string]$DeliveryMode = "local-docker-desktop",
 
+    [string]$RegistryAllowlistPath = "",
     [string]$PrivateRegistryHost = "",
     [string]$PrivateRegistryNamespace = "smartcampus",
     [string]$RegistryUsername = "",
     [string]$RegistryPasswordEnvVar = "",
     [string]$KubeconfigPath = "",
+    [switch]$VerifyOnly,
     [string]$OutputJson = ""
 )
 
@@ -63,7 +68,7 @@ function Invoke-NativeCapture {
     }
 }
 
-Write-Output "=== Verification de l'identite d'image Docker (mode=$DeliveryMode, sans reconstruction) ==="
+Write-Output "=== Verification de l'identite d'image Docker (mode=$DeliveryMode, verifyOnly=$([bool]$VerifyOnly), sans reconstruction) ==="
 
 if ($ExpectedGitSha -notmatch '^[0-9a-f]{40}$') {
     throw "REFUS IMAGE : ExpectedGitSha invalide (40 caracteres hex requis) : '$ExpectedGitSha'."
@@ -123,75 +128,111 @@ $externalPublished = $false
 $nodeRuntime = ""
 
 if ($DeliveryMode -eq "registry") {
-    if ([string]::IsNullOrWhiteSpace($PrivateRegistryHost)) {
-        throw "REFUS PUBLICATION : Mode 'registry' demande sans PrivateRegistryHost autorise."
+    # Liste positive versionnee obligatoire hors parametres de build
+    if ([string]::IsNullOrWhiteSpace($RegistryAllowlistPath)) {
+        $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+        $RegistryAllowlistPath = Join-Path $repoRoot "infra\cd\contracts\registry-allowlist.json"
     }
-    $regHost = $PrivateRegistryHost.Trim().ToLower()
+    if (-not (Test-Path -LiteralPath $RegistryAllowlistPath -PathType Leaf)) {
+        throw "REFUS PUBLICATION : Fichier de liste positive des registres prives introuvable : $RegistryAllowlistPath"
+    }
+    $allowCfg = Get-Content -LiteralPath $RegistryAllowlistPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($allowCfg.registryModeEnabled -ne $true) {
+        throw "REFUS PUBLICATION : Le mode registre prive est desactive dans la liste positive versionnee ($RegistryAllowlistPath). Aucun credential demande ni aucune publication effectuee."
+    }
+
+    $allowedHosts = @()
+    foreach ($entry in @($allowCfg.allowedPrivateRegistries)) {
+        if ($entry -is [string] -and -not [string]::IsNullOrWhiteSpace($entry)) {
+            $allowedHosts += $entry.Trim().ToLower()
+        } elseif ($null -ne $entry -and $entry.PSObject.Properties['host'] -and -not [string]::IsNullOrWhiteSpace([string]$entry.host)) {
+            $allowedHosts += ([string]$entry.host).Trim().ToLower()
+        }
+    }
+    if ($allowedHosts.Count -eq 0) {
+        throw "REFUS PUBLICATION : Aucun registre prive autorise dans '$RegistryAllowlistPath'. Publication bloquee avant acces aux credentials."
+    }
+
+    $regHost = if (-not [string]::IsNullOrWhiteSpace($PrivateRegistryHost)) {
+        $PrivateRegistryHost.Trim().ToLower()
+    } else {
+        $allowedHosts[0]
+    }
+
     # Interdire toute publication publique accidentelle
     $forbiddenPublic = @("docker.io", "index.docker.io", "registry-1.docker.io", "hub.docker.com", "ghcr.io", "quay.io", "gcr.io")
     if ($regHost -in $forbiddenPublic -or $regHost -match '(^|\.)docker\.io$') {
         throw "REFUS SECURITE : Publication publique strictement interdite ('$regHost'). Seul un registre prive de test autorise peut etre utilise."
     }
-    if ([string]::IsNullOrWhiteSpace($RegistryUsername) -or [string]::IsNullOrWhiteSpace($RegistryPasswordEnvVar)) {
-        throw "REFUS PUBLICATION : Identifiant Jenkins dedie requis pour le registre prive ('$regHost')."
-    }
-    $regPassword = [Environment]::GetEnvironmentVariable($RegistryPasswordEnvVar)
-    if ([string]::IsNullOrWhiteSpace($regPassword)) {
-        throw "REFUS PUBLICATION : Variable d'environnement d'identifiant registre '$RegistryPasswordEnvVar' absente ou vide."
+    if ($regHost -notin $allowedHosts) {
+        throw "REFUS PUBLICATION : Le registre '$regHost' ne figure pas dans la liste positive versionnee ($RegistryAllowlistPath). Publication bloquee avant acces aux credentials."
     }
 
-    $remoteTagRef = "${regHost}/${PrivateRegistryNamespace}/smartcampus-backend:${expectedTag}"
+    if ($VerifyOnly) {
+        Write-Output "[PASS] Mode -VerifyOnly : registre prive '$regHost' autorise dans la liste positive ; aucune authentification ni publication executee avant approbation humaine."
+        $deployImageRef = "${regHost}/${PrivateRegistryNamespace}/smartcampus-backend:${expectedTag}"
+    } else {
+        if ([string]::IsNullOrWhiteSpace($RegistryUsername) -or [string]::IsNullOrWhiteSpace($RegistryPasswordEnvVar)) {
+            throw "REFUS PUBLICATION : Identifiant Jenkins dedie requis pour le registre prive ('$regHost')."
+        }
+        $regPassword = [Environment]::GetEnvironmentVariable($RegistryPasswordEnvVar)
+        if ([string]::IsNullOrWhiteSpace($regPassword)) {
+            throw "REFUS PUBLICATION : Variable d'environnement d'identifiant registre '$RegistryPasswordEnvVar' absente ou vide."
+        }
 
-    # Login via stdin (jamais en argument), tag + push de l'image deja verifiee, logout dans finally
-    $prev = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        $loginOut = $regPassword | & docker login $regHost -u $RegistryUsername --password-stdin 2>&1
-        $loginCode = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $prev
-        $regPassword = $null
-    }
-    if ($loginCode -ne 0) {
-        throw "REFUS PUBLICATION : Echec authentification sur le registre prive '$regHost' (exit=$loginCode)."
-    }
+        $remoteTagRef = "${regHost}/${PrivateRegistryNamespace}/smartcampus-backend:${expectedTag}"
 
-    try {
-        $tagRes = Invoke-NativeCapture -FilePath "docker" -Arguments @("tag", $localId, $remoteTagRef)
-        if ($tagRes.ExitCode -ne 0) {
-            throw "Echec docker tag vers '$remoteTagRef' : $($tagRes.Output)"
+        # Login via stdin (jamais en argument), tag + push de l'image deja verifiee, logout dans finally
+        $prev = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $loginOut = $regPassword | & docker login $regHost -u $RegistryUsername --password-stdin 2>&1
+            $loginCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prev
+            $regPassword = $null
         }
-        $pushRes = Invoke-NativeCapture -FilePath "docker" -Arguments @("push", $remoteTagRef)
-        if ($pushRes.ExitCode -ne 0) {
-            throw "Echec docker push vers '$remoteTagRef' : $($pushRes.Output)"
+        if ($loginCode -ne 0) {
+            throw "REFUS PUBLICATION : Echec authentification sur le registre prive '$regHost' (exit=$loginCode)."
         }
-        $pushedInspect = Invoke-NativeCapture -FilePath "docker" -Arguments @("image", "inspect", "--format", "{{json .RepoDigests}}", $remoteTagRef)
-        if ($pushedInspect.ExitCode -ne 0) {
-            throw "Impossible de lire le RepoDigest apres publication : $($pushedInspect.Output)"
-        }
-        $parsedDigests = $pushedInspect.Output | ConvertFrom-Json
-        $repoDigests = @()
-        foreach ($item in $parsedDigests) {
-            if ($item -is [System.Array]) {
-                foreach ($sub in $item) { if ($null -ne $sub) { $repoDigests += [string]$sub } }
-            } elseif ($null -ne $item) {
-                $repoDigests += [string]$item
+
+        try {
+            $tagRes = Invoke-NativeCapture -FilePath "docker" -Arguments @("tag", $localId, $remoteTagRef)
+            if ($tagRes.ExitCode -ne 0) {
+                throw "Echec docker tag vers '$remoteTagRef' : $($tagRes.Output)"
             }
+            $pushRes = Invoke-NativeCapture -FilePath "docker" -Arguments @("push", $remoteTagRef)
+            if ($pushRes.ExitCode -ne 0) {
+                throw "Echec docker push vers '$remoteTagRef' : $($pushRes.Output)"
+            }
+            $pushedInspect = Invoke-NativeCapture -FilePath "docker" -Arguments @("image", "inspect", "--format", "{{json .RepoDigests}}", $remoteTagRef)
+            if ($pushedInspect.ExitCode -ne 0) {
+                throw "Impossible de lire le RepoDigest apres publication : $($pushedInspect.Output)"
+            }
+            $parsedDigests = $pushedInspect.Output | ConvertFrom-Json
+            $repoDigests = @()
+            foreach ($item in $parsedDigests) {
+                if ($item -is [System.Array]) {
+                    foreach ($sub in $item) { if ($null -ne $sub) { $repoDigests += [string]$sub } }
+                } elseif ($null -ne $item) {
+                    $repoDigests += [string]$item
+                }
+            }
+            $matchingDigest = [string]($repoDigests | Where-Object { $_ -like "${regHost}/${PrivateRegistryNamespace}/smartcampus-backend@sha256:*" } | Select-Object -First 1)
+            if ([string]::IsNullOrWhiteSpace($matchingDigest)) {
+                throw "REFUS PUBLICATION : Digest immuable introuvable apres push sur '$regHost'."
+            }
+            $deployImageRef = $matchingDigest
+            if ($matchingDigest -match '(sha256:[0-9a-f]{64})$') {
+                $expectedPodDigest = $Matches[1]
+            } else {
+                throw "REFUS PUBLICATION : Format de digest invalide : '$matchingDigest'."
+            }
+            $externalPublished = $true
+            Write-Output "[PASS] Image validee publiee sur registre prive et verrouillee par digest : $deployImageRef"
+        } finally {
+            $null = Invoke-NativeCapture -FilePath "docker" -Arguments @("logout", $regHost)
         }
-        $matchingDigest = [string]($repoDigests | Where-Object { $_ -like "${regHost}/${PrivateRegistryNamespace}/smartcampus-backend@sha256:*" } | Select-Object -First 1)
-        if ([string]::IsNullOrWhiteSpace($matchingDigest)) {
-            throw "REFUS PUBLICATION : Digest immuable introuvable apres push sur '$regHost'."
-        }
-        $deployImageRef = $matchingDigest
-        if ($matchingDigest -match '(sha256:[0-9a-f]{64})$') {
-            $expectedPodDigest = $Matches[1]
-        } else {
-            throw "REFUS PUBLICATION : Format de digest invalide : '$matchingDigest'."
-        }
-        $externalPublished = $true
-        Write-Output "[PASS] Image validee publiee sur registre prive et verrouillee par digest : $deployImageRef"
-    } finally {
-        $null = Invoke-NativeCapture -FilePath "docker" -Arguments @("logout", $regHost)
     }
 } else {
     # Mode local-docker-desktop : verifier que le noeud docker-desktop accede bien au runtime Docker local
@@ -223,6 +264,7 @@ $result = [ordered]@{
     verifiedAtUtc           = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
     passed                  = $true
     deliveryMode            = $DeliveryMode
+    verifyOnly              = [bool]$VerifyOnly
     rebuiltForCd            = $false
     externalRegistryPublish = $externalPublished
     sc47PublishCriterionMet = $externalPublished

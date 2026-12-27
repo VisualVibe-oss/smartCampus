@@ -149,6 +149,11 @@ $token = $null
 
 function Start-ServicePortForward {
     param([int]$LocalPort)
+    # Controle RBAC explicite de la sous-ressource pods/portforward avant port-forward
+    $canPf = Invoke-NativeCapture -FilePath "kubectl" -Arguments ((Get-KubectlArgs) + @("auth", "can-i", "create", "pods", "--subresource=portforward", "--request-timeout=15s"))
+    if ($canPf.ExitCode -ne 0 -or (($canPf.Output -split "`r?`n")[0].Trim().ToLower() -ne "yes")) {
+        throw "REFUS RBAC SMOKE : Droit 'create pods --subresource=portforward' manquant dans '$Namespace' (role optionnel smartcampus-cd-smoke-portforward-role requis)."
+    }
     $kArgs = @("--context", $KubernetesContext, "-n", $Namespace)
     if (-not [string]::IsNullOrWhiteSpace($KubeconfigPath)) { $kArgs += @("--kubeconfig", $KubeconfigPath) }
     $kArgs += @("port-forward", "--address", "127.0.0.1", "svc/smartcampus", "${LocalPort}:80")
