@@ -23,12 +23,15 @@
 **/*.env
 !**/.env.example
 
-# Cles privees et certificats sensibles
+# Cles privees, kubeconfig et certificats sensibles
 **/*.pem
 **/*.key
+**/*.crt
 **/*.p12
 **/*.jks
 **/*.pfx
+**/kubeconfig
+**/*.kubeconfig
 
 # Sauvegardes et dumps PostgreSQL
 **/*.bak
@@ -52,13 +55,15 @@ k8s/*.env
 k8s/.env
 k8s/.env.*
 
-# Terraform — caches, etats, plans et variables locales
+# Terraform — caches, etats, plans, backends locaux et variables locales
 **/.terraform
 **/.terraform/
 **/*.tfstate
 **/*.tfstate.*
 **/*.tfvars
 **/*.tfvars.json
+**/*.tfbackend
+**/backend.hcl
 **/tfplan
 **/*.tfplan
 **/crash.log

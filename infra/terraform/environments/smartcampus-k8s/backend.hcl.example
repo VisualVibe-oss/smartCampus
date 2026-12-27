@@ -1,0 +1,11 @@
+# Exemple de configuration locale du backend d'etat Terraform (hors depot Git et hors workspace Jenkins).
+# Copier vers backend.hcl (ignore par Git) puis initialiser avec :
+#   terraform init -input=false -lockfile=readonly -backend-config=backend.hcl
+#
+# Adapter le chemin vers un repertoire prive a acces restreint sur votre poste.
+# Exemple Windows :
+#   path = "C:/Users/<utilisateur>/.smartcampus-state/terraform/smartcampus-k8s/terraform.tfstate"
+# Exemple Linux / macOS :
+#   path = "/home/<utilisateur>/.smartcampus-state/terraform/smartcampus-k8s/terraform.tfstate"
+
+path = "C:/Users/REMPLACER_UTILISATEUR/.smartcampus-state/terraform/smartcampus-k8s/terraform.tfstate"
