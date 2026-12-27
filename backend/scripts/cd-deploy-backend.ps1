@@ -200,6 +200,51 @@ function Test-FilteredTerraformContract {
     }
 }
 
+function Invoke-KubectlCanI {
+    param([string[]]$Arguments)
+
+    # Deux flux natifs distincts : un avertissement ne doit jamais devenir la decision RBAC.
+    $process = New-Object System.Diagnostics.Process
+    try {
+        $start = $process.StartInfo
+        $start.FileName = (Get-Command kubectl -CommandType Application -ErrorAction Stop).Source
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        $start.RedirectStandardOutput = $true
+        $start.RedirectStandardError = $true
+        if ($start.PSObject.Properties['ArgumentList']) {
+            foreach ($arg in $Arguments) { $start.ArgumentList.Add($arg) }
+        } else {
+            # .NET Framework (Windows PowerShell 5.1) ne fournit pas ArgumentList.
+            # Aucun guillemet dans un chemin Windows. Doubler les \ precedant le guillemet final.
+            $start.Arguments = ($Arguments | ForEach-Object {
+                if ($_ -match '["\r\n]') { throw "Argument kubectl invalide" }
+                if ($_ -match '\s') { '"' + ($_ -replace '(\\+)$', '$1$1') + '"' } else { $_ }
+            }) -join ' '
+        }
+
+        $null = $process.Start()
+        # Vider les deux pipes simultanement, y compris si stderr remplit son tampon.
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        $process.WaitForExit()
+        $code = $process.ExitCode
+        $answer = $stdout.GetAwaiter().GetResult().Trim()
+        $diagnostic = $stderr.GetAwaiter().GetResult().Trim()
+    } catch {
+        # Ne pas exposer les arguments ou le chemin du fichier d'identification dans Jenkins.
+        return [PSCustomObject]@{ Allowed = $false; ExitCode = 127; Category = "InvocationError" }
+    } finally {
+        $process.Dispose()
+    }
+
+    $unexpected = @($diagnostic -split "`r?`n" | Where-Object { $_.Trim() -and $_ -notmatch '^Warning:\s+.+' })
+    $allowed = $code -eq 0 -and $answer -ceq 'yes' -and $unexpected.Count -eq 0
+    $category = if ($allowed) { "Allowed" } else { Get-KubectlErrorCategory -OutputText "$diagnostic`n$answer" }
+    if ($category -eq 'OtherError' -and $answer -ceq 'no') { $category = 'Denied' }
+    return [PSCustomObject]@{ Allowed = $allowed; ExitCode = $code; Category = $category }
+}
+
 function Test-CdRbacPermissions {
     param(
         [string]$Context,
@@ -241,16 +286,15 @@ function Test-CdRbacPermissions {
         }
         $cmdArgs += "--request-timeout=${RequestTimeoutSeconds}s"
 
-        $res = Invoke-NativeCapture -FilePath "kubectl" -Arguments $cmdArgs
-        $ans = ($res.Output -split "`r?`n")[0].Trim().ToLower()
-        if ($res.ExitCode -ne 0 -or $ans -ne "yes") {
-            $cat = Get-KubectlErrorCategory -OutputText $res.Output
+        $res = Invoke-KubectlCanI -Arguments $cmdArgs
+        if (-not $res.Allowed) {
+            $cat = $res.Category
             if ($cat -in @("ClusterUnreachable", "Timeout")) {
-                throw "REFUS CLUSTER ($cat) : impossible de verifier les droits RBAC sur '$Context/$Namespace' : $($res.Output)"
+                throw "REFUS CLUSTER ($cat) : impossible de verifier les droits RBAC sur '$Context/$Namespace' ($($perm.Label), exit=$($res.ExitCode))."
             }
             $subTxt = if ($perm.Subresource) { " --subresource=$($perm.Subresource)" } else { "" }
             $scopeTxt = if ($perm.Namespaced) { "namespace=$Namespace" } else { "cluster-scoped" }
-            $missing.Add("$($perm.Label) (verb=$($perm.Verb), resource=$($perm.Resource)$subTxt, $scopeTxt)")
+            $missing.Add("$($perm.Label) (verb=$($perm.Verb), resource=$($perm.Resource)$subTxt, $scopeTxt, $cat, exit=$($res.ExitCode))")
         }
     }
     if ($missing.Count -gt 0) {
