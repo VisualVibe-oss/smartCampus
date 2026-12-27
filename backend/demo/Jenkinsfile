@@ -80,7 +80,7 @@ pipeline {
                     }
 
                     // Checkout unique a la racine du depot (corrige le double checkout SCM)
-                    checkout scm
+                    def scmVars = checkout scm
 
                     def requiredRootFiles = [
                         'backend/Dockerfile',
@@ -108,7 +108,10 @@ pipeline {
                         env.GIT_REMOTE_URL = powershell(script: '$ErrorActionPreference="Continue"; $u = (git config --get remote.origin.url); if ($u) { $u.Trim() } else { "" }', returnStdout: true).trim()
                         env.BUILD_DATE_UTC = powershell(script: '(Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")', returnStdout: true).trim()
                     }
-                    env.GIT_BRANCH_REF = (env.GIT_BRANCH ?: env.BRANCH_NAME ?: 'unknown').trim()
+                    env.GIT_BRANCH_REF = (scmVars?.GIT_BRANCH ?: env.GIT_BRANCH ?: env.BRANCH_NAME ?: 'unknown').trim()
+                    if (!env.GIT_REMOTE_URL && scmVars?.GIT_URL) {
+                        env.GIT_REMOTE_URL = scmVars.GIT_URL.trim()
+                    }
 
                     if (!env.GIT_FULL_SHA || env.GIT_FULL_SHA.length() != 40) {
                         error("SHA Git complet invalide : '${env.GIT_FULL_SHA}'")
