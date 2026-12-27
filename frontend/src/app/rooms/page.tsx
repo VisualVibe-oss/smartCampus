@@ -1,33 +1,225 @@
 "use client";
 
-import React, { useId, useMemo, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
 import { Building2, ChevronRight, RotateCcw, Search, Users } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
-import { ApiUnavailableState, EmptyState } from "@/components/StateView";
+import {
+  AccessDeniedState,
+  EmptyState,
+  ErrorState,
+  LoadingPageSkeleton,
+} from "@/components/StateView";
 import { useSmartCampus } from "@/context/SmartCampusContext";
+import { ApiBoundaryError } from "@/lib/api-boundary";
+import { getRoleLabel } from "@/lib/format";
+import {
+  buildRoomSearchQueryParams,
+  EMPTY_ROOM_FILTERS,
+  hasAnyActiveFilter,
+  hasFilterErrors,
+  parseRoomSearchFromUrlParams,
+  validateRoomSearchFilters,
+  type RoomFilterValidationErrors,
+  type RoomSearchFilters,
+} from "@/lib/rooms-api";
+import type { RoomCatalogueResponse } from "@/types/contracts";
 
-export default function RoomsCataloguePage() {
-  const { appMode, publicRooms, equipments } = useSmartCampus();
+function isAbortError(error: unknown): boolean {
+  return (
+    (error instanceof DOMException && error.name === "AbortError") ||
+    (error instanceof Error && error.name === "AbortError")
+  );
+}
 
-  const [query, setQuery] = useState("");
-  const [building, setBuilding] = useState("ALL");
-  const [minCapacity, setMinCapacity] = useState("");
-  const [equipmentId, setEquipmentId] = useState("ALL");
+function RoomsCatalogueContent() {
+  const router = useRouter();
+  const routerRef = useRef(router);
+  routerRef.current = router;
+  const searchParams = useSearchParams();
+  const {
+    appMode,
+    currentUser,
+    publicRooms,
+    equipments,
+    knownApiBuildings,
+    fetchApiRooms,
+    fetchApiEquipments,
+  } = useSmartCampus();
+
+  const initialFilters = useMemo(
+    () => parseRoomSearchFromUrlParams(new URLSearchParams(searchParams.toString())),
+    // Initialisation au montage ; les changements ultérieurs sont pilotés par les contrôles
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
+
+  const [filters, setFilters] = useState<RoomSearchFilters>(initialFilters);
+  const [validationErrors, setValidationErrors] = useState<RoomFilterValidationErrors>(() =>
+    validateRoomSearchFilters(initialFilters)
+  );
+
+  // État API réel (utilisé uniquement quand appMode === "api")
+  const [apiRooms, setApiRooms] = useState<RoomCatalogueResponse[]>([]);
+  const [loading, setLoading] = useState<boolean>(appMode === "api");
+  const [apiError, setApiError] = useState<{ kind: "error" | "forbidden"; message: string } | null>(
+    null
+  );
+  const [hasLoadedOnce, setHasLoadedOnce] = useState<boolean>(false);
+  const [campusHasZeroActiveRooms, setCampusHasZeroActiveRooms] = useState<boolean>(false);
+
+  const requestSeqRef = useRef<number>(0);
+  const activeAbortRef = useRef<AbortController | null>(null);
+  const lastFetchedQueryKeyRef = useRef<string | null>(null);
 
   const searchId = useId();
+  const nameErrorId = useId();
   const buildingId = useId();
   const capacityId = useId();
+  const capacityErrorId = useId();
   const equipmentSelectId = useId();
+  const equipmentErrorId = useId();
 
-  const buildings = useMemo(() => {
+  // Chargement des options d'équipements depuis GET /api/equipment (autorisé pour tous les rôles)
+  useEffect(() => {
+    if (appMode !== "api" || !currentUser || equipments.length > 0) {
+      return;
+    }
+    const controller = new AbortController();
+    void fetchApiEquipments(controller.signal).catch(() => {
+      // Non bloquant : la liste principale reste exploitable si /api/equipment échoue.
+    });
+    return () => controller.abort();
+  }, [appMode, currentUser, equipments.length, fetchApiEquipments]);
+
+  const executeApiSearch = useCallback(
+    async (targetFilters: RoomSearchFilters, options: { force?: boolean } = {}) => {
+      if (appMode !== "api" || !currentUser) {
+        return;
+      }
+
+      const errors = validateRoomSearchFilters(targetFilters);
+      setValidationErrors(errors);
+      if (hasFilterErrors(errors)) {
+        setLoading(false);
+        return;
+      }
+
+      const params = buildRoomSearchQueryParams(targetFilters);
+      const queryKey = params.toString();
+
+      if (!options.force && lastFetchedQueryKeyRef.current === queryKey) {
+        return;
+      }
+
+      // Synchronise l'URL pour conserver les critères lors du retour depuis /rooms/[id]
+      const nextUrl = queryKey ? `/rooms?${queryKey}` : "/rooms";
+      routerRef.current.replace(nextUrl, { scroll: false });
+
+      activeAbortRef.current?.abort();
+      const controller = new AbortController();
+      activeAbortRef.current = controller;
+      const mySeq = ++requestSeqRef.current;
+
+      setLoading(true);
+      setApiError(null);
+
+      try {
+        const rooms = await fetchApiRooms(targetFilters, controller.signal);
+        if (requestSeqRef.current !== mySeq) {
+          return;
+        }
+        lastFetchedQueryKeyRef.current = queryKey;
+        setApiRooms(rooms);
+        setHasLoadedOnce(true);
+        if (!hasAnyActiveFilter(targetFilters)) {
+          setCampusHasZeroActiveRooms(rooms.length === 0);
+        } else if (rooms.length > 0) {
+          setCampusHasZeroActiveRooms(false);
+        }
+      } catch (error) {
+        if (isAbortError(error) || requestSeqRef.current !== mySeq) {
+          return;
+        }
+        if (error instanceof ApiBoundaryError) {
+          if (error.status === 401 || error.code === "SESSION_EXPIRED") {
+            return;
+          }
+          if (error.status === 403 || error.code === "FORBIDDEN") {
+            setApiError({ kind: "forbidden", message: error.message });
+            return;
+          }
+          setApiError({ kind: "error", message: error.message });
+          return;
+        }
+        setApiError({
+          kind: "error",
+          message: "Impossible de charger le catalogue des salles pour le moment.",
+        });
+      } finally {
+        if (requestSeqRef.current === mySeq) {
+          setLoading(false);
+        }
+      }
+    },
+    [appMode, currentUser, fetchApiRooms]
+  );
+
+  // Déclenche la recherche API avec anti-rebond léger sur les saisies texte
+  useEffect(() => {
+    if (appMode !== "api" || !currentUser) {
+      return;
+    }
+    const errors = validateRoomSearchFilters(filters);
+    setValidationErrors(errors);
+    if (hasFilterErrors(errors)) {
+      activeAbortRef.current?.abort();
+      setLoading(false);
+      return;
+    }
+    const delayMs = lastFetchedQueryKeyRef.current === null ? 0 : 220;
+    const timer = setTimeout(() => {
+      void executeApiSearch(filters);
+    }, delayMs);
+    return () => clearTimeout(timer);
+  }, [appMode, currentUser, filters, executeApiSearch]);
+
+  // Charge les options de bâtiments si l'arrivée sur /rooms comporte déjà un filtre building
+  useEffect(() => {
+    if (
+      appMode !== "api" ||
+      !currentUser ||
+      knownApiBuildings.length > 1 ||
+      !hasAnyActiveFilter(initialFilters)
+    ) {
+      return;
+    }
+    const controller = new AbortController();
+    void fetchApiRooms({}, controller.signal).catch(() => {
+      // Non bloquant : la liste filtrée principale gère l'erreur si nécessaire.
+    });
+    return () => controller.abort();
+  }, [appMode, currentUser, knownApiBuildings.length, initialFilters, fetchApiRooms]);
+
+  useEffect(() => {
+    return () => {
+      activeAbortRef.current?.abort();
+    };
+  }, []);
+
+  // Mode démo : filtrage client local identique à UI-01
+  const demoBuildings = useMemo(() => {
     const unique = new Set(publicRooms.map((room) => room.building));
     return Array.from(unique).sort((a, b) => a.localeCompare(b, "fr"));
   }, [publicRooms]);
 
-  const filteredRooms = useMemo(() => {
-    const normalizedQuery = query.trim().toLowerCase();
-    const minCapNumber = minCapacity.trim() ? Number(minCapacity) : null;
+  const demoFilteredRooms = useMemo(() => {
+    if (appMode !== "demo") {
+      return [];
+    }
+    const normalizedQuery = filters.name.trim().toLowerCase();
+    const minCapNumber = filters.minCapacity.trim() ? Number(filters.minCapacity) : null;
 
     return publicRooms.filter((room) => {
       if (normalizedQuery) {
@@ -39,216 +231,340 @@ export default function RoomsCataloguePage() {
           return false;
         }
       }
-      if (building !== "ALL" && room.building !== building) {
+      if (filters.building && room.building !== filters.building) {
         return false;
       }
       if (minCapNumber !== null && !Number.isNaN(minCapNumber) && room.capacity < minCapNumber) {
         return false;
       }
-      if (equipmentId !== "ALL" && !room.equipment.some((item) => item.id === equipmentId)) {
+      if (
+        filters.equipmentId &&
+        !room.equipment.some((item) => item.id === filters.equipmentId)
+      ) {
         return false;
       }
       return true;
     });
-  }, [publicRooms, query, building, minCapacity, equipmentId]);
+  }, [appMode, publicRooms, filters]);
 
-  const hasActiveFilters =
-    query.trim().length > 0 ||
-    building !== "ALL" ||
-    minCapacity.trim().length > 0 ||
-    equipmentId !== "ALL";
+  const buildings = useMemo(() => {
+    const base = appMode === "api" ? knownApiBuildings : demoBuildings;
+    if (filters.building && !base.includes(filters.building)) {
+      return [...base, filters.building].sort((a, b) => a.localeCompare(b, "fr"));
+    }
+    return base;
+  }, [appMode, knownApiBuildings, demoBuildings, filters.building]);
 
-  const resetFilters = () => {
-    setQuery("");
-    setBuilding("ALL");
-    setMinCapacity("");
-    setEquipmentId("ALL");
+  const displayedRooms = appMode === "api" ? apiRooms : demoFilteredRooms;
+  const activeFilterCount = hasAnyActiveFilter(filters);
+  const currentQueryString = useMemo(
+    () =>
+      hasFilterErrors(validationErrors)
+        ? ""
+        : buildRoomSearchQueryParams(filters).toString(),
+    [filters, validationErrors]
+  );
+
+  const handleResetFilters = () => {
+    setFilters(EMPTY_ROOM_FILTERS);
+    setValidationErrors({});
+    if (appMode === "api") {
+      lastFetchedQueryKeyRef.current = null;
+      void executeApiSearch(EMPTY_ROOM_FILTERS, { force: true });
+    }
   };
+
+  const handleSubmitForm = (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (appMode === "api") {
+      void executeApiSearch(filters, { force: true });
+    }
+  };
+
+  const buildRoomHref = (roomId: string) =>
+    currentQueryString
+      ? `/rooms/${encodeURIComponent(roomId)}?from=${encodeURIComponent(currentQueryString)}`
+      : `/rooms/${encodeURIComponent(roomId)}`;
 
   return (
     <AppShell pageTitle="Catalogue des salles">
       <div className="page-header">
         <h1 className="page-title">Catalogue des salles</h1>
         <p className="page-subtitle">
-          Consulte les salles actives du campus, filtre par capacité ou équipement et vérifie une
+          Consulte les salles actives du campus, combine les filtres de recherche et vérifie une
           fenêtre de 168 heures.
         </p>
       </div>
 
-      {appMode === "api" ? (
-        <ApiUnavailableState
-          title="Catalogue des salles indisponible en mode API"
-          description="Le raccordement du catalogue public des salles à Spring Boot (SC-82) sera livré dans la mission suivante. Aucune salle fictive n'est affichée sous une session réelle."
-          endpointHint="GET /api/rooms"
-        />
-      ) : (
-        <>
-          <section className="card" aria-label="Filtres du catalogue des salles">
-            <div className="filter-grid">
-              <div className="field">
-                <label htmlFor={searchId} className="field-label">
-                  Recherche
-                </label>
-                <div className="input-wrap">
-                  <span className="input-icon" aria-hidden="true">
-                    <Search size={16} />
-                  </span>
-                  <input
-                    id={searchId}
-                    type="search"
-                    className="input has-left-icon"
-                    placeholder="Nom, code ou bâtiment"
-                    value={query}
-                    onChange={(event) => setQuery(event.target.value)}
-                  />
-                </div>
-              </div>
-
-              <div className="field">
-                <label htmlFor={buildingId} className="field-label">
-                  Bâtiment
-                </label>
-                <select
-                  id={buildingId}
-                  className="select"
-                  value={building}
-                  onChange={(event) => setBuilding(event.target.value)}
-                >
-                  <option value="ALL">Tous les bâtiments</option>
-                  {buildings.map((item) => (
-                    <option key={item} value={item}>
-                      {item}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="field">
-                <label htmlFor={capacityId} className="field-label">
-                  Capacité minimale
-                </label>
+      <section className="card" aria-label="Filtres du catalogue des salles">
+        <form onSubmit={handleSubmitForm} noValidate>
+          <div className="filter-grid">
+            <div className="field">
+              <label htmlFor={searchId} className="field-label">
+                Nom de salle
+              </label>
+              <div className="input-wrap">
+                <span className="input-icon" aria-hidden="true">
+                  <Search size={16} />
+                </span>
                 <input
-                  id={capacityId}
-                  type="number"
-                  min={1}
-                  step={1}
-                  className="input"
-                  placeholder="Ex. 25"
-                  value={minCapacity}
-                  onChange={(event) => setMinCapacity(event.target.value)}
+                  id={searchId}
+                  type="search"
+                  className="input has-left-icon"
+                  placeholder="Ex. Lavoisier, Amphithéâtre"
+                  value={filters.name}
+                  aria-invalid={Boolean(validationErrors.name)}
+                  aria-describedby={validationErrors.name ? nameErrorId : undefined}
+                  onChange={(event) =>
+                    setFilters((prev) => ({ ...prev, name: event.target.value }))
+                  }
                 />
               </div>
-
-              <div className="field">
-                <label htmlFor={equipmentSelectId} className="field-label">
-                  Équipement
-                </label>
-                <select
-                  id={equipmentSelectId}
-                  className="select"
-                  value={equipmentId}
-                  onChange={(event) => setEquipmentId(event.target.value)}
-                >
-                  <option value="ALL">Tous les équipements</option>
-                  {equipments.map((item) => (
-                    <option key={item.id} value={item.id}>
-                      {item.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
+              {validationErrors.name ? (
+                <p id={nameErrorId} className="field-error" role="alert">
+                  {validationErrors.name}
+                </p>
+              ) : null}
             </div>
 
-            <div className="table-footer">
-              <span role="status" aria-live="polite">
-                {filteredRooms.length} salle{filteredRooms.length > 1 ? "s" : ""} active
-                {filteredRooms.length > 1 ? "s" : ""} affichée
-                {filteredRooms.length > 1 ? "s" : ""} sur {publicRooms.length}
-              </span>
-              {hasActiveFilters ? (
-                <button type="button" className="btn btn-ghost btn-sm" onClick={resetFilters}>
+            <div className="field">
+              <label htmlFor={buildingId} className="field-label">
+                Bâtiment
+              </label>
+              <select
+                id={buildingId}
+                className="select"
+                value={filters.building}
+                onChange={(event) =>
+                  setFilters((prev) => ({ ...prev, building: event.target.value }))
+                }
+              >
+                <option value="">Tous les bâtiments</option>
+                {buildings.map((item) => (
+                  <option key={item} value={item}>
+                    {item}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="field">
+              <label htmlFor={capacityId} className="field-label">
+                Capacité minimale
+              </label>
+              <input
+                id={capacityId}
+                type="number"
+                inputMode="numeric"
+                min={1}
+                step={1}
+                className="input"
+                placeholder="Ex. 25"
+                value={filters.minCapacity}
+                aria-invalid={Boolean(validationErrors.minCapacity)}
+                aria-describedby={validationErrors.minCapacity ? capacityErrorId : undefined}
+                onChange={(event) =>
+                  setFilters((prev) => ({ ...prev, minCapacity: event.target.value }))
+                }
+              />
+              {validationErrors.minCapacity ? (
+                <p id={capacityErrorId} className="field-error" role="alert">
+                  {validationErrors.minCapacity}
+                </p>
+              ) : null}
+            </div>
+
+            <div className="field">
+              <label htmlFor={equipmentSelectId} className="field-label">
+                Équipement
+              </label>
+              <select
+                id={equipmentSelectId}
+                className="select"
+                value={filters.equipmentId}
+                aria-invalid={Boolean(validationErrors.equipmentId)}
+                aria-describedby={validationErrors.equipmentId ? equipmentErrorId : undefined}
+                onChange={(event) =>
+                  setFilters((prev) => ({ ...prev, equipmentId: event.target.value }))
+                }
+              >
+                <option value="">Tous les équipements</option>
+                {equipments.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.name}
+                  </option>
+                ))}
+              </select>
+              {validationErrors.equipmentId ? (
+                <p id={equipmentErrorId} className="field-error" role="alert">
+                  {validationErrors.equipmentId}
+                </p>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="table-footer">
+            <span role="status" aria-live="polite" data-testid="rooms-result-count">
+              {loading
+                ? "Recherche des salles en cours…"
+                : hasFilterErrors(validationErrors)
+                  ? "Corrige les filtres invalides pour lancer la recherche."
+                  : `${displayedRooms.length} salle${displayedRooms.length > 1 ? "s" : ""} active${
+                      displayedRooms.length > 1 ? "s" : ""
+                    } affichée${displayedRooms.length > 1 ? "s" : ""}${
+                      appMode === "demo" ? ` sur ${publicRooms.length}` : ""
+                    }`}
+            </span>
+
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              {appMode === "api" ? (
+                <button
+                  type="submit"
+                  className="btn btn-primary btn-sm"
+                  disabled={loading || hasFilterErrors(validationErrors)}
+                >
+                  <Search size={14} aria-hidden="true" />
+                  <span>Filtrer</span>
+                </button>
+              ) : null}
+              {activeFilterCount ? (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={handleResetFilters}
+                >
                   <RotateCcw size={14} aria-hidden="true" />
                   <span>Réinitialiser les filtres</span>
                 </button>
               ) : null}
             </div>
-          </section>
+          </div>
+        </form>
+      </section>
 
-          {filteredRooms.length === 0 ? (
-            <div className="card">
-              <EmptyState
-                title="Aucune salle ne correspond à ces critères"
-                description="Ajuste la capacité minimale, le bâtiment ou l'équipement sélectionné pour afficher d'autres salles actives."
-                actionLabel={hasActiveFilters ? "Réinitialiser les filtres" : undefined}
-                onAction={hasActiveFilters ? resetFilters : undefined}
-              />
+      {appMode === "api" && apiError?.kind === "forbidden" ? (
+        <AccessDeniedState
+          roleLabel={currentUser ? getRoleLabel(currentUser.role) : "Membre"}
+          serverMessage={apiError.message}
+        />
+      ) : appMode === "api" && apiError?.kind === "error" ? (
+        <ErrorState
+          title="Impossible de charger les salles"
+          description={apiError.message}
+          onRetry={() => void executeApiSearch(filters, { force: true })}
+          retryLabel="Réessayer"
+        />
+      ) : appMode === "api" && loading && !hasLoadedOnce ? (
+        <section
+          className="rooms-grid"
+          role="status"
+          aria-busy="true"
+          aria-label="Chargement du catalogue des salles"
+        >
+          {[1, 2, 3].map((slot) => (
+            <div key={slot} className="card card-pad" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <div className="skeleton-line" style={{ width: "35%" }} />
+              <div className="skeleton-line" style={{ width: "80%" }} />
+              <div className="skeleton-line" style={{ width: "55%" }} />
+              <div className="skeleton-line" style={{ width: "100%", height: 36 }} />
             </div>
+          ))}
+        </section>
+      ) : displayedRooms.length === 0 ? (
+        <div className="card">
+          {appMode === "api" && campusHasZeroActiveRooms && !activeFilterCount ? (
+            <EmptyState
+              title="Aucune salle active disponible"
+              description="Le campus ne comporte actuellement aucune salle active publiée au catalogue."
+              actionLabel="Actualiser le catalogue"
+              onAction={() => void executeApiSearch(filters, { force: true })}
+            />
           ) : (
-            <section className="rooms-grid" aria-label="Liste des salles actives">
-              {filteredRooms.map((room) => (
-                <article key={room.id} className="card room-card">
-                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                    <div className="card-header-row">
-                      <span className="badge badge-demo">{room.code}</span>
-                      <span
-                        style={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 5,
-                          fontSize: 13,
-                          fontWeight: 600,
-                          color: "var(--sc-text-secondary)",
-                        }}
-                      >
-                        <Users size={14} aria-hidden="true" />
-                        <span>{room.capacity} places</span>
-                      </span>
-                    </div>
-
-                    <div>
-                      <h2 style={{ fontSize: 17, fontWeight: 700, overflowWrap: "anywhere" }}>
-                        {room.name}
-                      </h2>
-                      <p
-                        style={{
-                          marginTop: 4,
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 6,
-                          fontSize: 13.5,
-                          color: "var(--sc-text-secondary)",
-                        }}
-                      >
-                        <Building2 size={14} aria-hidden="true" />
-                        <span>Bâtiment {room.building}</span>
-                      </p>
-                    </div>
-
-                    <div className="chips-list" aria-label="Équipements disponibles">
-                      {room.equipment.length > 0 ? (
-                        room.equipment.map((eq) => (
-                          <span key={eq.id} className="chip">
-                            {eq.name}
-                          </span>
-                        ))
-                      ) : (
-                        <span className="cell-secondary">Aucun équipement renseigné</span>
-                      )}
-                    </div>
-                  </div>
-
-                  <div style={{ paddingTop: 8, borderTop: "1px solid var(--sc-border)" }}>
-                    <Link href={`/rooms/${room.id}`} className="btn btn-secondary btn-full">
-                      <span>Voir la fiche et la disponibilité</span>
-                      <ChevronRight size={16} aria-hidden="true" />
-                    </Link>
-                  </div>
-                </article>
-              ))}
-            </section>
+            <EmptyState
+              title="Aucune salle ne correspond à ces critères"
+              description="Ajuste la capacité minimale, le bâtiment, le nom ou l'équipement sélectionné pour afficher d'autres salles actives."
+              actionLabel={activeFilterCount ? "Réinitialiser les filtres" : undefined}
+              onAction={activeFilterCount ? handleResetFilters : undefined}
+            />
           )}
-        </>
+        </div>
+      ) : (
+        <section
+          className="rooms-grid"
+          aria-label="Liste des salles actives"
+          aria-busy={loading}
+          style={loading ? { opacity: 0.72, transition: "opacity 0.15s ease" } : undefined}
+        >
+          {displayedRooms.map((room) => (
+            <article key={room.id} className="card room-card" data-testid={`room-card-${room.code}`}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div className="card-header-row">
+                  <span className="badge badge-demo">{room.code}</span>
+                  <span
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 5,
+                      fontSize: 13,
+                      fontWeight: 600,
+                      color: "var(--sc-text-secondary)",
+                    }}
+                  >
+                    <Users size={14} aria-hidden="true" />
+                    <span>{room.capacity} places</span>
+                  </span>
+                </div>
+
+                <div>
+                  <h2 style={{ fontSize: 17, fontWeight: 700, overflowWrap: "anywhere" }}>
+                    {room.name}
+                  </h2>
+                  <p
+                    style={{
+                      marginTop: 4,
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 6,
+                      fontSize: 13.5,
+                      color: "var(--sc-text-secondary)",
+                    }}
+                  >
+                    <Building2 size={14} aria-hidden="true" />
+                    <span>Bâtiment {room.building}</span>
+                  </p>
+                </div>
+
+                <div className="chips-list" aria-label="Équipements disponibles">
+                  {room.equipment.length > 0 ? (
+                    room.equipment.map((eq) => (
+                      <span key={eq.id} className="chip">
+                        {eq.name}
+                      </span>
+                    ))
+                  ) : (
+                    <span className="cell-secondary">Aucun équipement renseigné</span>
+                  )}
+                </div>
+              </div>
+
+              <div style={{ paddingTop: 8, borderTop: "1px solid var(--sc-border)" }}>
+                <Link href={buildRoomHref(room.id)} className="btn btn-secondary btn-full">
+                  <span>Voir la fiche et la disponibilité</span>
+                  <ChevronRight size={16} aria-hidden="true" />
+                </Link>
+              </div>
+            </article>
+          ))}
+        </section>
       )}
     </AppShell>
+  );
+}
+
+export default function RoomsCataloguePage() {
+  return (
+    <Suspense fallback={<LoadingPageSkeleton label="Chargement du catalogue des salles…" />}>
+      <RoomsCatalogueContent />
+    </Suspense>
   );
 }

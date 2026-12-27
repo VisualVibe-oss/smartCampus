@@ -4,11 +4,23 @@ import {
   type CsrfTokenResponse,
 } from "@/lib/api-boundary";
 import type { AuthProtocolMode } from "@/lib/env";
+import {
+  buildRoomSearchQueryParams,
+  parseEquipmentList,
+  parseRoomAvailability,
+  parseRoomCatalogueList,
+  parseRoomDetail,
+  type RoomSearchFilters,
+} from "@/lib/rooms-api";
 import type {
   ApiErrorResponse,
+  EquipmentSummary,
   LoginRequest,
   LoginResponse,
   Role,
+  RoomAvailabilityResponse,
+  RoomCatalogueResponse,
+  RoomResponse,
   UserResponse,
 } from "@/types/contracts";
 
@@ -37,6 +49,13 @@ interface ParsedErrorBody {
 
 function isObjectRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isAbortError(error: unknown): boolean {
+  return (
+    (error instanceof DOMException && error.name === "AbortError") ||
+    (error instanceof Error && error.name === "AbortError")
+  );
 }
 
 function parseUserResponse(payload: unknown): UserResponse {
@@ -139,16 +158,16 @@ async function readErrorBody(response: Response): Promise<ParsedErrorBody> {
       return {};
     }
     const raw = (await response.json()) as Partial<ApiErrorResponse>;
-    const details =
-      isObjectRecord(raw.details)
-        ? Object.fromEntries(
-            Object.entries(raw.details).filter(
-              (entry): entry is [string, string] => typeof entry[1] === "string"
-            )
+    const details = isObjectRecord(raw.details)
+      ? Object.fromEntries(
+          Object.entries(raw.details).filter(
+            (entry): entry is [string, string] => typeof entry[1] === "string"
           )
-        : {};
+        )
+      : {};
     return {
-      message: typeof raw.message === "string" && raw.message.trim() ? raw.message.trim() : undefined,
+      message:
+        typeof raw.message === "string" && raw.message.trim() ? raw.message.trim() : undefined,
       details,
     };
   } catch {
@@ -157,17 +176,8 @@ async function readErrorBody(response: Response): Promise<ParsedErrorBody> {
 }
 
 /**
- * Client d'authentification HTTP strictement aligné sur Spring Boot (`AuthController` + `SecurityConfig`).
- *
- * Garanties de sécurité :
- * - Conserve le jeton Bearer (opaque ou JWT d'accès) exclusivement en mémoire JS.
- * - N'écrit jamais de mot de passe ou de jeton dans localStorage, sessionStorage, cookies JS ou logs.
- * - En mode opaque (défaut) : n'appelle jamais `/api/auth/csrf` ni `/api/auth/refresh`.
- * - En mode JWT : récupère le jeton CSRF via `GET /api/auth/csrf`, laisse le navigateur gérer le cookie
- *   HttpOnly de Refresh Token (`credentials: "include"`), sérialise les refresh simultanés (single-flight),
- *   autorise au plus une reprise sur les lectures GET/HEAD (jamais de boucle 401, jamais de refresh sur 403,
- *   jamais de refresh après déconnexion, jamais de rejeu automatique de mutations métier).
- * - Un compteur monotone `sessionGeneration` empêche toute réponse tardive de restaurer une session fermée.
+ * Client HTTP authentifié strictement aligné sur Spring Boot (`AuthController`,
+ * `RoomController`, `EquipmentController`, `AdminController` et `SecurityConfig`).
  */
 export class SmartCampusAuthClient {
   private readonly baseUrl: string;
@@ -224,7 +234,10 @@ export class SmartCampusAuthClient {
   private async safeFetch(path: string, init: RequestInit): Promise<Response> {
     try {
       return await this.fetchImpl(this.buildUrl(path), init);
-    } catch {
+    } catch (error) {
+      if (isAbortError(error)) {
+        throw error;
+      }
       throw new ApiBoundaryError(GENERIC_NETWORK_ERROR_MSG, 0, "NETWORK_ERROR");
     }
   }
@@ -312,7 +325,6 @@ export class SmartCampusAuthClient {
 
     const parsed = parseLoginResponse(await response.json());
 
-    // Protège contre une déconnexion survenue pendant la requête de connexion.
     if (this.sessionGeneration !== generationBefore) {
       throw new ApiBoundaryError("Session annulée pendant la connexion.", 401, "UNAUTHORIZED");
     }
@@ -323,10 +335,6 @@ export class SmartCampusAuthClient {
     return parsed;
   }
 
-  /**
-   * Renouvellement JWT unique (single-flight) via le cookie HttpOnly géré par le navigateur.
-   * Jamais invoqué en mode opaque, jamais sur 403, jamais après déconnexion.
-   */
   async refreshJwtSession(): Promise<LoginResponse> {
     if (this.protocol !== "jwt") {
       throw new ApiBoundaryError(SESSION_EXPIRED_MSG, 401, "SESSION_EXPIRED");
@@ -387,22 +395,18 @@ export class SmartCampusAuthClient {
     return runRefresh;
   }
 
-  /**
-   * Exécute un appel authentifié avec Bearer en mémoire.
-   * - Rejette immédiatement si le jeton est expiré (sauf tentative unique de refresh JWT sur GET/HEAD).
-   * - En mode JWT : au plus une reprise sur 401 pour les méthodes sûres (GET/HEAD) uniquement.
-   * - Jamais de refresh sur 403 (préserve la session et renvoie FORBIDDEN).
-   * - Jamais de rejeu automatique des mutations métier (POST/PUT/PATCH/DELETE).
-   */
   async authenticatedRequest(
     path: string,
-    init: { method?: "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE"; body?: string } = {}
+    init: {
+      method?: "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE";
+      body?: string;
+      signal?: AbortSignal;
+    } = {}
   ): Promise<Response> {
     const method = init.method ?? "GET";
     const isSafeRead = method === "GET" || method === "HEAD";
     const generationAtStart = this.sessionGeneration;
 
-    // Vérification locale d'expiration avant appel réseau
     if (!this.hasActiveToken()) {
       if (this.protocol === "jwt" && isSafeRead && this.accessToken !== null) {
         await this.refreshJwtSession();
@@ -428,23 +432,21 @@ export class SmartCampusAuthClient {
         credentials: this.protocol === "jwt" ? "include" : "same-origin",
         headers,
         body: init.body,
+        signal: init.signal,
       });
     };
 
     let response = await sendWithCurrentToken();
 
-    // Si une déconnexion a eu lieu pendant l'appel, on ignore le résultat.
     if (this.sessionGeneration !== generationAtStart) {
       throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
     }
 
-    // 403 Forbidden : autorisation refusée par le serveur — NE JAMAIS rafraîchir ni fermer la session.
     if (response.status === 403) {
       const body = await readErrorBody(response);
       throw new ApiBoundaryError(body.message ?? FORBIDDEN_DEFAULT_MSG, 403, "FORBIDDEN");
     }
 
-    // 401 Unauthorized : en mode JWT sur lecture sûre uniquement, au plus UNE tentative de refresh + retry.
     if (response.status === 401) {
       if (this.protocol === "jwt" && isSafeRead) {
         await this.refreshJwtSession();
@@ -471,40 +473,43 @@ export class SmartCampusAuthClient {
     return response;
   }
 
+  private async throwMappedError(response: Response, fallbackMessage: string): Promise<never> {
+    const body = await readErrorBody(response);
+    if (response.status === 400) {
+      throw new ApiBoundaryError(
+        body.message ?? "Les paramètres fournis sont invalides.",
+        400,
+        "BAD_REQUEST",
+        body.details
+      );
+    }
+    if (response.status === 404) {
+      throw new ApiBoundaryError(body.message ?? "Ressource introuvable.", 404, "NOT_FOUND");
+    }
+    if (response.status === 409) {
+      throw new ApiBoundaryError(body.message ?? "Conflit détecté.", 409, "CONFLICT");
+    }
+    if (response.status >= 500) {
+      throw new ApiBoundaryError(GENERIC_SERVER_ERROR_MSG, response.status, "SERVER_ERROR");
+    }
+    throw new ApiBoundaryError(body.message ?? fallbackMessage, response.status, "SERVER_ERROR");
+  }
+
   async fetchCurrentUser(): Promise<UserResponse> {
     const response = await this.authenticatedRequest("/api/auth/me", { method: "GET" });
     if (!response.ok) {
-      const body = await readErrorBody(response);
-      if (response.status >= 500) {
-        throw new ApiBoundaryError(GENERIC_SERVER_ERROR_MSG, response.status, "SERVER_ERROR");
-      }
-      throw new ApiBoundaryError(
-        body.message ?? "Impossible de vérifier la session courante.",
-        response.status,
-        "SERVER_ERROR"
-      );
+      await this.throwMappedError(response, "Impossible de vérifier la session courante.");
     }
     return parseUserResponse(await response.json());
   }
 
-  /**
-   * Vérification réelle d'une route de lecture réservée au rôle ADMIN (`/api/admin/rooms`).
-   * - Renvoie 200 pour ADMIN.
-   * - Lève ApiBoundaryError(403, "FORBIDDEN") pour STUDENT/STAFF sans fermer la session.
-   * - Lève ApiBoundaryError(401, "SESSION_EXPIRED") si la session n'est plus valide.
-   */
   async verifyAdminReadAccess(): Promise<AdminAccessCheckResult> {
     const endpoint = "/api/admin/rooms";
     const response = await this.authenticatedRequest(endpoint, { method: "GET" });
     if (!response.ok) {
-      const body = await readErrorBody(response);
-      if (response.status >= 500) {
-        throw new ApiBoundaryError(GENERIC_SERVER_ERROR_MSG, response.status, "SERVER_ERROR");
-      }
-      throw new ApiBoundaryError(
-        body.message ?? "Impossible de vérifier les droits d'administration.",
-        response.status,
-        "SERVER_ERROR"
+      await this.throwMappedError(
+        response,
+        "Impossible de vérifier les droits d'administration."
       );
     }
     return {
@@ -515,10 +520,55 @@ export class SmartCampusAuthClient {
     };
   }
 
-  /**
-   * Déconnexion immédiate côté client + invalidation serveur (`POST /api/auth/logout`).
-   * La génération est incrémentée avant l'appel réseau pour bloquer toute restauration tardive.
-   */
+  async fetchCatalogueRooms(
+    filters?: Partial<RoomSearchFilters>,
+    signal?: AbortSignal
+  ): Promise<RoomCatalogueResponse[]> {
+    const params = filters ? buildRoomSearchQueryParams(filters) : new URLSearchParams();
+    const qs = params.toString();
+    const path = qs ? `/api/rooms?${qs}` : "/api/rooms";
+    const response = await this.authenticatedRequest(path, { method: "GET", signal });
+    if (!response.ok) {
+      await this.throwMappedError(response, "Impossible de charger le catalogue des salles.");
+    }
+    return parseRoomCatalogueList(await response.json());
+  }
+
+  async fetchEquipments(signal?: AbortSignal): Promise<EquipmentSummary[]> {
+    const response = await this.authenticatedRequest("/api/equipment", { method: "GET", signal });
+    if (!response.ok) {
+      await this.throwMappedError(response, "Impossible de charger la liste des équipements.");
+    }
+    return parseEquipmentList(await response.json());
+  }
+
+  async fetchRoomDetail(id: string, signal?: AbortSignal): Promise<RoomResponse> {
+    const response = await this.authenticatedRequest(`/api/rooms/${encodeURIComponent(id)}`, {
+      method: "GET",
+      signal,
+    });
+    if (!response.ok) {
+      await this.throwMappedError(response, "Impossible de charger la fiche de cette salle.");
+    }
+    return parseRoomDetail(await response.json());
+  }
+
+  async fetchRoomAvailability(
+    id: string,
+    startAtIso: string,
+    signal?: AbortSignal
+  ): Promise<RoomAvailabilityResponse> {
+    const params = new URLSearchParams({ startAt: startAtIso });
+    const response = await this.authenticatedRequest(
+      `/api/rooms/${encodeURIComponent(id)}/availability?${params.toString()}`,
+      { method: "GET", signal }
+    );
+    if (!response.ok) {
+      await this.throwMappedError(response, "Impossible de vérifier la disponibilité de la salle.");
+    }
+    return parseRoomAvailability(await response.json());
+  }
+
   async logout(): Promise<void> {
     const capturedToken = this.accessToken;
     this.clearSession();
