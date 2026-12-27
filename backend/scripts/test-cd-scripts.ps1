@@ -1436,6 +1436,19 @@ try {
                  ($imgActive -notmatch '& docker build' -and $imgActive -notmatch '"build"')
     Assert-CdCase "CD-Hygiene-1 Syntaxe PS5.1 (10 scripts), DRY_RUN_ONLY=true defaut, 0 cluster-admin, input+timeout, 0 docker build" $hygieneOk "syntaxErrs=$($syntaxErrors.Count)"
 
+    # XStream lit les choix Jenkins comme une liste de chaines, sans tableau Java imbrique.
+    # Le lecteur XML .NET accepte XML 1.0 uniquement. Ignorer la declaration XML 1.1 de Jenkins.
+    $jobTemplate = [xml]($jobXmlText -replace '^<\?xml[^>]*\?>', '')
+    $definitions = $jobTemplate.SelectSingleNode('/flow-definition/properties/hudson.model.ParametersDefinitionProperty/parameterDefinitions')
+    $choicesOk = $definitions.ChildNodes.Count -eq 9
+    foreach ($choice in @('TARGET_ENV', 'DELIVERY_MODE')) {
+        $options = $definitions.SelectSingleNode("hudson.model.ChoiceParameterDefinition[name='$choice']/choices")
+        $expected = if ($choice -eq 'TARGET_ENV') { 'smartcampus-test' } else { 'local-docker-desktop,registry' }
+        $choicesOk = $choicesOk -and $null -ne $options -and -not $options.HasAttributes -and
+                     $options.SelectNodes('*[not(self::string)]').Count -eq 0 -and ($options.string -join ',') -ceq $expected
+    }
+    Assert-CdCase "CD-XML-Choices Listes Jenkins exactes et sans classe Java interne" $choicesOk "parameters=$($definitions.ChildNodes.Count)"
+
     # Non-regression RBAC Kubernetes : roleRef.apiGroup = rbac.authorization.k8s.io (sans /v1) et apiVersion conserve /v1
     $rbacDocs = @($rbacActive -split '(?m)^---\s*$' | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     $roleRefApiGroups = @([Regex]::Matches($rbacActive, '(?m)^\s+apiGroup:\s*(\S+)\s*$') | ForEach-Object { $_.Groups[1].Value })

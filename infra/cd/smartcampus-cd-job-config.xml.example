@@ -36,20 +36,16 @@
         </hudson.model.StringParameterDefinition>
         <hudson.model.ChoiceParameterDefinition>
           <name>TARGET_ENV</name>
-          <choices class="java.util.Arrays$ArrayList">
-            <a class="string-array">
-              <string>smartcampus-test</string>
-            </a>
+          <choices>
+            <string>smartcampus-test</string>
           </choices>
           <description>Cible approuvee issue de la liste positive versionnee (smartcampus-test uniquement).</description>
         </hudson.model.ChoiceParameterDefinition>
         <hudson.model.ChoiceParameterDefinition>
           <name>DELIVERY_MODE</name>
-          <choices class="java.util.Arrays$ArrayList">
-            <a class="string-array">
-              <string>local-docker-desktop</string>
-              <string>registry</string>
-            </a>
+          <choices>
+            <string>local-docker-desktop</string>
+            <string>registry</string>
           </choices>
           <description>Mode image : local-docker-desktop (defaut) ou registry (bloque tant qu'aucun registre prive n'est autorise dans infra/cd/contracts/registry-allowlist.json).</description>
         </hudson.model.ChoiceParameterDefinition>
