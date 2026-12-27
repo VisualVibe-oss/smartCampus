@@ -777,3 +777,526 @@ describe("Administration réelle /admin — Salles, Réservations, Équipements 
     }
   });
 });
+
+describe("Concurrence équipements — actualisation tardive vs mutations (UI-05D)", () => {
+  const EQ_WITNESS = "99999999-9999-4999-8999-999999999999";
+  const EQ_CREATED = "88888888-8888-4888-8888-888888888888";
+  const EQ_FRESH = "77777777-7777-4777-8777-777777777777";
+
+  const INITIAL_EQUIPMENTS: EquipmentSummary[] = [
+    { id: EQ_PROJ, name: "Projecteur" },
+    { id: EQ_WITNESS, name: "Tableau blanc" },
+  ];
+
+  async function mountAdminOnEquipments(fetchMock: typeof fetch) {
+    const client = await createLoggedInClient(fetchMock);
+    render(
+      <SmartCampusProvider
+        mode="api"
+        authClient={client}
+        initialApiUser={ADMIN_USER}
+        initialNow={new Date("2027-01-04T08:00:00Z")}
+      >
+        <AdminDashboardPage />
+      </SmartCampusProvider>
+    );
+    return client;
+  }
+
+  it("préserve une création réussie lorsqu'une actualisation GET /api/equipment lancée avant se résout tardivement", async () => {
+    const user = userEvent.setup();
+    let getEquipmentCalls = 0;
+    let postEquipmentCalls = 0;
+    const staleRefreshDeferred = createDeferred<Response>();
+    const nextValidRefreshList: EquipmentSummary[] = [
+      { id: EQ_CREATED, name: "Caméra 4K" },
+      { id: EQ_FRESH, name: "Micro HF" },
+      { id: EQ_PROJ, name: "Projecteur" },
+      { id: EQ_WITNESS, name: "Tableau blanc" },
+    ];
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/api/auth/login")) {
+        return jsonResponse({
+          token: "tok-ui05d-create",
+          tokenType: "Bearer",
+          expiresAt: "2027-12-31T23:59:59Z",
+          user: ADMIN_USER,
+        });
+      }
+      if (url.startsWith("/api/admin/rooms")) return jsonResponse([]);
+      if (url.startsWith("/api/admin/reservations")) return jsonResponse([]);
+      if (url === "/api/admin/users") return jsonResponse([ADMIN_USER]);
+      if (url === "/api/equipment" && method === "GET") {
+        getEquipmentCalls += 1;
+        if (getEquipmentCalls === 1) {
+          return jsonResponse(INITIAL_EQUIPMENTS);
+        }
+        if (getEquipmentCalls === 2) {
+          return staleRefreshDeferred.promise;
+        }
+        return jsonResponse(nextValidRefreshList);
+      }
+      if (url === "/api/equipment" && method === "POST") {
+        postEquipmentCalls += 1;
+        const body = JSON.parse(String(init?.body ?? "{}")) as { name: string };
+        return jsonResponse({ id: EQ_CREATED, name: body.name }, 201);
+      }
+      return jsonResponse({}, 404);
+    });
+
+    await mountAdminOnEquipments(fetchMock);
+    await user.click(await screen.findByTestId("admin-tab-equipments"));
+
+    await screen.findByTestId(`admin-eq-row-${EQ_PROJ}`);
+    expect(screen.getByTestId(`admin-eq-row-${EQ_WITNESS}`)).toHaveTextContent("Tableau blanc");
+
+    // 1) Déclenche Actualiser et retient la réponse obsolète
+    await user.click(screen.getByTestId("admin-refresh-equipments-btn"));
+    expect(getEquipmentCalls).toBe(2);
+
+    // 2) Crée un équipement pendant que le GET est toujours en attente
+    await user.click(screen.getByTestId("admin-add-equipment-btn"));
+    await user.type(screen.getByLabelText("Nom de l'équipement"), "Caméra 4K");
+    await user.click(screen.getByTestId("admin-eq-modal-submit"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId(`admin-eq-row-${EQ_CREATED}`)).toHaveTextContent("Caméra 4K");
+    });
+    expect(postEquipmentCalls).toBe(1);
+
+    // 3) Libère la réponse GET obsolète (ancienne liste sans Caméra 4K)
+    await act(async () => {
+      staleRefreshDeferred.resolve(jsonResponse(INITIAL_EQUIPMENTS));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // La création reste visible une seule fois et le témoin est intact
+    expect(screen.getAllByTestId(`admin-eq-row-${EQ_CREATED}`)).toHaveLength(1);
+    expect(screen.getByTestId(`admin-eq-row-${EQ_CREATED}`)).toHaveTextContent("Caméra 4K");
+    expect(screen.getByTestId(`admin-eq-row-${EQ_PROJ}`)).toHaveTextContent("Projecteur");
+    expect(screen.getByTestId(`admin-eq-row-${EQ_WITNESS}`)).toHaveTextContent("Tableau blanc");
+    expect(postEquipmentCalls).toBe(1);
+
+    // 4) Le chargement est terminé et une nouvelle actualisation valide est acceptée
+    const refreshBtn = screen.getByTestId("admin-refresh-equipments-btn");
+    await waitFor(() => {
+      expect(refreshBtn).not.toBeDisabled();
+    });
+    await user.click(refreshBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId(`admin-eq-row-${EQ_FRESH}`)).toHaveTextContent("Micro HF");
+    });
+    expect(screen.getAllByTestId(`admin-eq-row-${EQ_CREATED}`)).toHaveLength(1);
+    expect(screen.getByTestId(`admin-eq-row-${EQ_WITNESS}`)).toHaveTextContent("Tableau blanc");
+  });
+
+  it("préserve un renommage en « Projecteur Pro » lorsqu'une actualisation GET /api/equipment lancée avant se résout tardivement", async () => {
+    const user = userEvent.setup();
+    let getEquipmentCalls = 0;
+    let putEquipmentCalls = 0;
+    const staleRefreshDeferred = createDeferred<Response>();
+    const nextValidRefreshList: EquipmentSummary[] = [
+      { id: EQ_FRESH, name: "Micro HF" },
+      { id: EQ_PROJ, name: "Projecteur Pro" },
+      { id: EQ_WITNESS, name: "Tableau blanc" },
+    ];
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/api/auth/login")) {
+        return jsonResponse({
+          token: "tok-ui05d-rename",
+          tokenType: "Bearer",
+          expiresAt: "2027-12-31T23:59:59Z",
+          user: ADMIN_USER,
+        });
+      }
+      if (url.startsWith("/api/admin/rooms")) return jsonResponse([]);
+      if (url.startsWith("/api/admin/reservations")) return jsonResponse([]);
+      if (url === "/api/admin/users") return jsonResponse([ADMIN_USER]);
+      if (url === "/api/equipment" && method === "GET") {
+        getEquipmentCalls += 1;
+        if (getEquipmentCalls === 1) {
+          return jsonResponse(INITIAL_EQUIPMENTS);
+        }
+        if (getEquipmentCalls === 2) {
+          return staleRefreshDeferred.promise;
+        }
+        return jsonResponse(nextValidRefreshList);
+      }
+      if (url === `/api/equipment/${EQ_PROJ}` && method === "PUT") {
+        putEquipmentCalls += 1;
+        const body = JSON.parse(String(init?.body ?? "{}")) as { name: string };
+        return jsonResponse({ id: EQ_PROJ, name: body.name }, 200);
+      }
+      return jsonResponse({}, 404);
+    });
+
+    await mountAdminOnEquipments(fetchMock);
+    await user.click(await screen.findByTestId("admin-tab-equipments"));
+
+    await screen.findByTestId(`admin-eq-row-${EQ_PROJ}`);
+    expect(screen.getByTestId(`admin-eq-row-${EQ_WITNESS}`)).toHaveTextContent("Tableau blanc");
+
+    // 1) Déclenche Actualiser et retient l'ancienne liste
+    await user.click(screen.getByTestId("admin-refresh-equipments-btn"));
+    expect(getEquipmentCalls).toBe(2);
+
+    // 2) Renomme « Projecteur » en « Projecteur Pro » pendant que le GET est en attente
+    await user.click(
+      within(screen.getByTestId(`admin-eq-row-${EQ_PROJ}`)).getByRole("button", {
+        name: "Renommer",
+      })
+    );
+    const renameInput = screen.getByLabelText("Nom de l'équipement");
+    await user.clear(renameInput);
+    await user.type(renameInput, "Projecteur Pro");
+    await user.click(screen.getByTestId("admin-eq-modal-submit"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId(`admin-eq-row-${EQ_PROJ}`)).toHaveTextContent("Projecteur Pro");
+    });
+    expect(putEquipmentCalls).toBe(1);
+
+    // 3) Libère la réponse GET obsolète contenant encore « Projecteur »
+    await act(async () => {
+      staleRefreshDeferred.resolve(jsonResponse(INITIAL_EQUIPMENTS));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId(`admin-eq-row-${EQ_PROJ}`)).toHaveTextContent("Projecteur Pro");
+    expect(screen.getByTestId(`admin-eq-row-${EQ_WITNESS}`)).toHaveTextContent("Tableau blanc");
+    expect(putEquipmentCalls).toBe(1);
+
+    // 4) Le chargement est terminé et une nouvelle actualisation valide est acceptée
+    const refreshBtn = screen.getByTestId("admin-refresh-equipments-btn");
+    await waitFor(() => {
+      expect(refreshBtn).not.toBeDisabled();
+    });
+    await user.click(refreshBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId(`admin-eq-row-${EQ_FRESH}`)).toHaveTextContent("Micro HF");
+    });
+    expect(screen.getByTestId(`admin-eq-row-${EQ_PROJ}`)).toHaveTextContent("Projecteur Pro");
+    expect(screen.getByTestId(`admin-eq-row-${EQ_WITNESS}`)).toHaveTextContent("Tableau blanc");
+  });
+
+  it("préserve une suppression réussie lorsqu'une actualisation GET /api/equipment lancée avant se résout tardivement", async () => {
+    const user = userEvent.setup();
+    let getEquipmentCalls = 0;
+    let deleteEquipmentCalls = 0;
+    const staleRefreshDeferred = createDeferred<Response>();
+    const nextValidRefreshList: EquipmentSummary[] = [
+      { id: EQ_FRESH, name: "Micro HF" },
+      { id: EQ_WITNESS, name: "Tableau blanc" },
+    ];
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/api/auth/login")) {
+        return jsonResponse({
+          token: "tok-ui05d-delete",
+          tokenType: "Bearer",
+          expiresAt: "2027-12-31T23:59:59Z",
+          user: ADMIN_USER,
+        });
+      }
+      if (url.startsWith("/api/admin/rooms")) return jsonResponse([]);
+      if (url.startsWith("/api/admin/reservations")) return jsonResponse([]);
+      if (url === "/api/admin/users") return jsonResponse([ADMIN_USER]);
+      if (url === "/api/equipment" && method === "GET") {
+        getEquipmentCalls += 1;
+        if (getEquipmentCalls === 1) {
+          return jsonResponse(INITIAL_EQUIPMENTS);
+        }
+        if (getEquipmentCalls === 2) {
+          return staleRefreshDeferred.promise;
+        }
+        return jsonResponse(nextValidRefreshList);
+      }
+      if (url === `/api/equipment/${EQ_PROJ}` && method === "DELETE") {
+        deleteEquipmentCalls += 1;
+        return new Response(null, { status: 204 });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    await mountAdminOnEquipments(fetchMock);
+    await user.click(await screen.findByTestId("admin-tab-equipments"));
+
+    await screen.findByTestId(`admin-eq-row-${EQ_PROJ}`);
+    expect(screen.getByTestId(`admin-eq-row-${EQ_WITNESS}`)).toHaveTextContent("Tableau blanc");
+
+    // 1) Déclenche Actualiser et retient l'ancienne liste
+    await user.click(screen.getByTestId("admin-refresh-equipments-btn"));
+    expect(getEquipmentCalls).toBe(2);
+
+    // 2) Supprime « Projecteur » pendant que le GET est en attente
+    await user.click(
+      within(screen.getByTestId(`admin-eq-row-${EQ_PROJ}`)).getByRole("button", {
+        name: "Supprimer",
+      })
+    );
+    await user.click(screen.getByTestId("admin-confirm-delete-eq-btn"));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId(`admin-eq-row-${EQ_PROJ}`)).not.toBeInTheDocument();
+    });
+    expect(deleteEquipmentCalls).toBe(1);
+
+    // 3) Libère la réponse GET obsolète contenant encore « Projecteur »
+    await act(async () => {
+      staleRefreshDeferred.resolve(jsonResponse(INITIAL_EQUIPMENTS));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByTestId(`admin-eq-row-${EQ_PROJ}`)).not.toBeInTheDocument();
+    expect(screen.getByTestId(`admin-eq-row-${EQ_WITNESS}`)).toHaveTextContent("Tableau blanc");
+    expect(deleteEquipmentCalls).toBe(1);
+
+    // 4) Le chargement est terminé et une nouvelle actualisation valide est acceptée
+    const refreshBtn = screen.getByTestId("admin-refresh-equipments-btn");
+    await waitFor(() => {
+      expect(refreshBtn).not.toBeDisabled();
+    });
+    await user.click(refreshBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId(`admin-eq-row-${EQ_FRESH}`)).toHaveTextContent("Micro HF");
+    });
+    expect(screen.queryByTestId(`admin-eq-row-${EQ_PROJ}`)).not.toBeInTheDocument();
+    expect(screen.getByTestId(`admin-eq-row-${EQ_WITNESS}`)).toHaveTextContent("Tableau blanc");
+  });
+
+  it("empêche une erreur d'actualisation obsolète de masquer un succès et conserve le bouton Actualiser disponible", async () => {
+    const user = userEvent.setup();
+    let getEquipmentCalls = 0;
+    const staleRefreshDeferred = createDeferred<Response>();
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/api/auth/login")) {
+        return jsonResponse({
+          token: "tok-ui05d-err",
+          tokenType: "Bearer",
+          expiresAt: "2027-12-31T23:59:59Z",
+          user: ADMIN_USER,
+        });
+      }
+      if (url.startsWith("/api/admin/rooms")) return jsonResponse([]);
+      if (url.startsWith("/api/admin/reservations")) return jsonResponse([]);
+      if (url === "/api/admin/users") return jsonResponse([ADMIN_USER]);
+      if (url === "/api/equipment" && method === "GET") {
+        getEquipmentCalls += 1;
+        if (getEquipmentCalls === 1) return jsonResponse(INITIAL_EQUIPMENTS);
+        if (getEquipmentCalls === 2) return staleRefreshDeferred.promise;
+        return jsonResponse([
+          { id: EQ_PROJ, name: "Projecteur Pro" },
+          { id: EQ_WITNESS, name: "Tableau blanc" },
+        ]);
+      }
+      if (url === `/api/equipment/${EQ_PROJ}` && method === "PUT") {
+        return jsonResponse({ id: EQ_PROJ, name: "Projecteur Pro" }, 200);
+      }
+      return jsonResponse({}, 404);
+    });
+
+    await mountAdminOnEquipments(fetchMock);
+    await user.click(await screen.findByTestId("admin-tab-equipments"));
+    await screen.findByTestId(`admin-eq-row-${EQ_PROJ}`);
+
+    await user.click(screen.getByTestId("admin-refresh-equipments-btn"));
+    await user.click(
+      within(screen.getByTestId(`admin-eq-row-${EQ_PROJ}`)).getByRole("button", {
+        name: "Renommer",
+      })
+    );
+    const renameInput = screen.getByLabelText("Nom de l'équipement");
+    await user.clear(renameInput);
+    await user.type(renameInput, "Projecteur Pro");
+    await user.click(screen.getByTestId("admin-eq-modal-submit"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("admin-feedback")).toHaveTextContent("Projecteur Pro");
+    });
+
+    // Le GET antérieur échoue tardivement (500) -> ne doit pas masquer le succès ni la liste
+    await act(async () => {
+      staleRefreshDeferred.resolve(jsonResponse({ status: 500, message: "Erreur transitoire" }, 500));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByText("Impossible de charger les équipements")).not.toBeInTheDocument();
+    expect(screen.getByTestId("admin-feedback")).toHaveTextContent("Projecteur Pro");
+    expect(screen.getByTestId(`admin-eq-row-${EQ_PROJ}`)).toHaveTextContent("Projecteur Pro");
+    expect(screen.getByTestId("admin-refresh-equipments-btn")).not.toBeDisabled();
+  });
+
+  it("ignore le premier de deux GET /api/equipment résolus dans le désordre dans le contexte", async () => {
+    const user = userEvent.setup();
+    const slowGet1 = createDeferred<Response>();
+    const fastGet2 = createDeferred<Response>();
+    let getCount = 0;
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/api/auth/login")) {
+        return jsonResponse({
+          token: "tok-ui05d-order",
+          tokenType: "Bearer",
+          expiresAt: "2027-12-31T23:59:59Z",
+          user: ADMIN_USER,
+        });
+      }
+      if (url === "/api/equipment" && method === "GET") {
+        getCount += 1;
+        return getCount === 1 ? slowGet1.promise : fastGet2.promise;
+      }
+      return jsonResponse({}, 404);
+    });
+
+    function OutOfOrderHarness() {
+      const { equipments, fetchApiEquipments } = useSmartCampus();
+      return (
+        <div>
+          <button type="button" onClick={() => void fetchApiEquipments()}>
+            trigger-get
+          </button>
+          <ul data-testid="ctx-eq-list">
+            {equipments.map((eq) => (
+              <li key={eq.id}>{eq.name}</li>
+            ))}
+          </ul>
+        </div>
+      );
+    }
+
+    const client = await createLoggedInClient(fetchMock);
+    render(
+      <SmartCampusProvider mode="api" authClient={client} initialApiUser={ADMIN_USER}>
+        <OutOfOrderHarness />
+      </SmartCampusProvider>
+    );
+
+    const triggerBtn = screen.getByRole("button", { name: "trigger-get" });
+    await user.click(triggerBtn);
+    await user.click(triggerBtn);
+    expect(getCount).toBe(2);
+
+    // GET #2 résout en premier avec la liste récente
+    await act(async () => {
+      fastGet2.resolve(
+        jsonResponse([
+          { id: EQ_PROJ, name: "Projecteur Pro" },
+          { id: EQ_WITNESS, name: "Tableau blanc" },
+        ])
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("ctx-eq-list")).toHaveTextContent("Projecteur Pro");
+    expect(screen.getByTestId("ctx-eq-list")).toHaveTextContent("Tableau blanc");
+
+    // GET #1 résout ensuite avec une ancienne liste -> doit être ignoré
+    await act(async () => {
+      slowGet1.resolve(jsonResponse([{ id: EQ_PROJ, name: "Projecteur" }]));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("ctx-eq-list")).toHaveTextContent("Projecteur Pro");
+    expect(screen.getByTestId("ctx-eq-list")).toHaveTextContent("Tableau blanc");
+  });
+
+  it("préserve la liste complète lorsqu'une création réussit pendant le tout premier chargement initial des équipements", async () => {
+    const user = userEvent.setup();
+    let getEquipmentCalls = 0;
+    let postEquipmentCalls = 0;
+    const initialGetDeferred = createDeferred<Response>();
+    const resyncGetDeferred = createDeferred<Response>();
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/api/auth/login")) {
+        return jsonResponse({
+          token: "tok-ui05d-initial",
+          tokenType: "Bearer",
+          expiresAt: "2027-12-31T23:59:59Z",
+          user: ADMIN_USER,
+        });
+      }
+      if (url.startsWith("/api/admin/rooms")) return jsonResponse([]);
+      if (url.startsWith("/api/admin/reservations")) return jsonResponse([]);
+      if (url === "/api/admin/users") return jsonResponse([ADMIN_USER]);
+      if (url === "/api/equipment" && method === "GET") {
+        getEquipmentCalls += 1;
+        if (getEquipmentCalls === 1) {
+          return initialGetDeferred.promise;
+        }
+        return resyncGetDeferred.promise;
+      }
+      if (url === "/api/equipment" && method === "POST") {
+        postEquipmentCalls += 1;
+        const body = JSON.parse(String(init?.body ?? "{}")) as { name: string };
+        return jsonResponse({ id: EQ_CREATED, name: body.name }, 201);
+      }
+      return jsonResponse({}, 404);
+    });
+
+    await mountAdminOnEquipments(fetchMock);
+    await user.click(await screen.findByTestId("admin-tab-equipments"));
+
+    // Le tout premier GET est encore en attente
+    expect(getEquipmentCalls).toBe(1);
+
+    // Création pendant ce tout premier chargement
+    await user.click(screen.getByTestId("admin-add-equipment-btn"));
+    await user.type(screen.getByLabelText("Nom de l'équipement"), "Caméra 4K");
+    await user.click(screen.getByTestId("admin-eq-modal-submit"));
+
+    await waitFor(() => {
+      expect(postEquipmentCalls).toBe(1);
+    });
+
+    // Le premier GET obsolète (sans Caméra 4K) arrive tardivement
+    await act(async () => {
+      initialGetDeferred.resolve(jsonResponse(INITIAL_EQUIPMENTS));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Une resynchronisation a été déclenchée et renvoie la liste complète
+    await waitFor(() => {
+      expect(getEquipmentCalls).toBe(2);
+    });
+    await act(async () => {
+      resyncGetDeferred.resolve(
+        jsonResponse([
+          { id: EQ_CREATED, name: "Caméra 4K" },
+          { id: EQ_PROJ, name: "Projecteur" },
+          { id: EQ_WITNESS, name: "Tableau blanc" },
+        ])
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(screen.getAllByTestId(`admin-eq-row-${EQ_CREATED}`)).toHaveLength(1);
+      expect(screen.getByTestId(`admin-eq-row-${EQ_PROJ}`)).toHaveTextContent("Projecteur");
+      expect(screen.getByTestId(`admin-eq-row-${EQ_WITNESS}`)).toHaveTextContent("Tableau blanc");
+    });
+    expect(postEquipmentCalls).toBe(1);
+    expect(screen.getByTestId("admin-refresh-equipments-btn")).not.toBeDisabled();
+  });
+});

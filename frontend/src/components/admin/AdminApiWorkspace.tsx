@@ -215,6 +215,7 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
   const revokeInFlightRef = useRef(false);
   const eqSaveInFlightRef = useRef(false);
   const eqDeleteInFlightRef = useRef(false);
+  const equipmentsSyncedRef = useRef(false);
 
   const roomFiltersRef = useRef(roomFilters);
   roomFiltersRef.current = roomFilters;
@@ -385,6 +386,14 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
     [fetchApiAdminReservations]
   );
 
+  const invalidateInFlightEquipmentLoad = useCallback(() => {
+    equipmentsSeqRef.current += 1;
+    equipmentsAbortRef.current?.abort();
+    equipmentsAbortRef.current = null;
+    setEquipmentsLoading(false);
+    setEquipmentsError(null);
+  }, []);
+
   const loadEquipments = useCallback(
     async (options: { silentOnError?: boolean } = {}) => {
       const silent = options.silentOnError === true;
@@ -404,6 +413,7 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
           return;
         }
         equipmentsAbortRef.current = null;
+        equipmentsSyncedRef.current = true;
         setEquipmentsLoaded(true);
         setEquipmentsError(null);
       } catch (error) {
@@ -469,6 +479,7 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
       setAdminUsers([]);
       setRoomsLoaded(false);
       setReservationsLoaded(false);
+      equipmentsSyncedRef.current = false;
       setEquipmentsLoaded(false);
     };
   }, [currentUser?.id, currentUser, loadRooms, loadReservations, loadEquipments, fetchApiAdminUsers]);
@@ -795,6 +806,7 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
     try {
       if (eqModalMode === "rename" && eqEditTarget) {
         const updated = await updateApiEquipment(eqEditTarget.id, eqNameInput);
+        invalidateInFlightEquipmentLoad();
         setEqModalMode(null);
         setEqEditTarget(null);
         setFeedback({
@@ -806,6 +818,11 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
         void loadAllRoomsReference();
       } else if (eqModalMode === "create") {
         const created = await createApiEquipment(eqNameInput);
+        invalidateInFlightEquipmentLoad();
+        if (!equipmentsSyncedRef.current) {
+          setEquipmentsLoaded(true);
+          void loadEquipments({ silentOnError: true });
+        }
         setEqModalMode(null);
         setFeedback({
           tab: "equipments",
@@ -839,6 +856,7 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
 
     try {
       await deleteApiEquipment(target.id);
+      invalidateInFlightEquipmentLoad();
       setEqDeleteTarget(null);
       setFeedback({
         tab: "equipments",

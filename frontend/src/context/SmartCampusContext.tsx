@@ -240,6 +240,7 @@ export function SmartCampusProvider({
 
   // Compteur monotone empêchant toute réponse tardive de restaurer une ancienne session.
   const uiSessionGenRef = useRef<number>(0);
+  const equipmentsVersionRef = useRef<number>(0);
   const myReservationsSeqRef = useRef<number>(0);
   const myReservationsAbortRef = useRef<AbortController | null>(null);
 
@@ -276,6 +277,7 @@ export function SmartCampusProvider({
   }, []);
 
   const clearSessionPrivateCaches = useCallback(() => {
+    equipmentsVersionRef.current += 1;
     myReservationsSeqRef.current += 1;
     myReservationsAbortRef.current?.abort();
     myReservationsAbortRef.current = null;
@@ -479,12 +481,15 @@ export function SmartCampusProvider({
     async (signal?: AbortSignal): Promise<EquipmentSummary[]> => {
       const client = clientRef.current!;
       const genAtStart = uiSessionGenRef.current;
+      const versionAtStart = ++equipmentsVersionRef.current;
       try {
         const list = await client.fetchEquipments(signal);
         if (uiSessionGenRef.current !== genAtStart) {
           throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
         }
-        setApiEquipments(list);
+        if (!signal?.aborted && equipmentsVersionRef.current === versionAtStart) {
+          setApiEquipments(list);
+        }
         return list;
       } catch (error) {
         return handleApiReadError(error, genAtStart);
@@ -834,6 +839,7 @@ export function SmartCampusProvider({
         if (uiSessionGenRef.current !== genAtStart) {
           throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
         }
+        equipmentsVersionRef.current += 1;
         setApiEquipments((prev) =>
           [...prev.filter((eq) => eq.id !== created.id), created].sort((a, b) =>
             a.name.localeCompare(b.name, "fr", { sensitivity: "base" })
@@ -856,6 +862,7 @@ export function SmartCampusProvider({
         if (uiSessionGenRef.current !== genAtStart) {
           throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
         }
+        equipmentsVersionRef.current += 1;
         setApiEquipments((prev) =>
           prev
             .map((eq) => (eq.id === updated.id ? updated : eq))
@@ -878,6 +885,7 @@ export function SmartCampusProvider({
         if (uiSessionGenRef.current !== genAtStart) {
           throw new ApiBoundaryError("Session fermée.", 401, "UNAUTHORIZED");
         }
+        equipmentsVersionRef.current += 1;
         setApiEquipments((prev) => prev.filter((eq) => eq.id !== id));
       } catch (error) {
         return handleApiReadError(error, genAtStart);
