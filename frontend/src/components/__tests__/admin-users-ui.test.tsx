@@ -57,6 +57,9 @@ beforeEach(() => {
 });
 
 describe("Administration /admin — Gestion des utilisateurs (CRUD complet)", () => {
+  // Ce scénario enchaîne la saisie au clavier, deux conflits 409 et les opérations CRUD.
+  const crudTimeoutMs = 15_000;
+
   it("charge, filtre, crée, modifie et supprime des comptes via /api/users", async () => {
     const user = userEvent.setup();
     const sentBodies: { method: string; url: string; body?: unknown }[] = [];
@@ -275,7 +278,7 @@ describe("Administration /admin — Gestion des utilisateurs (CRUD complet)", ()
       method: "DELETE",
       url: `/api/users/${createdId}`,
     });
-  });
+  }, crudTimeoutMs);
 
   it("affiche les erreurs de validation avant toute soumission et gère le refus 403", async () => {
     const user = userEvent.setup();
