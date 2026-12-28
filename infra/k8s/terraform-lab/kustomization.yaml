@@ -7,11 +7,10 @@
 #   - Cet overlay reutilise les manifestes applicatifs de k8s/ sans duplication,
 #     supprime le PVC du rendu applicatif ($patch: delete) pour eviter tout
 #     conflit d'administration Terraform/kubectl, et conserve integralement :
-#     ConfigMap, reference Secret, Deployment/Service PostgreSQL, Deployment/Service
-#     Spring Boot (3 replicas, sondes Actuator, ressources CPU/RAM, securityContext).
+#     ConfigMap, reference Secret, PostgreSQL, backend Spring Boot et frontend Next.js.
 #
 # Important : utiliser infra/k8s/scripts/deploy-terraform-lab.ps1 pour injecter
-# dynamiquement le namespace issu de Terraform et une reference d'image Docker
+# dynamiquement le namespace issu de Terraform et les references des images backend/frontend
 # reelle (refuse sha-replace-me).
 # ==============================================================================
 apiVersion: kustomize.config.k8s.io/v1beta1

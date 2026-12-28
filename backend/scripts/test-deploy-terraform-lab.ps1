@@ -127,6 +127,28 @@ kind: Service
 metadata:
   name: smartcampus
   namespace: smartcampus-test
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: smartcampus-frontend
+  namespace: smartcampus-test
+spec:
+  replicas: 1
+  template:
+    spec:
+      containers:
+        - name: smartcampus-frontend
+          image: smartcampus-frontend:sha-4193e2a56360b763de40a39d60f18a1f1ba0e8bd
+          readinessProbe:
+            httpGet:
+              path: /login
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: smartcampus-frontend
+  namespace: smartcampus-test
 "@
     exit 0
 }
@@ -314,6 +336,7 @@ try {
     # 1. Secret existant
     $r1 = Invoke-DeployMocked -GetSecretMode "exists"
     Assert-Case "Secret-1 Existant conserve sans modification" ($r1.ExitCode -eq 0 -and $r1.KubectlCalls -notmatch 'create secret' -and $r1.Output -match 'conserve integralement') "exit=$($r1.ExitCode)"
+    Assert-Case "Frontend-1 Image SHA injectee et rollout frontend effectue" ($r1.ExitCode -eq 0 -and $r1.Output -match 'Image frontend locale trouvee' -and $r1.KubectlCalls -match 'rollout status deployment/smartcampus-frontend') "exit=$($r1.ExitCode)"
 
     # 2. Secret absent sur nouvelle installation autorisee
     $r2 = Invoke-DeployMocked -GetSecretMode "notfound" -PgDeployExists "false" -PgPodsExist "false" -CreateSecretMode "ok" -AllowInitialSecretCreation

@@ -10,8 +10,9 @@ Ce guide documente la séparation entre la configuration non sensible (`ConfigMa
 | --- | --- | --- | --- |
 | `ConfigMap` | `smartcampus-config` | `SPRING_APPLICATION_NAME`, `SERVER_PORT`, `SPRING_PROFILES_ACTIVE` (`postgres`), `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME` | Oui (`k8s/configmap.yaml`) |
 | `Secret` (`Opaque`) | `smartcampus-db-secret` | `SPRING_DATASOURCE_PASSWORD` | **Non** (créé hors Git) |
+| `Deployment` + `Service` | `smartcampus-frontend` | Image Next.js, port conteneur 3000 ; proxy `/api/*` vers `smartcampus:80` intégré au build | Oui (`k8s/frontend.yaml`) |
 
-Les deux workloads consomment exactement le même `Secret` (`smartcampus-db-secret`) et la même clé (`SPRING_DATASOURCE_PASSWORD`) :
+Les workloads PostgreSQL et backend consomment exactement le même `Secret` (`smartcampus-db-secret`) et la même clé (`SPRING_DATASOURCE_PASSWORD`) :
 
 - **PostgreSQL** (`k8s/postgres.yaml`) :
   - `POSTGRES_USER` ← `ConfigMap` `smartcampus-config` / clé `SPRING_DATASOURCE_USERNAME`
@@ -20,6 +21,10 @@ Les deux workloads consomment exactement le même `Secret` (`smartcampus-db-secr
   - `envFrom` ← `ConfigMap` `smartcampus-config` + `Secret` `smartcampus-db-secret` (injecte `SPRING_PROFILES_ACTIVE=postgres`, `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME`, `SPRING_DATASOURCE_PASSWORD`, `SPRING_APPLICATION_NAME`, `SERVER_PORT`).
   - Flyway applique et valide les migrations **V1 à V10** (Hibernate en mode `validate`) ; le profil `demo` et le mode JWT restent désactivés par défaut.
   - Au démarrage simultané des 3 réplicas sur une base PostgreSQL 17 vierge, Flyway sérialise les migrations via le verrou PostgreSQL sur `flyway_schema_history` (un réplica applique V1–V10, les deux autres attendent puis constatent le schéma à jour).
+- **Frontend Next.js** (`k8s/frontend.yaml`) :
+  - `Deployment/smartcampus-frontend` (1 réplica, utilisateur non-root, filesystem en lecture seule, ressources bornées et sondes HTTP sur `/login`).
+  - `Service/smartcampus-frontend` expose le port `80` du cluster vers le port conteneur `3000`.
+  - Le `Dockerfile` doit être construit avec `SMARTCAMPUS_API_INTERNAL_URL=http://smartcampus:80` : Next.js transmet ainsi les requêtes `/api/*` au Service du backend, sans exposer l'API directement au navigateur.
 
 ### Principes essentiels
 
@@ -35,7 +40,7 @@ Les deux workloads consomment exactement le même `Secret` (`smartcampus-db-secr
 
 - `kubectl` configuré sur le contexte Kubernetes cible (`kubectl config current-context`).
 - Un cluster Kubernetes disponible (local tel que `kind`, `minikube`, Docker Desktop Kubernetes, ou cluster distant).
-- L'image applicative backend versionnée par SHA Git (`smartcampus-backend:sha-<short-sha>`) construite depuis les sources (`backend/Dockerfile`) et accessible par le cluster (voir [`docs/docker/README.md`](../docker/README.md)). Ne pas utiliser `latest` ni réutiliser un tag fixe.
+- Les images backend et frontend versionnées par SHA Git et accessibles par le cluster : `smartcampus-backend:sha-<git-sha>` (construite depuis `backend/Dockerfile`) et `smartcampus-frontend:sha-<git-sha>` (construite depuis `frontend/Dockerfile`). Pour le frontend, utiliser `--build-arg SMARTCAMPUS_API_INTERNAL_URL=http://smartcampus:80`. Ne pas utiliser `latest` ni réutiliser un tag fixe.
 - Le namespace cible créé et sélectionné (ou précisé explicitement avec `-n <namespace>` dans toutes les commandes).
 
 ---
@@ -106,14 +111,26 @@ Respecter l'ordre suivant afin que les pods disposent du `Secret` et du `ConfigM
    kubectl apply -f k8s/postgres.yaml
    kubectl rollout status deployment/postgres
    ```
-4. **Déployer l'API SmartCampus et son Service** (en ciblant explicitement le tag Git SHA construit) :
+4. **Construire et déployer l'API SmartCampus** (en ciblant explicitement le tag Git SHA construit) :
    ```powershell
-   $gitSha = (git rev-parse --short HEAD)
+   $gitSha = (git rev-parse HEAD).Trim()
    kubectl apply -f k8s/deployment.yaml
    kubectl set image deployment/smartcampus "smartcampus=smartcampus-backend:sha-$gitSha"
    kubectl apply -f k8s/service.yaml
    kubectl rollout status deployment/smartcampus
    ```
+5. **Construire le frontend avec l'adresse du Service backend intégrée au build, puis le déployer** :
+   ```powershell
+   $gitSha = (git rev-parse HEAD).Trim()
+   docker build -f frontend/Dockerfile `
+     --build-arg SMARTCAMPUS_API_INTERNAL_URL=http://smartcampus:80 `
+     -t "smartcampus-frontend:sha-$gitSha" .
+   kubectl apply -f k8s/frontend.yaml
+   kubectl set image deployment/smartcampus-frontend "smartcampus-frontend=smartcampus-frontend:sha-$gitSha"
+   kubectl rollout status deployment/smartcampus-frontend
+   kubectl --context docker-desktop -n smartcampus-test port-forward svc/smartcampus-frontend 3000:80
+   ```
+   Ouvre ensuite `http://localhost:3000`. Sur Docker Desktop Kubernetes, l'image construite localement est généralement disponible au cluster. Pour un autre cluster, pousse l'image vers le registre configuré ou charge-la dans le cluster avant le rollout.
 
 ### Durcissement sécurité du Deployment backend (`SC-133`)
 
@@ -122,7 +139,7 @@ Respecter l'ordre suivant afin que les pods disposent du `Secret` et du `ConfigM
 - **Conteneur `securityContext`** : `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true`, `capabilities.drop: [ALL]`.
 - **Espace temporaire** : volume `emptyDir` (`sizeLimit: 128Mi`) monté sur `/tmp` (aligné avec `-Djava.io.tmpdir=/tmp` de l'image).
 
-> Une fois le Secret `smartcampus-db-secret` créé dans le cluster, `kubectl apply -f k8s/` peut également être exécuté : le répertoire `k8s/` ne contient que les manifestes non sensibles (`configmap.yaml`, `postgres.yaml`, `deployment.yaml`, `service.yaml`). Les fichiers d'exemple dans `docs/k8s/` ne sont jamais appliqués par cette commande.
+> Une fois le Secret `smartcampus-db-secret` créé et les images construites, `kubectl apply -f k8s/` peut appliquer les manifestes (`configmap.yaml`, `postgres.yaml`, `deployment.yaml`, `service.yaml`, `frontend.yaml`). Cette commande ne lit pas le fichier `Kustomization` (sans extension). Les images doivent porter des tags réels, pas `sha-replace-me`; pour le frontend, l'adresse interne du backend doit avoir été définie au build. Les fichiers d'exemple dans `docs/k8s/` ne sont jamais appliqués par cette commande.
 
 ### Mode intégré Terraform + Kustomize (`SC-50`)
 
@@ -132,7 +149,7 @@ Utiliser à la place l'overlay Kustomize dédié [`infra/k8s/terraform-lab/kusto
 
 - `k8s/Kustomization` (sans extension `.yaml`) préserve intégralement le mode autonome `kubectl apply -f k8s/` tout en permettant à Kustomize de composer les manifestes sans duplication.
 - L'overlay `infra/k8s/terraform-lab` supprime `PersistentVolumeClaim/postgres-data` (`$patch: delete`) pour réutiliser le PVC provisionné par Terraform.
-- Le script `deploy-terraform-lab.ps1` lit `terraform output -json`, interdit `sha-replace-me` et `:latest`, conserve intégralement tout Secret `smartcampus-db-secret` existant, refuse par défaut toute recréation de Secret sur une infrastructure existante ou en cas d'erreur `kubectl` (`Forbidden`, `Timeout`, cluster inaccessible), n'autorise la création atomique initiale qu'avec `-AllowInitialSecretCreation` sur un laboratoire neuf et vide (sans jamais afficher la valeur ni écraser en cas de course `AlreadyExists`), et déploie PostgreSQL puis Spring Boot (`3` réplicas, sondes Actuator, ressources et `securityContext` préservés).
+- Le script `deploy-terraform-lab.ps1` lit `terraform output -json`, interdit `sha-replace-me` et `:latest`, conserve intégralement tout Secret `smartcampus-db-secret` existant, refuse par défaut toute recréation de Secret sur une infrastructure existante ou en cas d'erreur `kubectl` (`Forbidden`, `Timeout`, cluster inaccessible), n'autorise la création atomique initiale qu'avec `-AllowInitialSecretCreation` sur un laboratoire neuf et vide (sans jamais afficher la valeur ni écraser en cas de course `AlreadyExists`), puis déploie PostgreSQL, backend Spring Boot et frontend Next.js dans cet ordre. Par défaut, il attend les images `smartcampus-backend:<tag>` et `smartcampus-frontend:<même tag>` locales ; l'image frontend doit être construite avec `SMARTCAMPUS_API_INTERNAL_URL=http://smartcampus:80`.
 
 Voir [`infra/terraform/environments/smartcampus-k8s/README.md`](../../infra/terraform/environments/smartcampus-k8s/README.md) pour la procédure complète.
 
@@ -158,6 +175,7 @@ kubectl get deployments,pods,svc
 # Vérifier l'état des sondes (readiness / liveness) sans exposer de secrets
 kubectl rollout status deployment/postgres
 kubectl rollout status deployment/smartcampus
+kubectl rollout status deployment/smartcampus-frontend
 ```
 
 ### Commandes à proscrire dans les journaux, captures et tickets
@@ -300,12 +318,12 @@ Cohérence des ports : Service `smartcampus` (`port: 80` → `targetPort: 8080`)
 
 | Type de contrôle | Périmètre vérifié | Preuve / Statut |
 | --- | --- | --- |
-| **Contrôles statiques** | Syntaxe YAML et validation schéma API Kubernetes (`kubectl apply --dry-run=client` et `--dry-run=server` sur `configmap.yaml`, `postgres.yaml`, `deployment.yaml`, `service.yaml`) | Validé sans erreur |
-| **Validation réelle en cluster local isolé** | Namespace jetable dédié sur Docker Desktop Kubernetes (`v1.36.1`, sans modifier le contexte `minikube` ni `default`), image de test isolée, Secret temporaire via `--from-env-file` : démarrage PostgreSQL 17 + PVC `postgres-data` `Bound`, démarrage simultané des 3 réplicas backend avec Flyway V1–V10 (`0` `CrashLoopBackOff`), accessibilité du Service `smartcampus:80` (`/health`, `/liveness`, `/readiness` → `200`, `/actuator/env` → `401`), redémarrage automatique d'un pod backend supprimé (`3/3 Ready`), persistance des données après suppression du pod PostgreSQL | Validé en réel puis namespace jetable supprimé |
-| **Reste à valider (hors périmètre backend)** | Déploiement du frontend Next.js (`SC-46` complet), Ingress/port-forward frontal (`SC-137`), intégration CD Jenkins (`SC-47`) et cluster distant | Non encore réalisés |
+| **Contrôles statiques** | Syntaxe YAML et validation schéma API Kubernetes des manifests backend, frontend, ConfigMap et PostgreSQL | À valider après ajout du frontend |
+| **Validation réelle en cluster local isolé** | Namespace jetable dédié sur Docker Desktop Kubernetes (`v1.36.1`), images backend + frontend, Secret temporaire : démarrage PostgreSQL et PVC `Bound`, 3 réplicas backend avec Flyway V1–V10, frontend Next.js Ready, accès au site via `port-forward`, proxy `/api/*` vers `Service/smartcampus`, persistance PostgreSQL | Le parcours frontend ajouté doit encore être exécuté en réel |
+| **Reste à valider** | Ingress/accès frontal permanent (`SC-137`), intégration de build frontend au job CI/CD Jenkins (`SC-47`) et cluster distant | Non encore réalisés |
 
 ### Diagnostic rapide des erreurs fréquentes
 
 - **Pod `smartcampus` en `CrashLoopBackOff` avec erreur Flyway `Found non-empty schema`** : le PVC `postgres-data` contient déjà des tables sans `flyway_schema_history`. Ne jamais supprimer le PVC : consulter [`backend/demo/docs/database-migrations.md`](../../backend/demo/docs/database-migrations.md) pour la sauvegarde et l'adoption.
 - **Pod `smartcampus` `0/1 Ready` (`Running`)** : `liveness` est UP mais `readiness` retourne `503` (PostgreSQL indisponible ou mot de passe incohérent avec `smartcampus-db-secret`). Vérifier `kubectl describe pod` et `kubectl logs deployment/smartcampus` sans afficher de secret.
-- **`ImagePullBackOff` sur `smartcampus-backend:sha-...`** : construire l'image versionnée depuis les sources (`docker build -f backend/Dockerfile -t smartcampus-backend:sha-<SHA> .`), la charger dans le cluster cible (`minikube image load smartcampus-backend:sha-<SHA>` ou `kind load docker-image smartcampus-backend:sha-<SHA>` ; directement partagée sous Docker Desktop Kubernetes), puis mettre à jour l'image via `kubectl set image deployment/smartcampus smartcampus=smartcampus-backend:sha-<SHA>`. Voir [`docs/docker/README.md`](../docker/README.md).
+- **`ImagePullBackOff` sur le backend ou le frontend** : construire les images avec le même SHA Git ; pour le frontend, passer obligatoirement `--build-arg SMARTCAMPUS_API_INTERNAL_URL=http://smartcampus:80`. Les charger dans le cluster cible (`minikube image load ...` ou `kind load docker-image ...` ; directement partagées sous Docker Desktop Kubernetes), puis vérifier les références d'image et les rollouts. Voir [`docs/docker/README.md`](../docker/README.md).

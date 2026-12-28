@@ -27,6 +27,8 @@ flowchart TD
             PG_DEP["Deployment postgres\npostgres:17 (1 replica)"]
             API_DEP["Deployment smartcampus\nsmartcampus-backend:sha-<SHA> (3 replicas)"]
             API_SVC["Service smartcampus :80 -> 8080"]
+            WEB_DEP["Deployment smartcampus-frontend\nsmartcampus-frontend:sha-<SHA> (1 replica)"]
+            WEB_SVC["Service smartcampus-frontend :80 -> 3000"]
         end
     end
 
@@ -42,6 +44,9 @@ flowchart TD
     SCRIPT --> PG_DEP
     SCRIPT --> API_DEP
     SCRIPT --> API_SVC
+    SCRIPT --> WEB_DEP
+    SCRIPT --> WEB_SVC
+    WEB_DEP -- "proxy /api/* vers smartcampus:80" --> API_SVC
     PG_DEP -- "claimName: postgres-data" --> PVC
     PG_DEP --> SECRET
     PG_DEP --> CM
@@ -67,7 +72,7 @@ flowchart TD
 | Couche | Responsabilité exclusive | Hors périmètre |
 | --- | --- | --- |
 | **Terraform** (`infra/terraform/environments/smartcampus-k8s/`) | Namespace `smartcampus-test` (labels `application`, `environment`, `managed-by`, `project`), PVC PostgreSQL `postgres-data` (`hostpath`, `1Gi`, `ReadWriteOnce`), outputs non sensibles réutilisables. | Jamais de mots de passe PostgreSQL, jamais de clés privées, jamais de Deployments applicatifs. |
-| **Kubernetes / Kustomize** (`k8s/` + `infra/k8s/terraform-lab/`) | `ConfigMap`, référence au `Secret` `smartcampus-db-secret` (créé hors Git), `Deployment`/`Service` PostgreSQL 17, `Deployment`/`Service` Spring Boot (`3` réplicas, sondes Actuator, ressources CPU/RAM, `securityContext`). Le PVC est supprimé du rendu Kustomize (`$patch: delete`) pour éviter tout conflit Terraform/`kubectl`. | Ne recrée jamais le PVC ni le Namespace en mode Terraform. Le mode autonome historique `kubectl apply -f k8s/` reste 100 % fonctionnel sans Terraform. |
+| **Kubernetes / Kustomize** (`k8s/` + `infra/k8s/terraform-lab/`) | `ConfigMap`, référence au `Secret` `smartcampus-db-secret` (créé hors Git), `Deployment`/`Service` PostgreSQL 17, backend Spring Boot (`3` réplicas) et frontend Next.js (`1` réplica, `Service` interne, accès de test par `port-forward`). Le proxy `/api/*` du frontend cible le Service backend `smartcampus:80`. Le PVC est supprimé du rendu Kustomize (`$patch: delete`) pour éviter tout conflit Terraform/`kubectl`. | Ne recrée jamais le PVC ni le Namespace en mode Terraform. Le mode autonome `kubectl apply -f k8s/` reste fonctionnel sans Terraform. |
 | **Jenkins CI** (`backend/demo/Jenkinsfile`) | Validation statique exclusivement (`Stage 7: Terraform Validation`) : disponibilité Terraform, `fmt -check`, verrouillage `.terraform.lock.hcl`, `init -backend=false -lockfile=readonly`, `validate`, contrôle d'hygiène sans état ni secret. | Jamais de `terraform apply` automatique en CI, jamais d'identifiants Kubernetes administrateur exposés aux PR non fiables. Le CD complet relève de la Mission 30 (`SC-47`). |
 
 ---
@@ -95,7 +100,7 @@ flowchart TD
 - **Docker Desktop** avec **Kubernetes activé** (validé avec **Kubernetes v1.36.1**, contexte `docker-desktop`, StorageClass `hostpath` / `docker.io/hostpath` / `ReclaimPolicy: Delete` / `VolumeBindingMode: Immediate`).
 - **`kubectl`** avec Kustomize intégré (validé avec `kubectl v1.36.1` / `Kustomize v5.8.1`).
 - **Fichier `kubeconfig` externalisé** : `~/.kube/config` contenant le contexte `docker-desktop`. Le contexte global courant (ex. `minikube`) **n'est jamais modifié**.
-- **Image backend SmartCampus** : construite et taguée par SHA Git complet (`smartcampus-backend:sha-<SHA>`), disponible dans Docker Desktop.
+- **Images SmartCampus** : backend `smartcampus-backend:sha-<SHA>` et frontend `smartcampus-frontend:sha-<SHA>`, construites avec le même SHA Git complet et disponibles dans Docker Desktop. Construire le frontend avec `SMARTCAMPUS_API_INTERNAL_URL=http://smartcampus:80` afin que le proxy Next.js cible le Service backend Kubernetes.
 
 ---
 
@@ -238,6 +243,12 @@ Depuis la racine du dépôt :
 ```powershell
 $gitSha = (git rev-parse HEAD).Trim()
 $imageRef = "smartcampus-backend:sha-$gitSha"
+$frontendImageRef = "smartcampus-frontend:sha-$gitSha"
+
+# Construire le frontend avec l'origine interne de l'API intégrée au build Next.js
+docker build -f frontend/Dockerfile `
+  --build-arg SMARTCAMPUS_API_INTERNAL_URL=http://smartcampus:80 `
+  -t $frontendImageRef .
 
 # Controle de rendu statique uniquement (sans toucher au cluster)
 .\infra\k8s\scripts\deploy-terraform-lab.ps1 -ImageRef $imageRef -RenderOnly
@@ -251,12 +262,12 @@ $imageRef = "smartcampus-backend:sha-$gitSha"
 
 Le script :
 1. Lit les outputs Terraform (`namespace_name`, `postgres_pvc_name`, `kubernetes_context`).
-2. Refuse tout tag `sha-replace-me` ou `latest` ainsi que tout contexte différent de `docker-desktop`.
-3. Rend l'overlay Kustomize `infra/k8s/terraform-lab` **sans aucun objet `PersistentVolumeClaim`** (le PVC Terraform est réutilisé tel quel).
+2. Refuse les tags `sha-replace-me` et `latest`, vérifie les deux images Docker locales, ainsi que le contexte `docker-desktop`.
+3. Rend l'overlay Kustomize `infra/k8s/terraform-lab` **sans aucun objet `PersistentVolumeClaim`** (le PVC Terraform est réutilisé tel quel) et injecte les images backend/frontend. Par défaut, le tag frontend correspond au tag backend ; `-FrontendImageRef` permet de le préciser explicitement.
 4. Contrôle l'état du Secret `smartcampus-db-secret` en distinguant explicitement `Exists`, `NotFound`, `Forbidden`, `Timeout`, `ClusterUnreachable` et autres erreurs `kubectl` :
    - Si le Secret existe : conservé intégralement sans modification ni affichage.
    - Si le Secret est confirmé absent (`NotFound`) : refusé par défaut (et toujours refusé si un `Deployment` ou des pods `postgres` existent déjà) ; n'autorise la création atomique (`kubectl create secret generic`, jamais `apply`, sans écrasement en cas de course `AlreadyExists`) que sur un nouveau laboratoire vide avec `-AllowInitialSecretCreation` explicite.
-5. Déploie `ConfigMap` + PostgreSQL 17, attend le rollout PostgreSQL, puis déploie Spring Boot (`3` réplicas) et attend le rollout applicatif.
+5. Déploie `ConfigMap` + PostgreSQL 17, attend le rollout PostgreSQL, puis backend Spring Boot et frontend Next.js ; attend chaque rollout dans l'ordre.
 
 ### Vérifications applicatives et test de persistance PostgreSQL
 
