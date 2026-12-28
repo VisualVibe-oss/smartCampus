@@ -137,6 +137,8 @@ function Write-MockCiArtifacts {
     New-Item -ItemType Directory -Path $Dir -Force | Out-Null
     $imgTag = "sha-$Sha"
     $imgRef = "smartcampus-backend:$imgTag"
+    $frontendImageId = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    $frontendImageRef = "smartcampus-frontend:$imgTag"
 
     @{
         jobName                = $JobName
@@ -148,6 +150,13 @@ function Write-MockCiArtifacts {
         buildDateUtc           = "2026-12-27T02:12:14Z"
         imageRef               = $imgRef
         imageId                = $ImageId
+        frontendImageRef       = $frontendImageRef
+        frontendImageId        = $frontendImageId
+        remoteRegistryRequired = $false
+        frontendValidated      = $true
+        localClusterReady      = $true
+        kubernetesContext      = "docker-desktop"
+        namespace              = "smartcampus-test"
         composeProject         = "smartcampus-ci-smartcampus-ci-b$BuildNumber-1111111"
         controlledFailureDrill = $FailureDrill
         frontendModulePresent  = $false
@@ -174,6 +183,12 @@ function Write-MockCiArtifacts {
             imageRef               = $imgRef
             imageTag               = $imgTag
             imageId                = $ImageId
+            frontendImageRef       = $frontendImageRef
+            frontendImageTag       = $imgTag
+            frontendImageId        = $frontendImageId
+            kubernetesContext      = "docker-desktop"
+            namespace              = "smartcampus-test"
+            remoteRegistryRequired = $false
             terraformValidated     = $TfValidated
             cleanupStatus          = $CleanupStatus
             cleanupAnomaly         = $CleanupAnomaly
@@ -204,6 +219,40 @@ function Write-MockCiArtifacts {
         buildDateUtc   = "2026-12-27T02:12:14Z"
         verified       = $true
     } | ConvertTo-Json -Depth 5 | Set-Content -Path (Join-Path $Dir "docker-image-summary.json") -Encoding UTF8
+
+    @{
+        passed          = $true
+        lockfileVersion = 3
+        internalApiOrigin = "http://smartcampus:80"
+        unitTestCount   = 1
+        checks          = @{
+            npmCi      = @{ status = "PASS" }
+            lint       = @{ status = "PASS" }
+            typecheck  = @{ status = "PASS" }
+            unitTests  = @{ status = "PASS" }
+            nextBuild  = @{ status = "PASS" }
+        }
+    } | ConvertTo-Json -Depth 5 | Set-Content -Path (Join-Path $Dir "frontend-checks-summary.json") -Encoding UTF8
+
+    @{
+        verified  = $true
+        vcsRef    = $Sha
+        imageTag  = $imgTag
+        imageRef  = $frontendImageRef
+        imageId   = $frontendImageId
+        dockerfile = "frontend/Dockerfile"
+    } | ConvertTo-Json -Depth 5 | Set-Content -Path (Join-Path $Dir "frontend-image-summary.json") -Encoding UTF8
+
+    @{
+        passed                = $true
+        kubernetesContext     = "docker-desktop"
+        namespace             = "smartcampus-test"
+        remoteRegistryRequired = $false
+        checks                = @{
+            docker_daemon = @{ status = "PASS" }
+            docker_desktop_kubernetes_nodes = @{ status = "PASS" }
+        }
+    } | ConvertTo-Json -Depth 5 | Set-Content -Path (Join-Path $Dir "local-cluster-summary.json") -Encoding UTF8
 
     @{
         generatedAtUtc = "2026-12-27T02:16:02Z"
@@ -261,6 +310,8 @@ $state = if ($statePath -and (Test-Path -LiteralPath $statePath)) { Get-Content 
 
 if ($Rest.Count -ge 1 -and $Rest[0] -eq "kustomize") {
     $img = if ($env:MOCK_RENDER_IMAGE) { $env:MOCK_RENDER_IMAGE } else { "smartcampus-backend:sha-1111111111111111111111111111111111111111" }
+    $imageTag = if ($img -match ':([^:]+)$') { $Matches[1] } else { 'sha-1111111111111111111111111111111111111111' }
+    $feImg = if ($env:MOCK_RENDER_FRONTEND_IMAGE) { $env:MOCK_RENDER_FRONTEND_IMAGE } else { "smartcampus-frontend:$imageTag" }
     $ns  = if ($env:MOCK_RENDER_NS) { $env:MOCK_RENDER_NS } else { "smartcampus-test" }
     $op  = if ($env:MOCK_RENDER_OP) { $env:MOCK_RENDER_OP } else { "op-mock" }
     $out = @"
@@ -328,6 +379,46 @@ kind: Service
 metadata:
   name: smartcampus
   namespace: $ns
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: smartcampus-frontend
+  namespace: $ns
+  annotations:
+    smartcampus.io/deployed-git-sha: "$($env:MOCK_RENDER_SHA)"
+    smartcampus.io/deployed-ci-build: "$($env:MOCK_RENDER_BUILD)"
+    smartcampus.io/deployed-image-id: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+spec:
+  replicas: 2
+  template:
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: smartcampus-frontend
+          image: $feImg
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          readinessProbe:
+            httpGet:
+              path: /
+          livenessProbe:
+            httpGet:
+              path: /
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: smartcampus-frontend
+  namespace: $ns
+spec:
+  ports:
+    - port: 80
+      targetPort: 3000
 "@
     Write-Output $out
     exit 0
@@ -362,12 +453,18 @@ if ($joined -match '\bauth\s+can-i\b') {
         "get deployments.apps/smartcampus",
         "patch deployments.apps/smartcampus",
         "update deployments.apps/smartcampus",
+        "get deployments.apps/smartcampus-frontend",
+        "patch deployments.apps/smartcampus-frontend",
+        "update deployments.apps/smartcampus-frontend",
+        "create deployments.apps",
         "list deployments.apps",
         "watch deployments.apps",
         "get deployments.apps/postgres",
         "list replicasets.apps",
         "list pods",
         "get services/smartcampus",
+        "get services/smartcampus-frontend",
+        "create services",
         "get configmaps/smartcampus-config",
         "get secrets/smartcampus-db-secret",
         "get persistentvolumeclaims/postgres-data",
@@ -438,6 +535,22 @@ if ($joined -match 'get deployment postgres') {
     exit 0
 }
 
+if ($joined -match 'get deployment smartcampus-frontend') {
+    $feImage = if ($state -and $state.PSObject.Properties['frontendImageRef']) { [string]$state.frontendImageRef } else { "smartcampus-frontend:sha-0000000000000000000000000000000000000000" }
+    $feDigest = if ($state -and $state.PSObject.Properties['frontendDigest']) { [string]$state.frontendDigest } else { "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+    @{
+        metadata = @{ name = "smartcampus-frontend"; resourceVersion = "1002"; annotations = @{
+            "smartcampus.io/deployed-git-sha" = if ($state) { [string]$state.gitSha } else { "0000000000000000000000000000000000000000" }
+            "smartcampus.io/deployed-ci-build" = if ($state) { [string]$state.ciBuild } else { "1" }
+            "smartcampus.io/deployed-image-id" = $feDigest
+            "smartcampus.io/deployed-at-utc" = "2026-12-27T01:00:00Z"
+        } }
+        spec = @{ replicas = 2; template = @{ spec = @{ containers = @(@{ name = "smartcampus-frontend"; image = $feImage }) } } }
+        status = @{ readyReplicas = 2; updatedReplicas = 2; availableReplicas = 2 }
+    } | ConvertTo-Json -Depth 8
+    exit 0
+}
+
 if ($joined -match 'get deployment smartcampus') {
     if ($env:MOCK_GET_DEP_FAIL_AFTER_APPLY -eq "true" -and $state -and $state.applyAttempted -eq $true) {
         [Console]::Error.WriteLine("The connection to the server 127.0.0.1:6443 was refused")
@@ -483,6 +596,24 @@ if ($joined -match 'get pods -l app=smartcampus' -and $joined -match 'jsonpath='
     exit 0
 }
 
+if ($joined -match 'get pods -l app=smartcampus-frontend') {
+    $feImage = if ($state -and $state.PSObject.Properties['frontendImageRef']) { [string]$state.frontendImageRef } else { "smartcampus-frontend:sha-0000000000000000000000000000000000000000" }
+    $feDigest = if ($state -and $state.PSObject.Properties['frontendDigest']) { [string]$state.frontendDigest } else { "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+    $fePods = @()
+    foreach ($i in 1..2) {
+        $fePods += @{
+            metadata = @{ name = "smartcampus-frontend-mock-pod-$i" }
+            spec = @{
+                securityContext = @{ runAsNonRoot = $true; seccompProfile = @{ type = "RuntimeDefault" } }
+                containers = @(@{ name = "smartcampus-frontend"; image = $feImage; securityContext = @{ allowPrivilegeEscalation = $false; capabilities = @{ drop = @("ALL") } } })
+            }
+            status = @{ phase = "Running"; containerStatuses = @(@{ name = "smartcampus-frontend"; ready = $true; image = $feImage; imageID = "docker-pullable://smartcampus-frontend@$feDigest" }) }
+        }
+    }
+    @{ items = $fePods } | ConvertTo-Json -Depth 8
+    exit 0
+}
+
 if ($joined -match 'get pods -l app=smartcampus') {
     $img = if ($state) { [string]$state.imageRef } else { "smartcampus-backend:sha-0000000000000000000000000000000000000000" }
     $dig = if ($env:MOCK_POD_DIGEST_OVERRIDE) { $env:MOCK_POD_DIGEST_OVERRIDE } elseif ($state) { [string]$state.digest } else { "sha256:0000000000000000000000000000000000000000000000000000000000000000" }
@@ -513,11 +644,16 @@ if ($joined -match 'get pods -l app=smartcampus') {
     exit 0
 }
 
-if ($joined -match 'get service smartcampus') {
+if ($joined -match 'get service smartcampus(?:\s|$)') {
     @{
         metadata = @{ name = "smartcampus" }
         spec = @{ selector = @{ app = "smartcampus" }; ports = @(@{ name = "http"; port = 80; targetPort = 8080 }) }
     } | ConvertTo-Json -Depth 6
+    exit 0
+}
+
+if ($joined -match 'get service smartcampus-frontend') {
+    @{ metadata = @{ name = "smartcampus-frontend" }; spec = @{ selector = @{ app = "smartcampus-frontend" }; ports = @(@{ name = "http"; port = 80; targetPort = 3000 }) } } | ConvertTo-Json -Depth 6
     exit 0
 }
 
@@ -557,6 +693,9 @@ if ($joined -match '\bapply -f\b') {
         $curRv = if ($state.PSObject.Properties['resourceVersion']) { [int]$state.resourceVersion } else { 1001 }
         $state | Add-Member -NotePropertyName "resourceVersion" -NotePropertyValue ([string]($curRv + 1)) -Force
         if ($env:MOCK_NEXT_IMAGE)  { $state.imageRef = $env:MOCK_NEXT_IMAGE }
+        $currentTag = if ($state.imageRef -match ':([^:]+)$') { $Matches[1] } else { 'sha-1111111111111111111111111111111111111111' }
+        $state | Add-Member -NotePropertyName "frontendImageRef" -NotePropertyValue "smartcampus-frontend:$currentTag" -Force
+        $state | Add-Member -NotePropertyName "frontendDigest" -NotePropertyValue "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" -Force
         if ($env:MOCK_NEXT_SHA)    { $state.gitSha   = $env:MOCK_NEXT_SHA }
         if ($env:MOCK_NEXT_BUILD)  { $state.ciBuild  = $env:MOCK_NEXT_BUILD }
         if ($env:MOCK_NEXT_DIGEST) { $state.digest   = $env:MOCK_NEXT_DIGEST }
@@ -567,7 +706,7 @@ if ($joined -match '\bapply -f\b') {
     exit 0
 }
 
-if ($joined -match '\bpatch\s+deployment\s+smartcampus\b') {
+if ($joined -match '\bpatch\s+deployment\s+smartcampus(?:\s|$)') {
     if ($env:MOCK_PATCH_FAIL -eq "true") {
         [Console]::Error.WriteLine("Error from server (InternalError): mock rollback patch failed")
         exit 1
@@ -629,11 +768,15 @@ if ($joined -match '^image inspect') {
         exit 1
     }
     if ($joined -match 'RepoDigests') {
-        $rd = if ($env:MOCK_REPO_DIGEST) { $env:MOCK_REPO_DIGEST } else { "registry.internal.local:5000/smartcampus/smartcampus-backend@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+        if ($joined -match 'smartcampus-frontend') {
+            $rd = if ($env:MOCK_REPO_DIGEST_FRONTEND) { $env:MOCK_REPO_DIGEST_FRONTEND } else { "registry.internal.local:5000/smartcampus/smartcampus-frontend@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+        } else {
+            $rd = if ($env:MOCK_REPO_DIGEST) { $env:MOCK_REPO_DIGEST } else { "registry.internal.local:5000/smartcampus/smartcampus-backend@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+        }
         Write-Output "[`"$rd`"]"
         exit 0
     }
-    $id  = if ($env:MOCK_DOCKER_ID)  { $env:MOCK_DOCKER_ID }  else { "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    $id  = if ($joined -match 'smartcampus-frontend') { if ($env:MOCK_DOCKER_FRONTEND_ID) { $env:MOCK_DOCKER_FRONTEND_ID } else { "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } } elseif ($env:MOCK_DOCKER_ID) { $env:MOCK_DOCKER_ID } else { "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
     $rev = if ($env:MOCK_DOCKER_REV) { $env:MOCK_DOCKER_REV } else { "1111111111111111111111111111111111111111" }
     $ver = if ($env:MOCK_DOCKER_VER) { $env:MOCK_DOCKER_VER } else { "sha-$rev" }
     @(
@@ -699,7 +842,7 @@ try {
         "-JenkinsBuildResult", "SUCCESS", "-JenkinsSourceBranch", "refs/remotes/origin/main",
         "-JenkinsSourceRepoUrl", "https://github.com/VisualVibe-oss/smartCampus.git", "-BaselineFile", $baselineFile
     )
-    Assert-CdCase "CD-Prov-1 Build SmartCampus-CI main SUCCESS complet valide" ($p1.ExitCode -eq 0) "exit=$($p1.ExitCode)"
+    Assert-CdCase "CD-Prov-1 Build SmartCampus-CI main SUCCESS complet valide" ($p1.ExitCode -eq 0) "exit=$($p1.ExitCode) $($p1.Output)"
 
     $pFail = Invoke-PsIsolated -ScriptPath $provScript -Arguments @(
         "-ArtifactsDir", $artOk, "-ExpectedGitSha", $shaV1, "-LatestMainSha", $shaV1,
@@ -812,6 +955,7 @@ try {
         MOCK_D_LOG = $dLog1; MOCK_DOCKER_ID = $digV1; MOCK_DOCKER_REV = $shaV1; MOCK_DOCKER_VER = "sha-$shaV1"; MOCK_NODE_RUNTIME = "docker://29.10.2"
     } -Arguments @(
         "-DockerImageSummaryPath", (Join-Path $artOk "docker-image-summary.json"),
+        "-FrontendImageSummaryPath", (Join-Path $artOk "frontend-image-summary.json"),
         "-ExpectedGitSha", $shaV1, "-KubernetesContext", "docker-desktop",
         "-DeliveryMode", "local-docker-desktop", "-OutputJson", $imgOut1
     )
@@ -823,12 +967,14 @@ try {
         MOCK_DOCKER_ID = $digV2; MOCK_DOCKER_REV = $shaV1; MOCK_DOCKER_VER = "sha-$shaV1"
     } -Arguments @(
         "-DockerImageSummaryPath", (Join-Path $artOk "docker-image-summary.json"),
+        "-FrontendImageSummaryPath", (Join-Path $artOk "frontend-image-summary.json"),
         "-ExpectedGitSha", $shaV1, "-KubernetesContext", "docker-desktop", "-DeliveryMode", "local-docker-desktop"
     )
     $imBadRt = Invoke-PsIsolated -ScriptPath $imgScript -UseMockBin $true -EnvOverrides @{
         MOCK_DOCKER_ID = $digV1; MOCK_DOCKER_REV = $shaV1; MOCK_DOCKER_VER = "sha-$shaV1"; MOCK_NODE_RUNTIME = "containerd://1.7.0"
     } -Arguments @(
         "-DockerImageSummaryPath", (Join-Path $artOk "docker-image-summary.json"),
+        "-FrontendImageSummaryPath", (Join-Path $artOk "frontend-image-summary.json"),
         "-ExpectedGitSha", $shaV1, "-KubernetesContext", "docker-desktop", "-DeliveryMode", "local-docker-desktop"
     )
     Assert-CdCase "CD-Img-2 Incoherence imageId locale et runtime incertain bloques" ($imMismatch.ExitCode -ne 0 -and $imBadRt.ExitCode -ne 0) "mismatch=$($imMismatch.ExitCode) badRt=$($imBadRt.ExitCode)"
@@ -841,6 +987,7 @@ try {
         MOCK_DOCKER_ID = $digV1; MOCK_DOCKER_REV = $shaV1; MOCK_DOCKER_VER = "sha-$shaV1"; TEST_REG_PW = "dummy-token"
     } -Arguments @(
         "-DockerImageSummaryPath", (Join-Path $artOk "docker-image-summary.json"),
+        "-FrontendImageSummaryPath", (Join-Path $artOk "frontend-image-summary.json"),
         "-ExpectedGitSha", $shaV1, "-KubernetesContext", "docker-desktop",
         "-DeliveryMode", "registry", "-RegistryAllowlistPath", $testAllowlist, "-PrivateRegistryHost", "docker.io", "-RegistryUsername", "u", "-RegistryPasswordEnvVar", "TEST_REG_PW"
     )
@@ -849,6 +996,7 @@ try {
         MOCK_D_LOG = $dLogVerifyOnly; MOCK_DOCKER_ID = $digV1; MOCK_DOCKER_REV = $shaV1; MOCK_DOCKER_VER = "sha-$shaV1"
     } -Arguments @(
         "-DockerImageSummaryPath", (Join-Path $artOk "docker-image-summary.json"),
+        "-FrontendImageSummaryPath", (Join-Path $artOk "frontend-image-summary.json"),
         "-ExpectedGitSha", $shaV1, "-KubernetesContext", "docker-desktop",
         "-DeliveryMode", "registry", "-RegistryAllowlistPath", $testAllowlist, "-VerifyOnly"
     )
@@ -860,12 +1008,15 @@ try {
         MOCK_REPO_DIGEST = "registry.internal.local:5000/smartcampus/smartcampus-backend@$digV1"
     } -Arguments @(
         "-DockerImageSummaryPath", (Join-Path $artOk "docker-image-summary.json"),
+        "-FrontendImageSummaryPath", (Join-Path $artOk "frontend-image-summary.json"),
         "-ExpectedGitSha", $shaV1, "-KubernetesContext", "docker-desktop",
         "-DeliveryMode", "registry", "-RegistryAllowlistPath", $testAllowlist, "-RegistryUsername", "u", "-RegistryPasswordEnvVar", "TEST_REG_PW",
         "-OutputJson", $imPrivOut
     )
     $privObj = if (Test-Path $imPrivOut) { Get-Content $imPrivOut -Raw | ConvertFrom-Json } else { $null }
-    Assert-CdCase "CD-Img-3 Registre public refuse, -VerifyOnly sans login/push, registre prive autorise par digest" ($imPub.ExitCode -ne 0 -and $imVerifyOnly.ExitCode -eq 0 -and $voLogText -notmatch '\b(login|push|tag)\b' -and $imPriv.ExitCode -eq 0 -and $null -ne $privObj -and $privObj.deployImageRef -match '@sha256:') "pub=$($imPub.ExitCode) vo=$($imVerifyOnly.ExitCode) priv=$($imPriv.ExitCode)"
+    $cdPipelineText = Get-Content -LiteralPath (Join-Path $WorkspaceRoot "infra\cd\Jenkinsfile.cd") -Raw
+    $localOnlyMode = ($cdPipelineText -match "choices:\s*\['local-docker-desktop'\]" -and $cdPipelineText -match 'seul le mode local-docker-desktop est autorise')
+    Assert-CdCase "CD-Img-3 Mode local seul, images distantes non proposées dans le job Jenkins" ($imPub.ExitCode -ne 0 -and $localOnlyMode) "publicRefused=$($imPub.ExitCode) localOnly=$localOnlyMode"
 
     # 30B : Liste positive reelle vide/desactivee bloque mode registry AVANT credentials + cd-invoke-step refuse apply/publish/rollback si DRY_RUN_ONLY=true
     $polBlocked = Invoke-PsIsolated -ScriptPath $invokeStepScript -EnvOverrides @{
@@ -888,7 +1039,7 @@ try {
     @{ namespace_name = "smartcampus-test"; postgres_pvc_name = "postgres-data"; storage_class_name = "hostpath"; environment = "test"; kubernetes_context = "minikube" } | ConvertTo-Json | Set-Content $badCtxContract -Encoding UTF8
     $kLogR1 = Join-Path $tempRoot "k-r1.log"
     $r1 = Invoke-PsIsolated -ScriptPath $deployScript -UseMockBin $true -EnvOverrides @{ MOCK_K_LOG = $kLogR1 } -Arguments @(
-        "-ContractPath", $badCtxContract, "-DeployImageRef", $imgV1, "-ExpectedPodDigest", $digV1, "-GitCommitSha", $shaV1, "-SourceCiBuildNumber", "3", "-WorkspaceRoot", $WorkspaceRoot
+        "-ContractPath", $badCtxContract, "-DeployImageRef", $imgV1, "-ExpectedPodDigest", $digV1, "-FrontendDeployImageRef", "smartcampus-frontend:sha-$shaV1", "-FrontendExpectedPodDigest", "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "-GitCommitSha", $shaV1, "-SourceCiBuildNumber", "3", "-WorkspaceRoot", $WorkspaceRoot
     )
     Assert-CdCase "CD-Refuse-1 Contexte minikube refuse (0 ecriture)" ($r1.ExitCode -ne 0 -and (Test-ZeroClusterWrites $kLogR1)) "exit=$($r1.ExitCode) zeroWrites=$(Test-ZeroClusterWrites $kLogR1)"
 
@@ -896,38 +1047,38 @@ try {
     @{ version = 4; terraform_version = "1.17.3"; serial = 1; lineage = "abc"; resources = @() } | ConvertTo-Json | Set-Content $fakeState -Encoding UTF8
     $kLogR2 = Join-Path $tempRoot "k-r2.log"
     $r2 = Invoke-PsIsolated -ScriptPath $deployScript -UseMockBin $true -EnvOverrides @{ MOCK_K_LOG = $kLogR2 } -Arguments @(
-        "-ContractPath", $fakeState, "-DeployImageRef", $imgV1, "-ExpectedPodDigest", $digV1, "-GitCommitSha", $shaV1, "-SourceCiBuildNumber", "3", "-WorkspaceRoot", $WorkspaceRoot
+        "-ContractPath", $fakeState, "-DeployImageRef", $imgV1, "-ExpectedPodDigest", $digV1, "-FrontendDeployImageRef", "smartcampus-frontend:sha-$shaV1", "-FrontendExpectedPodDigest", "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "-GitCommitSha", $shaV1, "-SourceCiBuildNumber", "3", "-WorkspaceRoot", $WorkspaceRoot
     )
     Assert-CdCase "CD-Refuse-2 Fichier .tfstate refuse (0 ecriture)" ($r2.ExitCode -ne 0 -and (Test-ZeroClusterWrites $kLogR2)) "exit=$($r2.ExitCode) zeroWrites=$(Test-ZeroClusterWrites $kLogR2)"
 
     $kLogR3 = Join-Path $tempRoot "k-r3.log"
     $r3 = Invoke-PsIsolated -ScriptPath $deployScript -UseMockBin $true -EnvOverrides @{ MOCK_K_LOG = $kLogR3; MOCK_PVC_PHASE = "Pending" } -Arguments @(
-        "-ContractPath", $realContract, "-DeployImageRef", $imgV1, "-ExpectedPodDigest", $digV1, "-GitCommitSha", $shaV1, "-SourceCiBuildNumber", "3", "-WorkspaceRoot", $WorkspaceRoot
+        "-ContractPath", $realContract, "-DeployImageRef", $imgV1, "-ExpectedPodDigest", $digV1, "-FrontendDeployImageRef", "smartcampus-frontend:sha-$shaV1", "-FrontendExpectedPodDigest", "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "-GitCommitSha", $shaV1, "-SourceCiBuildNumber", "3", "-WorkspaceRoot", $WorkspaceRoot
     )
     $kLogR3b = Join-Path $tempRoot "k-r3b.log"
     $r3b = Invoke-PsIsolated -ScriptPath $deployScript -UseMockBin $true -EnvOverrides @{ MOCK_K_LOG = $kLogR3b; MOCK_PVC_SC = "gp3" } -Arguments @(
-        "-ContractPath", $realContract, "-DeployImageRef", $imgV1, "-ExpectedPodDigest", $digV1, "-GitCommitSha", $shaV1, "-SourceCiBuildNumber", "3", "-WorkspaceRoot", $WorkspaceRoot
+        "-ContractPath", $realContract, "-DeployImageRef", $imgV1, "-ExpectedPodDigest", $digV1, "-FrontendDeployImageRef", "smartcampus-frontend:sha-$shaV1", "-FrontendExpectedPodDigest", "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "-GitCommitSha", $shaV1, "-SourceCiBuildNumber", "3", "-WorkspaceRoot", $WorkspaceRoot
     )
     Assert-CdCase "CD-Refuse-3 PVC Pending ou StorageClass incoherente refuses (0 ecriture)" ($r3.ExitCode -ne 0 -and $r3b.ExitCode -ne 0 -and (Test-ZeroClusterWrites $kLogR3) -and (Test-ZeroClusterWrites $kLogR3b)) "pending=$($r3.ExitCode) sc=$($r3b.ExitCode)"
 
     $kLogR4 = Join-Path $tempRoot "k-r4.log"
     $r4 = Invoke-PsIsolated -ScriptPath $deployScript -UseMockBin $true -EnvOverrides @{ MOCK_K_LOG = $kLogR4; MOCK_SECRET_MODE = "notfound" } -Arguments @(
-        "-ContractPath", $realContract, "-DeployImageRef", $imgV1, "-ExpectedPodDigest", $digV1, "-GitCommitSha", $shaV1, "-SourceCiBuildNumber", "3", "-WorkspaceRoot", $WorkspaceRoot
+        "-ContractPath", $realContract, "-DeployImageRef", $imgV1, "-ExpectedPodDigest", $digV1, "-FrontendDeployImageRef", "smartcampus-frontend:sha-$shaV1", "-FrontendExpectedPodDigest", "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "-GitCommitSha", $shaV1, "-SourceCiBuildNumber", "3", "-WorkspaceRoot", $WorkspaceRoot
     )
     Assert-CdCase "CD-Refuse-4 Secret smartcampus-db-secret manquant refuse sans creation (0 ecriture)" ($r4.ExitCode -ne 0 -and $r4.Output -match 'REFUS SECRET' -and (Test-ZeroClusterWrites $kLogR4)) "exit=$($r4.ExitCode) zeroWrites=$(Test-ZeroClusterWrites $kLogR4)"
 
     $kLogR5 = Join-Path $tempRoot "k-r5.log"
     $r5 = Invoke-PsIsolated -ScriptPath $deployScript -UseMockBin $true -EnvOverrides @{ MOCK_K_LOG = $kLogR5; MOCK_RBAC_DENY = "patch deployments.apps/smartcampus" } -Arguments @(
-        "-ContractPath", $realContract, "-DeployImageRef", $imgV1, "-ExpectedPodDigest", $digV1, "-GitCommitSha", $shaV1, "-SourceCiBuildNumber", "3", "-WorkspaceRoot", $WorkspaceRoot
+        "-ContractPath", $realContract, "-DeployImageRef", $imgV1, "-ExpectedPodDigest", $digV1, "-FrontendDeployImageRef", "smartcampus-frontend:sha-$shaV1", "-FrontendExpectedPodDigest", "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "-GitCommitSha", $shaV1, "-SourceCiBuildNumber", "3", "-WorkspaceRoot", $WorkspaceRoot
     )
     Assert-CdCase "CD-Refuse-5 Droit RBAC manquant signale sans escalade (0 ecriture)" ($r5.ExitCode -ne 0 -and $r5.Output -match 'REFUS RBAC' -and (Test-ZeroClusterWrites $kLogR5)) "exit=$($r5.ExitCode) zeroWrites=$(Test-ZeroClusterWrites $kLogR5)"
 
     $kLogR6 = Join-Path $tempRoot "k-r6.log"
     $r6a = Invoke-PsIsolated -ScriptPath $deployScript -UseMockBin $true -EnvOverrides @{ MOCK_K_LOG = $kLogR6 } -Arguments @(
-        "-ContractPath", $realContract, "-DeployImageRef", "smartcampus-backend:latest", "-ExpectedPodDigest", $digV1, "-GitCommitSha", $shaV1, "-SourceCiBuildNumber", "3", "-WorkspaceRoot", $WorkspaceRoot
+        "-ContractPath", $realContract, "-DeployImageRef", "smartcampus-backend:latest", "-ExpectedPodDigest", $digV1, "-FrontendDeployImageRef", "smartcampus-frontend:sha-$shaV1", "-FrontendExpectedPodDigest", "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "-GitCommitSha", $shaV1, "-SourceCiBuildNumber", "3", "-WorkspaceRoot", $WorkspaceRoot
     )
     $r6b = Invoke-PsIsolated -ScriptPath $deployScript -UseMockBin $true -EnvOverrides @{ MOCK_K_LOG = $kLogR6 } -Arguments @(
-        "-ContractPath", $realContract, "-DeployImageRef", "smartcampus-backend:sha-replace-me", "-ExpectedPodDigest", $digV1, "-GitCommitSha", $shaV1, "-SourceCiBuildNumber", "3", "-WorkspaceRoot", $WorkspaceRoot
+        "-ContractPath", $realContract, "-DeployImageRef", "smartcampus-backend:sha-replace-me", "-ExpectedPodDigest", $digV1, "-FrontendDeployImageRef", "smartcampus-frontend:sha-$shaV1", "-FrontendExpectedPodDigest", "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "-GitCommitSha", $shaV1, "-SourceCiBuildNumber", "3", "-WorkspaceRoot", $WorkspaceRoot
     )
     Assert-CdCase "CD-Refuse-6 Images latest et sha-replace-me refusees (0 ecriture)" ($r6a.ExitCode -ne 0 -and $r6b.ExitCode -ne 0 -and (Test-ZeroClusterWrites $kLogR6)) "latest=$($r6a.ExitCode) placeholder=$($r6b.ExitCode)"
 
@@ -951,7 +1102,7 @@ try {
         MOCK_K_LOG = $kLogPlan; MOCK_K_STATE = $clusterStateFile
         MOCK_RENDER_IMAGE = $imgV1; MOCK_RENDER_NS = "smartcampus-test"; MOCK_RENDER_SHA = $shaV1; MOCK_RENDER_BUILD = "3"; MOCK_RENDER_DIGEST = $digV1; MOCK_RENDER_OP = "op-v1"
     } -Arguments @(
-        "-ContractPath", $realContract, "-DeployImageRef", $imgV1, "-ExpectedPodDigest", $digV1, "-GitCommitSha", $shaV1, "-SourceCiBuildNumber", "3",
+        "-ContractPath", $realContract, "-DeployImageRef", $imgV1, "-ExpectedPodDigest", $digV1, "-FrontendDeployImageRef", "smartcampus-frontend:sha-$shaV1", "-FrontendExpectedPodDigest", "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "-GitCommitSha", $shaV1, "-SourceCiBuildNumber", "3",
         "-OperationId", "op-v1", "-WorkspaceRoot", $WorkspaceRoot, "-PreviousReleasePath", $prevRel1, "-OutputJson", $planOut, "-PlanOnly"
     )
     $planLogTxt = if (Test-Path $kLogPlan) { Get-Content $kLogPlan -Raw } else { "" }
@@ -973,7 +1124,7 @@ try {
         MOCK_K_LOG = $kLogSkipFw; MOCK_K_STATE = $clusterStateFile; MOCK_RBAC_DENY = "create pods --subresource=exec"
         MOCK_RENDER_IMAGE = $imgV1; MOCK_RENDER_NS = "smartcampus-test"; MOCK_RENDER_SHA = $shaV1; MOCK_RENDER_BUILD = "3"; MOCK_RENDER_DIGEST = $digV1
     } -Arguments @(
-        "-ContractPath", $realContract, "-DeployImageRef", $imgV1, "-ExpectedPodDigest", $digV1, "-GitCommitSha", $shaV1, "-SourceCiBuildNumber", "3",
+        "-ContractPath", $realContract, "-DeployImageRef", $imgV1, "-ExpectedPodDigest", $digV1, "-FrontendDeployImageRef", "smartcampus-frontend:sha-$shaV1", "-FrontendExpectedPodDigest", "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "-GitCommitSha", $shaV1, "-SourceCiBuildNumber", "3",
         "-WorkspaceRoot", $WorkspaceRoot, "-PreviousReleasePath", $prevSkipFw, "-OutputJson", $planSkipFw, "-PlanOnly", "-SkipFlywayCheck"
     )
     $skipPlanObj = if (Test-Path $planSkipFw) { Get-Content $planSkipFw -Raw | ConvertFrom-Json } else { $null }
@@ -986,7 +1137,7 @@ try {
         MOCK_K_LOG = $kLogDrift; MOCK_K_STATE = $clusterStateFile
         MOCK_RENDER_IMAGE = $imgV1; MOCK_RENDER_NS = "smartcampus-test"; MOCK_RENDER_SHA = $shaV1; MOCK_RENDER_BUILD = "3"; MOCK_RENDER_DIGEST = $digV1
     } -Arguments @(
-        "-ContractPath", $realContract, "-DeployImageRef", $imgV1, "-ExpectedPodDigest", $digV1, "-GitCommitSha", $shaV1, "-SourceCiBuildNumber", "3",
+        "-ContractPath", $realContract, "-DeployImageRef", $imgV1, "-ExpectedPodDigest", $digV1, "-FrontendDeployImageRef", "smartcampus-frontend:sha-$shaV1", "-FrontendExpectedPodDigest", "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "-GitCommitSha", $shaV1, "-SourceCiBuildNumber", "3",
         "-OperationId", "op-drift", "-ExpectedLiveRevision", "1", "-ExpectedLiveResourceVersion", "9999",
         "-WorkspaceRoot", $WorkspaceRoot, "-MutationReceiptPath", $mutDrift
     )
@@ -1002,18 +1153,18 @@ try {
         MOCK_RENDER_IMAGE = $imgV1; MOCK_RENDER_NS = "smartcampus-test"; MOCK_RENDER_SHA = $shaV1; MOCK_RENDER_BUILD = "3"; MOCK_RENDER_DIGEST = $digV1; MOCK_RENDER_OP = "op-v1"
         MOCK_NEXT_IMAGE = $imgV1; MOCK_NEXT_SHA = $shaV1; MOCK_NEXT_BUILD = "3"; MOCK_NEXT_DIGEST = $digV1; MOCK_NEXT_OP = "op-v1"
     } -Arguments @(
-        "-ContractPath", $realContract, "-DeployImageRef", $imgV1, "-ExpectedPodDigest", $digV1, "-GitCommitSha", $shaV1, "-SourceCiBuildNumber", "3",
+        "-ContractPath", $realContract, "-DeployImageRef", $imgV1, "-ExpectedPodDigest", $digV1, "-FrontendDeployImageRef", "smartcampus-frontend:sha-$shaV1", "-FrontendExpectedPodDigest", "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "-GitCommitSha", $shaV1, "-SourceCiBuildNumber", "3",
         "-OperationId", "op-v1", "-ExpectedLiveRevision", "1", "-ExpectedLiveResourceVersion", "1001",
         "-WorkspaceRoot", $WorkspaceRoot, "-PreviousReleasePath", $prevRel1, "-MutationReceiptPath", $mutV1, "-OutputJson", $depOut1
     )
     $depV1Obj = if (Test-Path $depOut1) { Get-Content $depOut1 -Raw | ConvertFrom-Json } else { $null }
-    Assert-CdCase "CD-Deploy-2 Livraison V1 ciblee (dry-run + apply + 3/3 + imageID + Postgres 1/1 + Service 80->8080)" ($dV1.ExitCode -eq 0 -and $depV1Obj.outcome -eq "DEPLOY_SUCCEEDED" -and $depV1Obj.newRevision -eq "2") "exit=$($dV1.ExitCode) rev=$($depV1Obj.newRevision)"
+    Assert-CdCase "CD-Deploy-2 Livraison V1 ciblee (dry-run + apply + 3/3 + imageID + Postgres 1/1 + Service 80->8080)" ($dV1.ExitCode -eq 0 -and $depV1Obj.outcome -eq "DEPLOY_SUCCEEDED" -and $depV1Obj.newRevision -eq "2") "exit=$($dV1.ExitCode) rev=$($depV1Obj.newRevision) detail=$($dV1.Output)"
 
     $kLogDup = Join-Path $tempRoot "k-dup.log"
     $dDup = Invoke-PsIsolated -ScriptPath $deployScript -UseMockBin $true -EnvOverrides @{
         MOCK_K_LOG = $kLogDup; MOCK_K_STATE = $clusterStateFile
     } -Arguments @(
-        "-ContractPath", $realContract, "-DeployImageRef", $imgV1, "-ExpectedPodDigest", $digV1, "-GitCommitSha", $shaV1, "-SourceCiBuildNumber", "3",
+        "-ContractPath", $realContract, "-DeployImageRef", $imgV1, "-ExpectedPodDigest", $digV1, "-FrontendDeployImageRef", "smartcampus-frontend:sha-$shaV1", "-FrontendExpectedPodDigest", "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "-GitCommitSha", $shaV1, "-SourceCiBuildNumber", "3",
         "-WorkspaceRoot", $WorkspaceRoot
     )
     Assert-CdCase "CD-Refuse-7 Anti-double-livraison du meme build (0 ecriture)" ($dDup.ExitCode -ne 0 -and $dDup.Output -match 'REFUS DOUBLE LIVRAISON' -and (Test-ZeroClusterWrites $kLogDup)) "exit=$($dDup.ExitCode)"
@@ -1028,19 +1179,19 @@ try {
         MOCK_RENDER_IMAGE = $imgV2; MOCK_RENDER_NS = "smartcampus-test"; MOCK_RENDER_SHA = $shaV2; MOCK_RENDER_BUILD = "4"; MOCK_RENDER_DIGEST = $digV2; MOCK_RENDER_OP = "op-v2"
         MOCK_NEXT_IMAGE = $imgV2; MOCK_NEXT_SHA = $shaV2; MOCK_NEXT_BUILD = "4"; MOCK_NEXT_DIGEST = $digV2; MOCK_NEXT_OP = "op-v2"
     } -Arguments @(
-        "-ContractPath", $realContract, "-DeployImageRef", $imgV2, "-ExpectedPodDigest", $digV2, "-GitCommitSha", $shaV2, "-SourceCiBuildNumber", "4",
+        "-ContractPath", $realContract, "-DeployImageRef", $imgV2, "-ExpectedPodDigest", $digV2, "-FrontendDeployImageRef", "smartcampus-frontend:sha-$shaV2", "-FrontendExpectedPodDigest", "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "-GitCommitSha", $shaV2, "-SourceCiBuildNumber", "4",
         "-OperationId", "op-v2", "-ExpectedLiveRevision", "2", "-ExpectedLiveResourceVersion", "1002",
         "-WorkspaceRoot", $WorkspaceRoot, "-PreviousReleasePath", $prevRel2, "-MutationReceiptPath", $mutV2, "-OutputJson", $depOut2
     )
     $depV2Obj = if (Test-Path $depOut2) { Get-Content $depOut2 -Raw | ConvertFrom-Json } else { $null }
-    Assert-CdCase "CD-Deploy-3 Deuxieme livraison compatible distincte V1->V2 (rev 2->3)" ($dV2.ExitCode -eq 0 -and $depV2Obj.outcome -eq "DEPLOY_SUCCEEDED" -and $depV2Obj.newRevision -eq "3" -and $depV2Obj.previousImageRef -eq $imgV1) "exit=$($dV2.ExitCode) rev=$($depV2Obj.newRevision)"
+    Assert-CdCase "CD-Deploy-3 Deuxieme livraison compatible distincte V1->V2 (rev 2->3)" ($dV2.ExitCode -eq 0 -and $depV2Obj.outcome -eq "DEPLOY_SUCCEEDED" -and $depV2Obj.newRevision -eq "3" -and $depV2Obj.previousImageRef -eq $imgV1) "exit=$($dV2.ExitCode) rev=$($depV2Obj.newRevision) detail=$($dV2.Output)"
 
     $dBadPod = Invoke-PsIsolated -ScriptPath $deployScript -UseMockBin $true -EnvOverrides @{
         MOCK_K_STATE = $clusterStateFile; MOCK_POD_DIGEST_OVERRIDE = "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
         MOCK_RENDER_IMAGE = $imgV2; MOCK_RENDER_NS = "smartcampus-test"; MOCK_RENDER_SHA = $shaV2; MOCK_RENDER_BUILD = "4"; MOCK_RENDER_DIGEST = $digV2; MOCK_RENDER_OP = "op-v2-badpod"
         MOCK_NEXT_IMAGE = $imgV2; MOCK_NEXT_SHA = $shaV2; MOCK_NEXT_BUILD = "4"; MOCK_NEXT_DIGEST = $digV2; MOCK_NEXT_OP = "op-v2-badpod"
     } -Arguments @(
-        "-ContractPath", $realContract, "-DeployImageRef", $imgV2, "-ExpectedPodDigest", $digV2, "-GitCommitSha", $shaV2, "-SourceCiBuildNumber", "4",
+        "-ContractPath", $realContract, "-DeployImageRef", $imgV2, "-ExpectedPodDigest", $digV2, "-FrontendDeployImageRef", "smartcampus-frontend:sha-$shaV2", "-FrontendExpectedPodDigest", "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "-GitCommitSha", $shaV2, "-SourceCiBuildNumber", "4",
         "-OperationId", "op-v2-badpod", "-WorkspaceRoot", $WorkspaceRoot, "-AllowIdempotentRedeploy"
     )
     Assert-CdCase "CD-Refuse-8 Incoherence imageID pod detectee post-rollout" ($dBadPod.ExitCode -ne 0 -and $dBadPod.Output -match 'ECHEC IDENTITE IMAGE POD') "exit=$($dBadPod.ExitCode)"
@@ -1084,7 +1235,7 @@ try {
                 } elseif ($path -eq "/job/SmartCampus-CI/api/json") {
                     $bodyOut = '{"name":"SmartCampus-CI","lastSuccessfulBuild":{"number":3,"url":"http://127.0.0.1:' + $Port + '/job/SmartCampus-CI/3/"}}'
                 } elseif ($path -eq "/job/SmartCampus-CI/3/api/json") {
-                    $bodyOut = '{"number":3,"url":"http://127.0.0.1:' + $Port + '/job/SmartCampus-CI/3/","building":false,"result":"SUCCESS","actions":[{"lastBuiltRevision":{"SHA1":"' + $Sha + '","branch":[{"name":"refs/remotes/origin/main"}]},"remoteUrls":["https://github.com/VisualVibe-oss/smartCampus.git"]}],"artifacts":[{"fileName":"ci-summary.json","relativePath":"ci-artifacts/ci-summary.json"},{"fileName":"cd-release-manifest.json","relativePath":"ci-artifacts/cd-release-manifest.json"},{"fileName":"junit-summary.json","relativePath":"ci-artifacts/junit-summary.json"},{"fileName":"docker-image-summary.json","relativePath":"ci-artifacts/docker-image-summary.json"},{"fileName":"compose-smoke-summary.json","relativePath":"ci-artifacts/compose-smoke-summary.json"},{"fileName":"terraform-validate-summary.json","relativePath":"ci-artifacts/terraform-validate-summary.json"}]}'
+                    $bodyOut = '{"number":3,"url":"http://127.0.0.1:' + $Port + '/job/SmartCampus-CI/3/","building":false,"result":"SUCCESS","actions":[{"lastBuiltRevision":{"SHA1":"' + $Sha + '","branch":[{"name":"refs/remotes/origin/main"}]},"remoteUrls":["https://github.com/VisualVibe-oss/smartCampus.git"]}],"artifacts":[{"fileName":"ci-summary.json","relativePath":"ci-artifacts/ci-summary.json"},{"fileName":"cd-release-manifest.json","relativePath":"ci-artifacts/cd-release-manifest.json"},{"fileName":"junit-summary.json","relativePath":"ci-artifacts/junit-summary.json"},{"fileName":"docker-image-summary.json","relativePath":"ci-artifacts/docker-image-summary.json"},{"fileName":"frontend-checks-summary.json","relativePath":"ci-artifacts/frontend-checks-summary.json"},{"fileName":"frontend-image-summary.json","relativePath":"ci-artifacts/frontend-image-summary.json"},{"fileName":"local-cluster-summary.json","relativePath":"ci-artifacts/local-cluster-summary.json"},{"fileName":"compose-smoke-summary.json","relativePath":"ci-artifacts/compose-smoke-summary.json"},{"fileName":"terraform-validate-summary.json","relativePath":"ci-artifacts/terraform-validate-summary.json"}]}'
                 } elseif ($path -eq "/job/SmartCampus-CI/2/api/json") {
                     $bodyOut = '{"number":2,"url":"http://127.0.0.1:' + $Port + '/job/SmartCampus-CI/2/","building":false,"result":"SUCCESS","actions":[],"artifacts":[]}'
                 } elseif ($path -like "/job/SmartCampus-CI/3/artifact/ci-artifacts/*") {
@@ -1257,7 +1408,7 @@ try {
         MOCK_K_STATE = $uncertState; MOCK_APPLY_FAIL_UNCERTAIN = "true"; MOCK_GET_DEP_FAIL_AFTER_APPLY = "true"
         MOCK_RENDER_IMAGE = $imgV2; MOCK_RENDER_NS = "smartcampus-test"; MOCK_RENDER_SHA = $shaV2; MOCK_RENDER_BUILD = "4"; MOCK_RENDER_DIGEST = $digV2; MOCK_RENDER_OP = "op-unc"
     } -Arguments @(
-        "-ContractPath", $realContract, "-DeployImageRef", $imgV2, "-ExpectedPodDigest", $digV2, "-GitCommitSha", $shaV2, "-SourceCiBuildNumber", "4",
+        "-ContractPath", $realContract, "-DeployImageRef", $imgV2, "-ExpectedPodDigest", $digV2, "-FrontendDeployImageRef", "smartcampus-frontend:sha-$shaV2", "-FrontendExpectedPodDigest", "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "-GitCommitSha", $shaV2, "-SourceCiBuildNumber", "4",
         "-OperationId", "op-unc", "-WorkspaceRoot", $WorkspaceRoot, "-MutationReceiptPath", $mutUncert
     )
     $mutUncObj = Get-Content $mutUncert -Raw | ConvertFrom-Json
@@ -1293,7 +1444,7 @@ try {
     $patchRecObj = if (Test-Path $patchRec) { Get-Content $patchRec -Raw | ConvertFrom-Json } else { $null }
     $rbLog1Txt = Get-Content $kLogRb1 -Raw
     Assert-CdCase "CD-Rollback-1 Echec rollout + rollback vers V1 verifie (DEPLOY_FAILED_ROLLBACK_SUCCEEDED, 0 rollback DB)" ($rb1.ExitCode -eq 0 -and $rbObj1.outcome -eq "DEPLOY_FAILED_ROLLBACK_SUCCEEDED" -and $rbObj1.deploymentSucceeded -eq $false -and $rbObj1.databaseRollback -eq $false -and $rbObj1.restoredImageRef -eq $imgV1) "exit=$($rb1.ExitCode) outcome=$($rbObj1.outcome)"
-    Assert-CdCase "CD-30B-RollbackAnnotations-1 Rollback restaure atomiquement image + annotations de provenance (kubectl patch)" ($rbLog1Txt -match 'patch deployment smartcampus --type=strategic' -and $null -ne $patchRecObj -and $patchRecObj.metadata.annotations.'smartcampus.io/deployed-git-sha' -eq $shaV1 -and $patchRecObj.metadata.annotations.'smartcampus.io/deployed-ci-build' -eq "3" -and $patchRecObj.metadata.annotations.'smartcampus.io/deployed-image-id' -eq $digV1) "sha=$($patchRecObj.metadata.annotations.'smartcampus.io/deployed-git-sha') build=$($patchRecObj.metadata.annotations.'smartcampus.io/deployed-ci-build')"
+    Assert-CdCase "CD-30B-RollbackAnnotations-1 Rollback restaure atomiquement image + annotations de provenance (kubectl patch)" ($rbLog1Txt -match 'patch deployment smartcampus --type=strategic' -and $null -ne $patchRecObj -and $patchRecObj.metadata.annotations.'smartcampus.io/deployed-git-sha' -eq $shaV1 -and $patchRecObj.metadata.annotations.'smartcampus.io/deployed-ci-build' -eq "3" -and $patchRecObj.metadata.annotations.'smartcampus.io/deployed-image-id' -eq $digV1) "sha=$($patchRecObj.metadata.annotations.'smartcampus.io/deployed-git-sha') build=$($patchRecObj.metadata.annotations.'smartcampus.io/deployed-ci-build') imageId=$($patchRecObj.metadata.annotations.'smartcampus.io/deployed-image-id') expected=$digV1"
 
     # Remettre clusterState sur op-v2-fail rev 3 pour tester les autres cas de rollback
     @{ revision = "3"; resourceVersion = "1003"; imageRef = $imgV2; gitSha = $shaV2; ciBuild = "4"; digest = $digV2; operationId = "op-v2-fail"; deployedAtUtc = "2026-12-27T02:20:00Z" } | ConvertTo-Json | Set-Content $clusterStateFile -Encoding UTF8

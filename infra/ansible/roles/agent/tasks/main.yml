@@ -1,0 +1,184 @@
+---
+# ==============================================================================
+# Compte de service et service systemd de l'agent Jenkins local dedie.
+#
+# Compte separe du controleur ('jenkins') et du poste utilisateur : il dispose
+# uniquement de l'acces au daemon Docker (via le groupe docker) et d'une copie
+# locale en lecture seule du kubeconfig Docker Desktop (0600). Ces droits sont
+# equivauts a root sur l'hote : AUCUN build de PR ou de fork non fiable ne doit
+# etre execute sur le label '{{ jenkins_agent_label }}'.
+#
+# Le secret JNLP n'est jamais ecrit dans Git ni affiche dans les logs :
+#   - soit via Ansible Vault (group_vars/all/vault.yml, variable
+#     vault_jenkins_agent_secret),
+#   - soit via la variable d'environnement SMARTCAMPUS_JENKINS_AGENT_SECRET,
+#   - soit cree manuellement sur la machine hors du playbook (voir README.md).
+# ==============================================================================
+
+- name: "Agent | Creer le groupe de service dedie"
+  ansible.builtin.group:
+    name: "{{ jenkins_agent_group }}"
+    system: true
+    state: present
+  tags: [agent]
+
+- name: "Agent | Creer le compte de service separe (sans shell interactif)"
+  ansible.builtin.user:
+    name: "{{ jenkins_agent_user }}"
+    group: "{{ jenkins_agent_group }}"
+    groups: "{{ ['docker'] if (smartcampus_agent_docker_access | default(true) | bool) else [] }}"
+    append: true
+    system: true
+    shell: /usr/sbin/nologin
+    home: "{{ jenkins_agent_home }}"
+    create_home: true
+    state: present
+  tags: [agent, docker]
+
+- name: "Agent | Creer les repertoires de travail et de configuration"
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner | default(jenkins_agent_user) }}"
+    group: "{{ item.group | default(jenkins_agent_group) }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ jenkins_agent_home }}", mode: "0750" }
+    - { path: "{{ jenkins_agent_workdir }}", mode: "0700" }
+    - { path: "/etc/smartcampus-agent", owner: "root", group: "root", mode: "0750" }
+    - { path: "{{ jenkins_agent_home }}/.kube", mode: "0700" }
+  tags: [agent]
+
+- name: "Agent | Verifier la presence du kubeconfig Docker Desktop source (sans l'afficher)"
+  ansible.builtin.stat:
+    path: "{{ jenkins_agent_kubeconfig_source }}"
+  register: smartcampus_kubeconfig_stat
+  no_log: true
+  tags: [agent, docker]
+
+- name: "Agent | Copier le kubeconfig pour l'agent uniquement (0600, contenu jamais loggue)"
+  ansible.builtin.copy:
+    src: "{{ jenkins_agent_kubeconfig_source }}"
+    dest: "{{ jenkins_agent_home }}/.kube/config"
+    owner: "{{ jenkins_agent_user }}"
+    group: "{{ jenkins_agent_group }}"
+    mode: "0600"
+    remote_src: true
+  when: smartcampus_kubeconfig_stat.stat.exists
+  no_log: true
+  tags: [agent, docker]
+
+- name: "Agent | Avertir si le kubeconfig Docker Desktop est absent"
+  ansible.builtin.debug:
+    msg: >-
+      Kubeconfig source '{{ jenkins_agent_kubeconfig_source }}' introuvable :
+      demarrer Docker Desktop et activer Kubernetes avant l'execution reelle,
+      puis relancer le role agent. Le contexte global de kubectl n'est pas modifie.
+  when: not smartcampus_kubeconfig_stat.stat.exists
+  tags: [agent, docker]
+
+- name: "Agent | Preparer le repertoire d'etat Terraform prive (hors Git et hors workspace Jenkins)"
+  ansible.builtin.file:
+    path: "{{ smartcampus_tf_state_dir }}"
+    state: directory
+    owner: "{{ jenkins_agent_user }}"
+    group: "{{ jenkins_agent_group }}"
+    mode: "0700"
+  tags: [agent]
+
+- name: "Agent | Ecrire le fichier d'environnement du service (sans secret)"
+  ansible.builtin.copy:
+    dest: "{{ jenkins_agent_env_file }}"
+    owner: "root"
+    group: "root"
+    mode: "0640"
+    content: |
+      JAVA_HOME={{ smartcampus_java21_home | default('/usr/lib/jvm/java-21-openjdk', true) }}
+      PATH={{ smartcampus_java21_home | default('/usr/lib/jvm/java-21-openjdk', true) }}/bin:/usr/local/bin:/usr/bin:/bin
+      KUBECONFIG={{ jenkins_agent_home }}/.kube/config
+      SMARTCAMPUS_TF_STATE_DIR={{ smartcampus_tf_state_dir }}
+  notify: ["Reload systemd daemon", "Restart SmartCampus local agent"]
+  tags: [agent]
+
+- name: "Agent | Telecharger agent.jar depuis le controleur local"
+  ansible.builtin.get_url:
+    url: "{{ jenkins_controller_url }}/jnlpJars/agent.jar"
+    dest: "{{ jenkins_agent_home }}/agent.jar"
+    owner: "{{ jenkins_agent_user }}"
+    group: "{{ jenkins_agent_group }}"
+    mode: "0644"
+  when: not ansible_check_mode
+  tags: [agent]
+
+- name: "Agent | Ecrire le secret JNLP depuis Vault ou l'environnement (jamais loggue)"
+  ansible.builtin.copy:
+    dest: "{{ jenkins_agent_secret_file }}"
+    owner: "root"
+    group: "{{ jenkins_agent_group }}"
+    mode: "0640"
+    content: "{{ jenkins_agent_secret }}"
+  when:
+    - jenkins_agent_secret | default('', true) | length > 0
+    - not ansible_check_mode
+  no_log: true
+  notify: ["Reload systemd daemon", "Restart SmartCampus local agent"]
+  tags: [agent]
+
+- name: "Agent | Installer l'unite systemd de l'agent local"
+  ansible.builtin.copy:
+    dest: "/etc/systemd/system/{{ jenkins_agent_service_name }}.service"
+    owner: "root"
+    group: "root"
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=SmartCampus Jenkins local agent ({{ jenkins_agent_label }})
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=simple
+      User={{ jenkins_agent_user }}
+      Group={{ jenkins_agent_group }}
+      EnvironmentFile={{ jenkins_agent_env_file }}
+      WorkingDirectory={{ jenkins_agent_workdir }}
+      ExecStart={{ smartcampus_java21_home | default('/usr/lib/jvm/java-21-openjdk', true) }}/bin/java \
+        -jar {{ jenkins_agent_home }}/agent.jar \
+        -jnlpUrl {{ jenkins_controller_url }}/computer/{{ jenkins_agent_name }}/jenkins-agent.jnlp \
+        -secret @{{ jenkins_agent_secret_file }} \
+        -workDir {{ jenkins_agent_workdir }}
+      Restart=on-failure
+      RestartSec=10
+      UMask=0077
+      KillSignal=SIGTERM
+
+      [Install]
+      WantedBy=multi-user.target
+  notify: ["Reload systemd daemon", "Restart SmartCampus local agent"]
+  tags: [agent]
+
+- name: "Agent | Activer et demarrer le service de l'agent (secret present uniquement)"
+  ansible.builtin.systemd_service:
+    name: "{{ jenkins_agent_service_name }}"
+    state: started
+    enabled: true
+  when:
+    - jenkins_agent_secret | default('', true) | length > 0
+    - not ansible_check_mode
+  tags: [agent]
+
+- name: "Agent | Procedurale manuelle si aucun secret JNLP n'a ete fourni"
+  ansible.builtin.debug:
+    msg: >-
+      Aucun secret JNLP fourni : l'unite {{ jenkins_agent_service_name }}.service
+      est installee mais non demarree. Dans Jenkins, creer le noeud
+      '{{ jenkins_agent_name }}' (label '{{ jenkins_agent_label }}',
+      {{ jenkins_agent_executors }} exécuteurs, repertoire {{ jenkins_agent_workdir }}),
+      recuperer le secret JNLP depuis la console du noeud, l'ecrire hors Git dans
+      {{ jenkins_agent_secret_file }} (root:{{ jenkins_agent_group }}, 0640) puis
+      lancer : sudo systemctl daemon-reload && sudo systemctl enable --now
+      {{ jenkins_agent_service_name }}. Alternativement, fournir
+      vault_jenkins_agent_secret via Ansible Vault ou
+      SMARTCAMPUS_JENKINS_AGENT_SECRET lors du bootstrap.
+  when: jenkins_agent_secret | default('', true) | length == 0
+  tags: [agent]

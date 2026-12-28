@@ -1,8 +1,8 @@
-# Intégration Continue Jenkins et Politique de Qualité des PR (`SC-27`, `SC-28`)
+# Intégration continue Jenkins sur `main` (`SC-27`, `SC-28`)
 
-Ce document décrit le pipeline déclaratif Jenkins du backend SmartCampus, la référence minimale JUnit centralisée, les scripts CI versionnés, la sécurité des builds non fiables au niveau Jenkins, la configuration des jobs (dont `Poll SCM`) et la procédure de validation (exécution verte et scénario d'échec contrôlé).
+Ce document décrit les pipelines Jenkins SmartCampus, la référence minimale JUnit, la sécurité des builds privilégiés, la configuration versionnée des jobs et les validations CI backend/frontend. La CI décrite ici est associée uniquement à `main` : elle ne vérifie pas les Pull Requests avant fusion.
 
-> **Périmètre CI (`SC-27`, `SC-28`) & séparation CD (`SC-47`)** : `backend/demo/Jenkinsfile` reste dédié à l'intégration continue (8 étapes inchangées, aucun identifiant de déploiement ni publication externe). La livraison continue (CD) est isolée dans le job séparé **`SmartCampus-CD`** ([`infra/cd/Jenkinsfile.cd`](../../infra/cd/Jenkinsfile.cd)) documenté dans [`docs/ci/cd-pipeline.md`](./cd-pipeline.md).
+> **Périmètre CI/CD** : `backend/demo/Jenkinsfile` valide backend et frontend puis construit les deux images taguées par SHA. La livraison contrôlée est isolée dans **`SmartCampus-CD`** ([`infra/cd/Jenkinsfile.cd`](../../infra/cd/Jenkinsfile.cd)).
 
 ---
 
@@ -14,7 +14,7 @@ Le dépôt conserve un **unique** Jenkinsfile au chemin historique **`backend/de
 
 | Option | Valeur | Rôle |
 | --- | --- | --- |
-| `agent` | `label 'smartcampus-ci \|\| built-in'` | Sélectionne un agent CI équipé (jamais `agent any` non contrôlé). |
+| `agent` | `label 'smartcampus-windows-local'` | Utilise l'agent Windows local distinct ; le contrôleur built-in reste à zéro exécuteur. |
 | `skipDefaultCheckout(true)` | Activé | **Checkout unique** à la racine du dépôt (supprime le double checkout SCM). |
 | `timeout` global | `30 MINUTES` (+ délais par étape) | Empêche tout build bloqué indéfiniment. |
 | `buildDiscarder` | 20 builds / 30 jours ; 10 artefacts / 14 jours | Rétention bornée des journaux et bilans. |
@@ -25,15 +25,16 @@ Le dépôt conserve un **unique** Jenkinsfile au chemin historique **`backend/de
 
 1. **Checkout & Revision** (`5 min`) : checkout SCM unique à la racine, vérification de la structure racine (`backend/Dockerfile`, `compose.yaml`, `backend/demo/pom.xml`, `backend/demo/Jenkinsfile`, `backend/scripts/junit-baseline.json`), capture du SHA complet (`git rev-parse HEAD`), horodatage UTC, tag immuable `sha-<SHA>`, nom de projet Compose strictement unique incluant le job, le numéro de build et le SHA (`smartcampus-ci-<job>-b<BUILD>-<SHORT_SHA>`), et fichier `.env` temporaire privé dans `WORKSPACE_TMP`.
 2. **Prerequisites & CI Script Self-Tests** (`5 min`) :
-   - Sur Linux, vérifie immédiatement la présence obligatoire de `pwsh` (PowerShell 7+).
-   - Exécute [`backend/scripts/ci-check-prereqs.ps1`](../../backend/scripts/ci-check-prereqs.ps1) (identité réelle de l'agent, Git, JDK 21, Maven Wrapper, Docker Engine, Docker Compose, PowerShell + audit informatif `kubectl`, `terraform` et frontend `SC-95`).
+   - Vérifie la présence de PowerShell 7 (`pwsh`) sur Windows comme sur Linux, puis exécute tous les scripts de contrôle avec le step Jenkins `pwsh`.
+   - Exécute [`backend/scripts/ci-check-prereqs.ps1`](../../backend/scripts/ci-check-prereqs.ps1) (identité réelle de l'agent, Git, JDK 21, Maven Wrapper, Docker Engine, Docker Compose, PowerShell, `kubectl`, Terraform et prérequis frontend).
    - Exécute [`backend/scripts/test-ci-scripts.ps1`](../../backend/scripts/test-ci-scripts.ps1) : 9 tests JUnit XML synthétiques + 5 simulations de pannes de nettoyage Compose (via shim isolé, sans toucher au Docker personnel).
 3. **Maven Build & Tests (H2 + PostgreSQL 17)** (`15 min`) : exécute `mvnw -B clean verify -Ppostgres-it` depuis `backend/demo`. Publie les rapports JUnit XML **même en cas d'échec** (`finally`), puis vérifie via [`backend/scripts/ci-verify-junit.ps1`](../../backend/scripts/ci-verify-junit.ps1) la conformité stricte par rapport à la référence centralisée [`backend/scripts/junit-baseline.json`](../../backend/scripts/junit-baseline.json) (**≥ 232 Surefire H2**, **≥ 163 Failsafe PostgreSQL 17**, **≥ 395 au total**, `0` échec, `0` erreur, `0` ignoré, `0` doublon). Les augmentations de tests sont acceptées ; toute baisse sous les seuils est refusée sauf mise à jour explicitement documentée et revue de `junit-baseline.json`.
 4. **Docker Build & Image Verification** (`10 min`) : exécute [`backend/scripts/ci-build-and-verify-image.ps1`](../../backend/scripts/ci-build-and-verify-image.ps1) depuis la racine avec `backend/Dockerfile` (sélection déterministe d'un unique JAR Spring Boot exécutable contenant `BOOT-INF/classes/`). Renseigne `VCS_REF`, `IMAGE_VERSION=sha-<SHA>` et `BUILD_DATE` UTC, contrôle SHA/labels/Image ID, puis exécute [`backend/scripts/verify-docker-image.ps1`](../../backend/scripts/verify-docker-image.ps1).
 5. **Docker Compose Isolated Smoke Test** (`6 min`) : positionne `COMPOSE_INITIALIZED=true` puis exécute [`backend/scripts/ci-compose-smoke.ps1`](../../backend/scripts/ci-compose-smoke.ps1) (blocage sans `POSTGRES_PASSWORD`, port libre sur `127.0.0.1`, fichier `.env` privé, contrôle Image ID démarré, attente `healthy` bornée, Flyway `V1`–`V10`, `0` compte démo par défaut, readiness `200`, `/api/rooms` anonyme `401`, auth/catalogue `200`, interdiction admin étudiant `403`, logout `204`).
-6. **Frontend Module Audit (`SC-95`)** (`2 min`) : vérifie objectivement l'absence actuelle de module Next.js sans déclarer de succès fictif.
-7. **Terraform Validation (`SC-50`)** (`5 min`) : exécute [`backend/scripts/ci-terraform-validate.ps1`](../../backend/scripts/ci-terraform-validate.ps1) sur `infra/terraform/environments/smartcampus-k8s/` — vérifie la disponibilité de Terraform, la présence et l'intégrité du fichier de verrouillage `.terraform.lock.hcl`, l'absence de tout fichier sensible local (`.tfstate`, `.tfplan`, `.tfvars` réels, `backend.hcl`), `terraform fmt -check -recursive`, `terraform init -backend=false -input=false -lockfile=readonly` et `terraform validate -no-color` dans une copie temporaire isolée. **Aucun `terraform apply` automatique** ni aucun accès cluster / kubeconfig administrateur n'est utilisé en CI.
-8. **CI Summary Report** (`2 min`) + **`post { always }`** :
+6. **Frontend checks** (`10 min`) : `npm ci` avec `frontend/package-lock.json`, lint, typecheck, Vitest/JUnit et build Next.js.
+7. **Frontend image** (`10 min`) : construit puis vérifie `smartcampus-frontend:sha-<SHA>` et son Image ID.
+8. **Terraform Validation** (`5 min`) : contrôle `fmt`, lockfile versionné, init backend désactivé, validate et hygiène sans état ni secrets. Aucun apply n'est lancé par la CI.
+9. **CI Summary Report** + **`post { always }`** :
    - Ne lance le nettoyage Docker (`ci-compose-cleanup.ps1`) **que si `COMPOSE_INITIALIZED == 'true'`** (évite tout appel Docker inutile si le build échoue avant Compose).
    - Supprime toujours les fichiers `.env` temporaires (même si Docker échoue), vérifie la disparition effective des conteneurs, volumes et réseaux du projet CI (`label=com.docker.compose.project=<projet>`), et ne masque jamais un échec (`exit 1` si incomplet).
    - En cas d'échec de nettoyage : **conserve `FAILURE`/`ABORTED`** si le build était déjà en échec, sinon passe le build au minimum à **`UNSTABLE`**.
@@ -54,57 +55,51 @@ Le dépôt conserve un **unique** Jenkinsfile au chemin historique **`backend/de
 - **Script Path** : `backend/demo/Jenkinsfile`
 - **Lightweight checkout** : activé
 
-#### Activer le déclenchement automatique local par `Poll SCM` (`H/5 * * * *`)
+#### Déclencheur versionné `Poll SCM` (`H/5 * * * *`)
 
 Sans exposer Jenkins sur Internet ni créer de tunnel public, la méthode sûre en environnement local pour déclencher `SmartCampus-CI` automatiquement sur chaque nouveau commit fusionné dans `main` est **Poll SCM** :
 
-1. Se connecter à `http://localhost:8090/` dans l'interface graphique Jenkins.
-2. Ouvrir le job **`SmartCampus-CI`** → cliquer sur **Configurer**.
-3. Dans la section **Déclencheurs (Triggers)**, cocher **Scruter l'outil de gestion de version (Poll SCM)**.
-4. Dans le champ **Planning (Schedule)**, saisir exactement :
-   ```cron
-   H/5 * * * *
-   ```
-   *(Interroge `origin/main` toutes les 5 minutes de façon répartie ; ne déclenche un build que si le SHA de `main` a changé.)*
-5. Cliquer sur **Enregistrer**.
+L'exemple [`infra/cd/smartcampus-ci-job-config.xml.example`](../../infra/cd/smartcampus-ci-job-config.xml.example) borne le job à `*/main`, pointe vers `backend/demo/Jenkinsfile` et contient `Poll SCM` `H/5 * * * *`. Cette configuration est versionnée, mais le déclencheur reste inactif jusqu'à import/configuration effective dans Jenkins. Après import, un nouveau commit détecté sur `main` lance la CI. Le handoff CI→CD est activé par défaut dans le Jenkinsfile et ne passe que si le build final est `SUCCESS`, sans anomalie de nettoyage, et éligible sur le job/dépôt/branche de confiance.
 
 > **Important** : ne jamais modifier les fichiers internes sous `JENKINS_HOME` pour configurer les jobs ou l'authentification.
 
-### Job de validation de branche séparé : `SmartCampus-CI-Validation`
-
-- **URL locale** : `http://localhost:8090/job/SmartCampus-CI-Validation/`
-- **Branche** : `*/ci/SC-27-backend-jenkins` (déclenchement manuel uniquement, sans `Poll SCM`).
-- Permet de valider le pipeline (build vert + build d'échec contrôlé `RUN_CONTROLLED_FAILURE_DRILL=true`) avant fusion sans altérer `SmartCampus-CI` ni son historique.
+Un éventuel ancien job `SmartCampus-CI-Validation` sur une branche de travail n’est pas la configuration versionnée de `SmartCampus-CI` et son état courant n’est pas vérifiable depuis le dépôt. Le job décrit ici reste strictement sur `main`; le scénario d’échec contrôlé est réservé à une exécution manuelle et doit être lancé uniquement sur un SHA de `main` dans un contexte prévu pour cela.
 
 ---
 
-## 3. Sécurité des builds non fiables et politique des PR (`SC-28`)
+## 3. Périmètre `main`, Pull Requests et statut GitHub
 
-### Principe fondamental : l'isolation se fait dans Jenkins, pas dans le `Jenkinsfile`
+### Limite des Pull Requests
 
-Un contributeur externe ouvrant une Pull Request depuis un fork **contrôle le contenu du `Jenkinsfile` de sa branche**. Par conséquent, vérifier `env.CHANGE_FORK` à l'intérieur du `Jenkinsfile` **ne constitue pas une frontière de sécurité** (uniquement un garde-fou secondaire de défense en profondeur).
+`SmartCampus-CI` est un job Pipeline depuis SCM sur `*/main`, avec `backend/demo/Jenkinsfile` comme Script Path. Il n’y a pas de job Multibranch PR, pas de découverte de PR/forks et pas de scan des branches de PR. Une PR ouverte ou mise à jour n’exécute donc rien avant fusion; seuls les commits déjà présents sur `main` sont détectés par `Poll SCM`. La fusion n’est pas effectuée automatiquement par Jenkins.
 
-### Mesures appliquées sur le contrôleur local (`built-in` avec Docker Desktop personnel)
+L’agent `smartcampus-windows-local` a accès au démon Docker Desktop et potentiellement au kubeconfig; ses droits sont privilégiés. Réserver ce label au code de confiance exécuté depuis `main`. Le contrôleur Jenkins doit rester à zéro exécuteur. Cette CI ne constitue pas un contrôle de statut préalable à la fusion.
 
-1. **Aucune exécution automatique de forks ou de branches non approuvées** :
-   - `SmartCampus-CI` est strictement borné à `*/main` (code déjà revu et fusionné).
-   - `SmartCampus-CI-Validation` est un job manuel ciblant explicitement une branche interne de confiance.
-   - Aucun job Multibranch Pipeline découvrant les PR externes/forks ne doit être activé sur ce contrôleur personnel.
-2. **Zéro accès aux ressources personnelles depuis du code non fiable** : aucun secret, aucun accès au démon Docker Desktop personnel, aucun contexte Kubernetes (`kubeconfig`) ni état Terraform n'est exposé à des PR externes.
+### Interrogation SCM et publication d’un statut
 
-### Architecture cible pour l'exécution future des PR externes (agent dédié isolé)
+`Poll SCM` est une interrogation périodique sortante depuis Jenkins vers le dépôt Git. Elle détecte un changement de `main` puis lance le job. Elle n’exige ni webhook entrant, ni ngrok. Pour un dépôt public, le checkout Git HTTPS et le polling Git peuvent généralement être configurés sans credential de lecture; le plugin Git utilise le polling distant `git ls-remote` dans les cas compatibles ([documentation Git Jenkins](https://www.jenkins.io/doc/pipeline/steps/params/scmgit/)). Les réglages réels doivent être vérifiés dans Jenkins.
 
-Si l'équipe active ultérieurement un **Multibranch Pipeline** GitHub Branch Source pour valider automatiquement les PR :
+La publication du résultat est une opération distincte : après avoir testé un SHA de `main`, un plugin Jenkins peut appeler l’API GitHub Commit Statuses et publier `pending`, `success` ou `failure` avec un contexte identifiable. Le plugin `GitHub Status Wrapper` est une option Jenkins pour encadrer les étapes du pipeline et publier ces transitions ([documentation Jenkins](https://www.jenkins.io/doc/pipeline/steps/pipeline-gitstatuswrapper/)). Il faut alors configurer dans Jenkins un credential dédié au dépôt, avec uniquement la permission fine-grained `Commit statuses: write` (et les permissions de lecture de métadonnées demandées par GitHub), puis sélectionner ce credential dans le plugin; ne pas mettre de token dans Git/Jenkinsfile. **Le Jenkinsfile versionné n’appelle pas actuellement ce wrapper : aucun statut GitHub n’est publié par ce dépôt tant que cette intégration n’a pas été ajoutée puis configurée.** GitHub exige la permission d’écriture `Commit statuses` pour créer un commit status ([documentation de l’API GitHub](https://docs.github.com/en/rest/commits/statuses?apiVersion=2022-11-28)). Le token partagé précédemment dans le chat n’est pas employé ici et doit être révoqué/renouvelé par son propriétaire.
 
-1. **Contrôleur Jenkins** : passer le nombre d'exécuteurs du nœud `built-in` à **`0`** afin qu'aucun build de code dépôt ne s'exécute sur l'hôte du contrôleur.
-2. **Agent dédié isolé** : provisionner un agent Linux éphémère/sandboxé (VM dédiée ou conteneur sans accès au Docker Desktop personnel, sans `kubeconfig`, sans credentials de déploiement ni fichiers hôtes), étiqueté par exemple `smartcampus-ci-isolated`.
-3. **Politique de confiance GitHub Branch Source** :
-   - **Discover pull requests from forks** → **Trust** = *Contributors with Write/Maintain/Admin permission only* (ou *Nobody*). Ainsi Jenkins refuse d'exécuter un `Jenkinsfile` modifié par un tiers non approuvé **avant** le démarrage du pipeline.
-   - Aucun credential de déploiement ou de registre accessible aux jobs de PR.
+Le statut obtenu concerne le commit testé sur `main`. Il ne devient pas un contrôle de PR rétroactivement et ne bloque pas une PR avant sa fusion. Après une première publication, relever dans GitHub le contexte exact. GitHub permet de sélectionner un contexte dans **Settings → Rules → Rulesets → Require status checks to pass**, mais ce pipeline ne publie aucun statut sur la tête d’une PR non fusionnée : sélectionner son contexte comme contrôle obligatoire avant fusion laisserait donc la PR sans résultat Jenkins et pourrait bloquer sa fusion. Aucun statut ni ruleset n’est affirmé actif par ce dépôt.
 
-### Protection de la branche `main` sur GitHub
+### Étapes manuelles Jenkins
 
-Le dépôt dispose actuellement du ruleset `restricte-changes` (interdiction de suppression et de force-push). L'activation des *Required Status Checks* et des revues obligatoires avant fusion relève d'un administrateur du dépôt GitHub (**Settings → Rules → Rulesets**).
+1. Créer ou modifier `SmartCampus-CI` en **Pipeline script from SCM**, dépôt `https://github.com/VisualVibe-oss/smartCampus.git`, branche `*/main`, Script Path `backend/demo/Jenkinsfile`, checkout léger activé.
+2. Dans **Build Triggers**, cocher **Poll SCM** et saisir `H/5 * * * *`. Aucun déclencheur webhook ni découverte PR n’est nécessaire.
+3. Vérifier que le contrôleur built-in a zéro exécuteur et que le worker Windows connecté porte le label `smartcampus-windows-local`.
+4. Si le statut GitHub est souhaité, installer le plugin `GitHub Status Wrapper`, configurer son credential de moindre privilège puis intégrer explicitement son wrapper dans le Jenkinsfile autour des étapes à publier. Faire ensuite un build de `main` et relever le contexte publié. Ce réglage et la publication ne sont pas actifs par le seul fait que les fichiers XML d’exemple soient versionnés.
+
+### Étapes manuelles GitHub
+
+Vérifier le statut publié sur le SHA de `main`. Si un ruleset est voulu, un administrateur peut choisir ce contexte dans **Settings → Rules → Rulesets**. Ne pas le présenter comme une protection Jenkins pré-fusion : le build arrive après que le commit est sur `main`. Les protections existantes et leur état doivent être vérifiés dans l’interface GitHub; le dépôt local n’en fournit pas la preuve.
+
+### Scénarios de vérification après configuration
+
+- Pousser un commit de test sur `main` et confirmer que le prochain poll (au plus tard environ cinq minutes, selon la phase Jenkins) lance un build pour le SHA exact.
+- Introduire dans un commit de test sur `main` une panne contrôlée non destructive (par exemple le paramètre existant `RUN_CONTROLLED_FAILURE_DRILL=true`), puis confirmer un build `FAILURE` et un statut GitHub `failure` pour ce SHA. Revenir ensuite à un commit sain; ne pas fusionner ce test comme changement applicatif.
+- Vérifier qu’un commit d’une branche non `main` ne déclenche pas ce job et qu’une PR ouverte/mise à jour n’a aucun statut Jenkins de ce pipeline avant fusion.
+- Confirmer dans la console que les images portent `sha-<SHA>` et que le manifeste de provenance indique le même SHA; la CI ne fait aucun `kubectl apply` ni `terraform apply`.
 
 ### Trouver les journaux et résultats d'une exécution Jenkins
 
@@ -121,8 +116,31 @@ Le dépôt dispose actuellement du ruleset `restricte-changes` (interdiction de 
 
 ---
 
-## 5. Support Windows et Linux (état de validation réel)
+## 5. Agent Windows local
 
-- **Windows (`built-in` Jenkins LTS 2.580.3)** : **validé en exécution réelle** (PowerShell 5.1, JDK 21, Docker Desktop, Compose v5.8.1, `SmartCampus-CI-Validation`).
-- **Linux** : `Jenkinsfile` exige explicitement **`pwsh` (PowerShell 7+)** dès l'étape 2 (`Prerequisites & CI Script Self-Tests`) et exécute exactement les mêmes scripts communs `backend/scripts/ci-*.ps1` (et la même référence `backend/scripts/junit-baseline.json`), supprimant toute divergence entre Windows et Linux.
-  - **Limite documentée** : le pipeline n'a **pas encore été exécuté sur un agent Jenkins Linux réel** ; la compatibilité Linux complète ne sera déclarée qu'après validation effective sur un agent Linux équipé de `pwsh`, JDK 21 et Docker Engine.
+Les Jenkinsfiles CI et CD ciblent exclusivement le label `smartcampus-windows-local` et échouent dès leur première étape si Jenkins les assigne à un agent Unix (`isUnix()`). Ils exécutent ensuite les scripts PowerShell 7 avec le step Jenkins `pwsh`; le build Maven utilise `mvnw.cmd`. Le contrôleur Jenkins doit rester à zéro exécuteur; seul l’agent Windows local exécute le pipeline. Le job CI et le handoff CD sont limités à `SmartCampus-CI` sur `main`; les PR/forks sont refusés par le Jenkinsfile et ne sont pas testés avant fusion.
+
+Sous le compte Windows qui lance l’agent, rendre accessibles Git, JDK 21, PowerShell 7, Node.js/npm, Docker Desktop avec Compose et Kubernetes, Terraform et `kubectl`. Vérifier les accès depuis ce compte de service, pas depuis une autre session Windows. L’accès à Docker et au kubeconfig donne des droits privilégiés à l’agent.
+
+Le label Windows seul ne suffit pas à rendre le pipeline opérationnel. Jenkins doit avoir l’étape `pwsh` disponible, l’agent doit être connecté et les outils doivent être dans son `PATH` système. Docker Desktop doit être en mode conteneurs Linux, Kubernetes activé, et le même compte de service doit voir le daemon qui contient les images locales utilisées ensuite par la CD. Le contrôleur et l’agent peuvent être sur le même PC, mais doivent rester des processus distincts; aucun build ne tourne sur le contrôleur.
+
+Vérification à lancer depuis le compte de service de l’agent :
+
+```powershell
+whoami
+pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
+pwsh --version
+git --version
+java -version
+where.exe java
+node --version
+npm --version
+docker version
+docker compose version
+terraform version
+kubectl config get-contexts -o name
+kubectl --context docker-desktop get nodes
+Test-Path "$env:USERPROFILE\.smartcampus-state\terraform\smartcampus-k8s"
+```
+
+La préparation de Windows est manuelle et hors pipeline : installer/configurer Jenkins, l’agent, Java, PowerShell, Node/npm, Docker Desktop, Terraform, `kubectl`, les credentials nécessaires et leurs permissions avant de créer les jobs. Le playbook Ansible sous `infra/ansible/` est un bootstrap Linux; ne l’exécute pas depuis Windows et il ne participe pas à cette chaîne Windows-only. Le `.env` racine est ignoré par Git et n’est lu par aucun des Jenkinsfiles; le token qu’il contient n’est donc pas automatiquement disponible à Jenkins. Ne copie pas sa valeur dans les logs, le Jenkinsfile ou les artefacts. Aucun publisher GitHub n’est configuré dans le pipeline actuel. La validation réelle reste à exécuter sur la machine Windows cible.

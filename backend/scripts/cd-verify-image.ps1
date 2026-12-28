@@ -22,6 +22,8 @@ param(
     [ValidateNotNullOrEmpty()]
     [string]$DockerImageSummaryPath,
 
+    [string]$FrontendImageSummaryPath = "",
+
     [Parameter(Mandatory = $true)]
     [ValidateNotNullOrEmpty()]
     [string]$ExpectedGitSha,
@@ -121,6 +123,50 @@ if ($lblRev -ne $ExpectedGitSha -or $lblVer -ne $expectedTag) {
 }
 Write-Output "[PASS] Image locale identique au build CI : $expectedRef ($localId)"
 
+# 1b. Verifier la seconde image (frontend) du MEME SHA, sans reconstruction ni registre distant
+$frontendRef = ""
+$frontendLocalId = ""
+$frontendExpectedDigest = ""
+$frontendRequired = -not [string]::IsNullOrWhiteSpace($FrontendImageSummaryPath)
+if (-not $frontendRequired) {
+    throw "REFUS IMAGE : frontend-image-summary.json obligatoire (CD deux images du meme SHA)."
+}
+if ($DeliveryMode -eq "registry") {
+    throw "REFUS IMAGE : Le mode 'registry' n'est pas pris en charge pour la livraison locale backend+frontend (consommation directe des deux images du daemon Docker local, sans registre distant)."
+}
+if (-not (Test-Path -LiteralPath $FrontendImageSummaryPath -PathType Leaf)) {
+    throw "REFUS IMAGE : frontend-image-summary.json introuvable : $FrontendImageSummaryPath"
+}
+$feSummary = Get-Content -LiteralPath $FrontendImageSummaryPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$expectedFrontendRef = "smartcampus-frontend:$expectedTag"
+if ($feSummary.verified -ne $true) {
+    throw "REFUS IMAGE : frontend-image-summary.json indique verified != true."
+}
+if ([string]$feSummary.vcsRef -ne $ExpectedGitSha -or [string]$feSummary.imageTag -ne $expectedTag -or [string]$feSummary.imageRef -ne $expectedFrontendRef) {
+    throw "REFUS IMAGE : Reference frontend incoherente avec le SHA '$ExpectedGitSha' ('$($feSummary.imageRef)' != '$expectedFrontendRef')."
+}
+$frontendExpectedDigest = ([string]$feSummary.imageId).Trim().ToLower()
+if ($frontendExpectedDigest -notmatch '^sha256:[0-9a-f]{64}$') {
+    throw "REFUS IMAGE : Format d'imageId frontend invalide : '$frontendExpectedDigest'."
+}
+$feInspect = Invoke-NativeCapture -FilePath "docker" -Arguments @("image", "inspect", $expectedFrontendRef)
+if ($feInspect.ExitCode -ne 0) {
+    throw "REFUS IMAGE : L'image frontend validee par la CI '$expectedFrontendRef' est introuvable localement (aucune reconstruction autorisee en CD) : $($feInspect.Output)"
+}
+$feArr = $feInspect.Output | ConvertFrom-Json
+$feInspected = if ($feArr -is [System.Array]) { $feArr[0] } else { $feArr }
+$frontendLocalId = ([string]$feInspected.Id).Trim().ToLower()
+if ($frontendLocalId -ne $frontendExpectedDigest) {
+    throw "REFUS IMAGE : Incoherence critique d'identifiant d'image frontend ! CI='$frontendExpectedDigest', locale='$frontendLocalId'."
+}
+$feLblRev = [string]$feInspected.Config.Labels.'org.opencontainers.image.revision'
+$feLblVer = [string]$feInspected.Config.Labels.'org.opencontainers.image.version'
+if ($feLblRev -ne $ExpectedGitSha -or $feLblVer -ne $expectedTag) {
+    throw "REFUS IMAGE : Labels OCI incoherents sur l'image frontend locale (revision='$feLblRev', version='$feLblVer')."
+}
+$frontendRef = $expectedFrontendRef
+Write-Output "[PASS] Image frontend locale identique au build CI : $expectedFrontendRef ($frontendLocalId)"
+
 # 2. Verifier le mode de livraison
 $deployImageRef = $expectedRef
 $expectedPodDigest = $expectedImageId
@@ -128,6 +174,7 @@ $externalPublished = $false
 $nodeRuntime = ""
 
 if ($DeliveryMode -eq "registry") {
+    throw "REFUS IMAGE : Mode 'registry' refuse pour la cible locale (voir controle 1b)."
     # Liste positive versionnee obligatoire hors parametres de build
     if ([string]::IsNullOrWhiteSpace($RegistryAllowlistPath)) {
         $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
@@ -270,10 +317,12 @@ $result = [ordered]@{
     sc47PublishCriterionMet = $externalPublished
     sourceImageRef          = $expectedRef
     sourceImageId           = $localId
-    deployImageRef          = $deployImageRef
-    expectedPodDigest       = $expectedPodDigest
-    vcsRef                  = $ExpectedGitSha
-    nodeRuntime             = $nodeRuntime
+    deployImageRef           = $deployImageRef
+    expectedPodDigest        = $expectedPodDigest
+    frontendDeployImageRef   = $frontendRef
+    frontendExpectedPodDigest = $frontendExpectedDigest
+    vcsRef                   = $ExpectedGitSha
+    nodeRuntime              = $nodeRuntime
 }
 
 if (-not [string]::IsNullOrWhiteSpace($OutputJson)) {
@@ -284,5 +333,5 @@ if (-not [string]::IsNullOrWhiteSpace($OutputJson)) {
     $result | ConvertTo-Json -Depth 5 | Set-Content -Path $OutputJson -Encoding UTF8
 }
 
-Write-Output "[PASS] Tracabilite d'image CD verrouillee : deployImageRef=$deployImageRef expectedPodDigest=$expectedPodDigest"
+Write-Output "[PASS] Tracabilite d'images CD verrouillee : backend=$deployImageRef ($expectedPodDigest) | frontend=$frontendRef ($frontendExpectedDigest)"
 exit 0

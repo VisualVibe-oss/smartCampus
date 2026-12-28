@@ -1,0 +1,14 @@
+# ==============================================================================
+# Modele de fichier Ansible Vault (SANS SECRET — ne jamais committer de valeur reelle)
+#
+# 1. Creer le vrai fichier chiffre (ignore par .gitignore) :
+#      ansible-vault create infra/ansible/group_vars/all/vault.yml
+# 2. Y definir uniquement :
+#      vault_jenkins_agent_secret: "<secret de l'agent main copie depuis Jenkins UI>"
+# 3. Lancer le playbook avec :
+#      ansible-playbook ... --ask-vault-pass
+#
+# Alternative sans fichier chiffre : exporter SMARTCAMPUS_JENKINS_AGENT_SECRET
+# dans l'environnement du shell avant d'executer ansible-playbook (jamais dans Git).
+# ==============================================================================
+# vault_jenkins_agent_secret: ""

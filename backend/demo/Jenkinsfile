@@ -1,18 +1,19 @@
 // ==============================================================================
 // SmartCampus — Pipeline Jenkins d'integration continue backend (SC-27 / SC-28)
 // Script Path conserve : backend/demo/Jenkinsfile
-// Aucune publication externe ni deploiement n'est active a ce stade (Mission 28/28B).
+// La CI valide et construit backend/frontend; le deploiement reste dans le job CD separe.
 //
-// SECURITE DES BUILDS NON FIABLES :
-// L'isolation de securite contre les forks/PR non approuvees DOIT etre appliquee
-// au niveau de la configuration Jenkins (jobs limites aux branches de confiance,
-// decouverte de forks desactivee sur le controleur built-in, ou agent isole dedie).
-// Toute verification dans ce Jenkinsfile (ex. CHANGE_FORK) n'est qu'un garde-fou
-// secondaire de defense en profondeur et ne constitue jamais une frontiere d'isolation.
+// SECURITE DES BUILDS :
+// Ce pipeline s'execute EXCLUSIVEMENT sur l'agent Windows local dedie
+// 'smartcampus-windows-local'
+// (jamais sur le controleur built-in). Cet agent dispose d'un acces privilegie au
+// daemon Docker et au kubeconfig docker-desktop : aucun build de PR/fork non
+// fiable ne doit y etre lance. Le job Jenkins est configure sur main uniquement;
+// les PR ne sont donc pas verifiees avant leur fusion.
 // ==============================================================================
 
 pipeline {
-    agent { label 'smartcampus-ci || built-in' }
+    agent { label 'smartcampus-windows-local' }
 
     options {
         skipDefaultCheckout(true)
@@ -35,16 +36,20 @@ pipeline {
         )
         booleanParam(
             name: 'TRIGGER_CD_HANDOFF',
-            defaultValue: false,
+            defaultValue: true,
             description: 'Transmet automatiquement l identite du build reussi au job SmartCampus-CD (uniquement actif sur SmartCampus-CI/main en statut SUCCESS).'
         )
     }
 
     environment {
-        SMARTCAMPUS_IMAGE_NAME = 'smartcampus-backend'
-        CI_ARTIFACTS_DIR       = 'ci-artifacts'
-        JUNIT_BASELINE_FILE    = 'backend/scripts/junit-baseline.json'
-        TERRAFORM_K8S_DIR      = 'infra/terraform/environments/smartcampus-k8s'
+        SMARTCAMPUS_IMAGE_NAME         = 'smartcampus-backend'
+        SMARTCAMPUS_FRONTEND_IMAGE_NAME = 'smartcampus-frontend'
+        SMARTCAMPUS_API_INTERNAL_URL   = 'http://smartcampus:80'
+        SMARTCAMPUS_LOCAL_CONTEXT      = 'docker-desktop'
+        SMARTCAMPUS_NAMESPACE          = 'smartcampus-test'
+        CI_ARTIFACTS_DIR               = 'ci-artifacts'
+        JUNIT_BASELINE_FILE            = 'backend/scripts/junit-baseline.json'
+        TERRAFORM_K8S_DIR              = 'infra/terraform/environments/smartcampus-k8s'
     }
 
     stages {
@@ -54,23 +59,31 @@ pipeline {
             }
             steps {
                 script {
-                    env.COMPOSE_INITIALIZED = 'false'
-                    env.TERRAFORM_VALIDATED = 'false'
-                    env.CLEANUP_STATUS      = 'PENDING'
-                    env.CLEANUP_ANOMALY     = 'false'
+                    if (isUnix()) {
+                        error('ENVIRONNEMENT NON SUPPORTE : SmartCampus-CI doit s executer sur un worker Windows.')
+                    }
+                    env.COMPOSE_INITIALIZED  = 'false'
+                    env.TERRAFORM_VALIDATED  = 'false'
+                    env.FRONTEND_VALIDATED   = 'false'
+                    env.LOCAL_CLUSTER_READY  = 'false'
+                    env.CLEANUP_STATUS       = 'PENDING'
+                    env.CLEANUP_ANOMALY      = 'false'
 
-                    // Garde-fou secondaire uniquement (la vraie isolation repose sur la config Jenkins)
-                    boolean isForkPr = (env.CHANGE_FORK != null && env.CHANGE_FORK.trim() != '')
-                    boolean isIsolatedAgent = (env.ISOLATED_CI_AGENT == 'true')
-                    if (isForkPr && !isIsolatedAgent) {
-                        error("SECURITE : Refus d'executer une PR issue d'un fork externe sur un controleur non isole. Configurez un agent isole dedie et une politique de confiance Jenkins.")
+                    // Cet agent est privilegie : seules les executions du job main
+                    // sont permises, jamais une PR ou un fork.
+                    if ((env.CHANGE_ID != null && env.CHANGE_ID.trim() != '') ||
+                        (env.CHANGE_FORK != null && env.CHANGE_FORK.trim() != '')) {
+                        error("SECURITE : aucune Pull Request ou fork n'est autorise sur l'agent Windows privilegie.")
+                    }
+                    if (env.JOB_NAME != 'SmartCampus-CI') {
+                        error("SECURITE : seul le job SmartCampus-CI associe a main est autorise.")
                     }
 
                     // Nettoyer les bilans d'un build precedent avant de generer ceux de cette execution
                     if (isUnix()) {
                         sh "rm -rf \"${env.CI_ARTIFACTS_DIR}\" && mkdir -p \"${env.CI_ARTIFACTS_DIR}\""
                     } else {
-                        powershell """
+                        pwsh """
                             \$ErrorActionPreference = 'Stop'
                             if (Test-Path -LiteralPath '${env.CI_ARTIFACTS_DIR}') {
                                 Remove-Item -LiteralPath '${env.CI_ARTIFACTS_DIR}' -Recurse -Force
@@ -87,6 +100,9 @@ pipeline {
                         'compose.yaml',
                         'backend/demo/pom.xml',
                         'backend/demo/Jenkinsfile',
+                        'frontend/package.json',
+                        'frontend/package-lock.json',
+                        'frontend/Dockerfile',
                         env.JUNIT_BASELINE_FILE,
                         "${env.TERRAFORM_K8S_DIR}/versions.tf",
                         "${env.TERRAFORM_K8S_DIR}/.terraform.lock.hcl"
@@ -103,14 +119,17 @@ pipeline {
                         env.GIT_REMOTE_URL = sh(script: 'git config --get remote.origin.url || true', returnStdout: true).trim()
                         env.BUILD_DATE_UTC = sh(script: 'date -u +%Y-%m-%dT%H:%M:%SZ', returnStdout: true).trim()
                     } else {
-                        env.GIT_FULL_SHA   = powershell(script: '$ErrorActionPreference="Stop"; (git rev-parse HEAD).Trim()', returnStdout: true).trim()
-                        env.GIT_SHORT_SHA  = powershell(script: '$ErrorActionPreference="Stop"; (git rev-parse --short=7 HEAD).Trim()', returnStdout: true).trim()
-                        env.GIT_REMOTE_URL = powershell(script: '$ErrorActionPreference="Continue"; $u = (git config --get remote.origin.url); if ($u) { $u.Trim() } else { "" }', returnStdout: true).trim()
-                        env.BUILD_DATE_UTC = powershell(script: '(Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")', returnStdout: true).trim()
+                        env.GIT_FULL_SHA   = pwsh(script: '$ErrorActionPreference="Stop"; (git rev-parse HEAD).Trim()', returnStdout: true).trim()
+                        env.GIT_SHORT_SHA  = pwsh(script: '$ErrorActionPreference="Stop"; (git rev-parse --short=7 HEAD).Trim()', returnStdout: true).trim()
+                        env.GIT_REMOTE_URL = pwsh(script: '$ErrorActionPreference="Continue"; $u = (git config --get remote.origin.url); if ($u) { $u.Trim() } else { "" }', returnStdout: true).trim()
+                        env.BUILD_DATE_UTC = pwsh(script: '(Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")', returnStdout: true).trim()
                     }
                     env.GIT_BRANCH_REF = (scmVars?.GIT_BRANCH ?: env.GIT_BRANCH ?: env.BRANCH_NAME ?: 'unknown').trim()
                     if (!env.GIT_REMOTE_URL && scmVars?.GIT_URL) {
                         env.GIT_REMOTE_URL = scmVars.GIT_URL.trim()
+                    }
+                    if (!(env.GIT_BRANCH_REF in ['main', 'origin/main', 'refs/heads/main', 'refs/remotes/origin/main'])) {
+                        error("SECURITE : branche non autorisee '${env.GIT_BRANCH_REF}' (seule main est permise).")
                     }
 
                     if (!env.GIT_FULL_SHA || env.GIT_FULL_SHA.length() != 40) {
@@ -127,9 +146,11 @@ pipeline {
                         jobSlug = 'job'
                     }
 
-                    env.SMARTCAMPUS_IMAGE_TAG = "sha-${env.GIT_FULL_SHA}"
-                    env.SMARTCAMPUS_IMAGE_REF = "${env.SMARTCAMPUS_IMAGE_NAME}:${env.SMARTCAMPUS_IMAGE_TAG}"
-                    env.COMPOSE_PROJECT_NAME  = "smartcampus-ci-${jobSlug}-b${env.BUILD_NUMBER}-${env.GIT_SHORT_SHA}".toLowerCase()
+                    env.SMARTCAMPUS_IMAGE_TAG         = "sha-${env.GIT_FULL_SHA}"
+                    env.SMARTCAMPUS_IMAGE_REF         = "${env.SMARTCAMPUS_IMAGE_NAME}:${env.SMARTCAMPUS_IMAGE_TAG}"
+                    env.SMARTCAMPUS_FRONTEND_IMAGE_TAG = "sha-${env.GIT_FULL_SHA}"
+                    env.SMARTCAMPUS_FRONTEND_IMAGE_REF = "${env.SMARTCAMPUS_FRONTEND_IMAGE_NAME}:${env.SMARTCAMPUS_FRONTEND_IMAGE_TAG}"
+                    env.COMPOSE_PROJECT_NAME          = "smartcampus-ci-${jobSlug}-b${env.BUILD_NUMBER}-${env.GIT_SHORT_SHA}".toLowerCase()
 
                     def tmpBase = env.WORKSPACE_TMP ?: (isUnix() ? '/tmp' : env.TEMP)
                     env.COMPOSE_ENV_FILE = isUnix()
@@ -140,7 +161,9 @@ pipeline {
                     echo "Job           : ${env.JOB_NAME} (#${env.BUILD_NUMBER})"
                     echo "Commit SHA    : ${env.GIT_FULL_SHA} (${env.GIT_SHORT_SHA})"
                     echo "Build Date    : ${env.BUILD_DATE_UTC}"
-                    echo "Image Target  : ${env.SMARTCAMPUS_IMAGE_REF}"
+                    echo "Backend Image : ${env.SMARTCAMPUS_IMAGE_REF}"
+                    echo "Frontend Image: ${env.SMARTCAMPUS_FRONTEND_IMAGE_REF}"
+                    echo "Local Cluster : ${env.SMARTCAMPUS_LOCAL_CONTEXT} / ${env.SMARTCAMPUS_NAMESPACE} (sans registre distant)"
                     echo "Compose Proj  : ${env.COMPOSE_PROJECT_NAME}"
                     echo "Failure Drill : ${params.RUN_CONTROLLED_FAILURE_DRILL == true}"
                 }
@@ -153,7 +176,7 @@ pipeline {
             }
             steps {
                 script {
-                    // Sur Linux, pwsh (PowerShell 7+) est explicitement obligatoire et verifie ici
+                    // Sur Linux, pwsh doit etre executable; le script de prerequis impose ensuite PowerShell 7+.
                     if (isUnix()) {
                         sh '''
                             if ! command -v pwsh >/dev/null 2>&1; then
@@ -172,6 +195,14 @@ pipeline {
                         'backend/scripts/test-ci-scripts.ps1',
                         "-ScriptsDir \"${env.WORKSPACE}/backend/scripts\""
                     )
+
+                    // Controle explicite du prerequis local : daemon Docker + contexte docker-desktop
+                    // accessibles par le compte de l'agent, sans registre distant ni modification du contexte global.
+                    runPsScript(
+                        'backend/scripts/ci-check-local-cluster.ps1',
+                        "-KubernetesContext \"${env.SMARTCAMPUS_LOCAL_CONTEXT}\" -Namespace \"${env.SMARTCAMPUS_NAMESPACE}\" -OutputJson \"${env.CI_ARTIFACTS_DIR}/local-cluster-summary.json\""
+                    )
+                    env.LOCAL_CLUSTER_READY = 'true'
                 }
             }
         }
@@ -198,7 +229,7 @@ pipeline {
                             def psArrayLiteral = failureDrill
                                 ? '@("-B", "clean", "verify", "-Pci-failure-drill", "-Dsmartcampus.ci.injectFailure=true")'
                                 : '@("-B", "clean", "verify", "-Ppostgres-it")'
-                            powershell """
+                            pwsh """
                                 \$ErrorActionPreference = 'Continue'
                                 Set-Location -LiteralPath (Join-Path \$env:WORKSPACE 'backend\\demo')
                                 \$mvnArgs = ${psArrayLiteral}
@@ -266,22 +297,53 @@ pipeline {
             }
         }
 
-        stage('6. Frontend Module Audit (SC-95)') {
+        stage('6. Frontend Checks (npm ci, lint, typecheck, Vitest, Next.js build)') {
             options {
-                timeout(time: 2, unit: 'MINUTES')
+                timeout(time: 10, unit: 'MINUTES')
             }
             steps {
                 script {
-                    if (fileExists('frontend/package.json') || fileExists('package.json')) {
-                        echo "Module frontend detecte : a integrer dans le job Next.js (SC-95)."
-                    } else {
-                        echo "INFO [SC-95] : Aucun module frontend Next.js present dans ce depot (aucun lint/build execute, aucun succes fictif declare)."
+                    try {
+                        runPsScript(
+                            'backend/scripts/ci-frontend-checks.ps1',
+                            "-WorkspaceRoot \"${env.WORKSPACE}\" -InternalApiOrigin \"${env.SMARTCAMPUS_API_INTERNAL_URL}\" -OutputJson \"${env.CI_ARTIFACTS_DIR}/frontend-checks-summary.json\" -JunitFile \"${env.WORKSPACE}/frontend/test-results/junit.xml\""
+                        )
+                    } finally {
+                        junit(
+                            testResults: 'frontend/test-results/junit.xml',
+                            allowEmptyResults: false,
+                            skipPublishingChecks: true
+                        )
                     }
                 }
             }
         }
 
-        stage('7. Terraform Validation') {
+        stage('7. Frontend Docker Build & Image Verification') {
+            options {
+                timeout(time: 10, unit: 'MINUTES')
+            }
+            steps {
+                script {
+                    runPsScript(
+                        'backend/scripts/ci-build-and-verify-image.ps1',
+                        "-ImageName \"${env.SMARTCAMPUS_FRONTEND_IMAGE_NAME}\" -ImageTag \"${env.SMARTCAMPUS_FRONTEND_IMAGE_TAG}\" -VcsRef \"${env.GIT_FULL_SHA}\" -BuildDateUtc \"${env.BUILD_DATE_UTC}\" -WorkspaceRoot \"${env.WORKSPACE}\" -OutputJson \"${env.CI_ARTIFACTS_DIR}/frontend-image-summary.json\" -ImageIdFile \"${env.CI_ARTIFACTS_DIR}/frontend-image-id.txt\" -Dockerfile \"frontend/Dockerfile\" -BuildContext \".\" -VerifyScript \"backend/scripts/verify-frontend-docker-image.ps1\" -InternalApiOrigin \"${env.SMARTCAMPUS_API_INTERNAL_URL}\""
+                    )
+
+                    if (!fileExists("${env.CI_ARTIFACTS_DIR}/frontend-image-id.txt")) {
+                        error("Fichier frontend-image-id.txt introuvable apres construction Docker.")
+                    }
+                    env.FRONTEND_IMAGE_ID = readFile("${env.CI_ARTIFACTS_DIR}/frontend-image-id.txt").trim()
+                    if (!(env.FRONTEND_IMAGE_ID ==~ /^sha256:[0-9a-f]{64}$/)) {
+                        error("Image ID Frontend invalide : '${env.FRONTEND_IMAGE_ID}'")
+                    }
+                    env.FRONTEND_VALIDATED = 'true'
+                    echo "Image ID Frontend verrouille pour CD : ${env.FRONTEND_IMAGE_ID}"
+                }
+            }
+        }
+
+        stage('8. Terraform Validation') {
             options {
                 timeout(time: 5, unit: 'MINUTES')
             }
@@ -298,7 +360,7 @@ pipeline {
             }
         }
 
-        stage('8. CI Summary Report') {
+        stage('9. CI Summary Report') {
             options {
                 timeout(time: 2, unit: 'MINUTES')
             }
@@ -364,7 +426,7 @@ pipeline {
         }
         success {
             script {
-                echo "PIPELINE VERT — Commit ${env.GIT_FULL_SHA} valide (Maven H2 + PostgreSQL 17 >= 395, Docker durci, Compose isole et nettoye, Terraform valide)."
+                echo "PIPELINE VERT — Commit ${env.GIT_FULL_SHA} valide (Maven H2 + PostgreSQL 17 >= 395, frontend npm ci/lint/typecheck/Vitest/build, images backend+frontend du SHA durcies, Compose isole et nettoye, prerequis local docker-desktop, Terraform valide)."
                 boolean cdEligible = isCdHandoffEligible('SUCCESS', env.CLEANUP_STATUS ?: 'SKIPPED', env.CLEANUP_ANOMALY == 'true')
                 if (params.TRIGGER_CD_HANDOFF == true && cdEligible) {
                     echo "Handoff CD autorise -> declenchement asynchrone de SmartCampus-CD pour ${env.JOB_NAME} #${env.BUILD_NUMBER} (${env.GIT_FULL_SHA})."
@@ -390,18 +452,19 @@ def isCdHandoffEligible(String finalResult, String cleanupStatus, boolean cleanu
     boolean isMainJob     = (env.JOB_NAME == 'SmartCampus-CI')
     boolean isMainBranch  = (env.GIT_BRANCH_REF in ['main', 'origin/main', 'refs/heads/main', 'refs/remotes/origin/main'])
     boolean isTrustedRepo = ((env.GIT_REMOTE_URL ?: '') ==~ /(?i)^(https:\/\/github\.com\/|git@github\.com:)VisualVibe-oss\/smartCampus(\.git)?\/?$/)
-    boolean noPrContext   = ((env.CHANGE_ID == null || env.CHANGE_ID.trim() == '') && (env.CHANGE_FORK == null || env.CHANGE_FORK.trim() == ''))
-    boolean validSha      = ((env.GIT_FULL_SHA ?: '') ==~ /^[0-9a-f]{40}$/)
-    boolean validImageId  = ((env.BUILT_IMAGE_ID ?: '') ==~ /^sha256:[0-9a-f]{64}$/)
-    return isMainJob &&
-        isMainBranch &&
+    boolean validSha          = ((env.GIT_FULL_SHA ?: '') ==~ /^[0-9a-f]{40}$/)
+    boolean validImageId      = ((env.BUILT_IMAGE_ID ?: '') ==~ /^sha256:[0-9a-f]{64}$/)
+    boolean validFrontendId   = ((env.FRONTEND_IMAGE_ID ?: '') ==~ /^sha256:[0-9a-f]{64}$/)
+    return isMainJob && isMainBranch &&
         isTrustedRepo &&
-        noPrContext &&
         validSha &&
         validImageId &&
+        validFrontendId &&
         finalResult == 'SUCCESS' &&
         cleanupStatus == 'PASSED' &&
         !cleanupAnomaly &&
+        env.FRONTEND_VALIDATED == 'true' &&
+        env.LOCAL_CLUSTER_READY == 'true' &&
         env.TERRAFORM_VALIDATED == 'true' &&
         params.RUN_CONTROLLED_FAILURE_DRILL != true
 }
@@ -414,13 +477,23 @@ def writeCiSummary(String finalResult, String cleanupStatus, boolean cleanupAnom
   "buildUrl": "${env.BUILD_URL ?: ''}",
   "gitRepoUrl": "${env.GIT_REMOTE_URL ?: ''}",
   "gitBranch": "${env.GIT_BRANCH_REF ?: 'unknown'}",
+  "changeId": "${env.CHANGE_ID ?: ''}",
+  "changeTarget": "${env.CHANGE_TARGET ?: ''}",
+  "changeFork": "${env.CHANGE_FORK ?: ''}",
   "gitCommitSha": "${env.GIT_FULL_SHA ?: 'unknown'}",
   "buildDateUtc": "${env.BUILD_DATE_UTC ?: 'unknown'}",
   "imageRef": "${env.SMARTCAMPUS_IMAGE_REF ?: 'not-built'}",
   "imageId": "${env.BUILT_IMAGE_ID ?: 'not-built'}",
+  "frontendImageRef": "${env.SMARTCAMPUS_FRONTEND_IMAGE_REF ?: 'not-built'}",
+  "frontendImageId": "${env.FRONTEND_IMAGE_ID ?: 'not-built'}",
   "composeProject": "${env.COMPOSE_PROJECT_NAME ?: 'none'}",
   "controlledFailureDrill": ${params.RUN_CONTROLLED_FAILURE_DRILL == true},
-  "frontendModulePresent": ${fileExists('frontend/package.json') || fileExists('package.json')},
+  "frontendModulePresent": ${fileExists('frontend/package-lock.json')},
+  "frontendValidated": ${env.FRONTEND_VALIDATED == 'true'},
+  "localClusterReady": ${env.LOCAL_CLUSTER_READY == 'true'},
+  "kubernetesContext": "${env.SMARTCAMPUS_LOCAL_CONTEXT ?: ''}",
+  "namespace": "${env.SMARTCAMPUS_NAMESPACE ?: ''}",
+  "remoteRegistryRequired": false,
   "terraformDir": "${env.TERRAFORM_K8S_DIR ?: ''}",
   "terraformValidated": ${env.TERRAFORM_VALIDATED == 'true'},
   "terraformApplyEnabled": false,
@@ -440,11 +513,19 @@ def writeCiSummary(String finalResult, String cleanupStatus, boolean cleanupAnom
   "sourceBuildUrl": "${env.BUILD_URL ?: ''}",
   "gitRepoUrl": "${env.GIT_REMOTE_URL ?: ''}",
   "gitBranch": "${env.GIT_BRANCH_REF ?: 'unknown'}",
+  "changeId": "${env.CHANGE_ID ?: ''}",
+  "changeTarget": "${env.CHANGE_TARGET ?: ''}",
+  "changeFork": "${env.CHANGE_FORK ?: ''}",
   "gitCommitSha": "${env.GIT_FULL_SHA ?: 'unknown'}",
   "buildDateUtc": "${env.BUILD_DATE_UTC ?: 'unknown'}",
   "imageRef": "${env.SMARTCAMPUS_IMAGE_REF ?: 'not-built'}",
   "imageTag": "${env.SMARTCAMPUS_IMAGE_TAG ?: 'not-built'}",
   "imageId": "${env.BUILT_IMAGE_ID ?: 'not-built'}",
+  "frontendImageRef": "${env.SMARTCAMPUS_FRONTEND_IMAGE_REF ?: 'not-built'}",
+  "frontendImageTag": "${env.SMARTCAMPUS_FRONTEND_IMAGE_TAG ?: 'not-built'}",
+  "frontendImageId": "${env.FRONTEND_IMAGE_ID ?: 'not-built'}",
+  "kubernetesContext": "${env.SMARTCAMPUS_LOCAL_CONTEXT ?: ''}",
+  "namespace": "${env.SMARTCAMPUS_NAMESPACE ?: ''}",
   "terraformValidated": ${env.TERRAFORM_VALIDATED == 'true'},
   "cleanupStatus": "${cleanupStatus}",
   "cleanupAnomaly": ${cleanupAnomaly},
@@ -463,7 +544,7 @@ def runPsScript(String psScript, String psArgs) {
         """
     } else {
         def winScript = psScript.replace('/', '\\')
-        powershell """
+        pwsh """
             \$ErrorActionPreference = 'Stop'
             & ".\\${winScript}" ${psArgs}
             if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }

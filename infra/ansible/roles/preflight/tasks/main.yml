@@ -1,0 +1,76 @@
+---
+# ==============================================================================
+# Verifications prealables : distribution Linux, version, gestionnaire de paquets,
+# systemd, privileges et limites du mode --check.
+# Refuse explicitement toute distribution non prise en charge (Arch, Mint, SUSE, ...).
+# ==============================================================================
+
+- name: "Preflight | Afficher la distribution detectee"
+  ansible.builtin.debug:
+    msg: >-
+      Distribution : {{ ansible_facts.distribution }} {{ ansible_facts.distribution_version }}
+      (famille={{ ansible_facts.os_family }}, paquets={{ ansible_facts.pkg_mgr }},
+      service={{ ansible_facts.service_mgr }}, arch={{ ansible_facts.architecture }})
+
+- name: "Preflight | Refuser les distributions non prises en charge"
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.os_family in ['Debian', 'RedHat']
+      - ansible_facts.pkg_mgr in ['apt', 'dnf']
+      - ansible_facts.service_mgr == 'systemd'
+    fail_msg: >-
+      DISTRIBUTION NON PRISE EN CHARGE : '{{ ansible_facts.distribution }} {{ ansible_facts.distribution_version }}'
+      (famille={{ ansible_facts.os_family }}, paquets={{ ansible_facts.pkg_mgr }},
+      service={{ ansible_facts.service_mgr }}).
+      Seules sont prises en charge : Debian 12/13, Ubuntu 22.04/24.04/26.04,
+      RHEL/Rocky/AlmaLinux/CentOS 9/10 et Fedora >= 40, avec systemd et apt ou dnf.
+      Aucune installation Jenkins ne sera tentee sur cette machine.
+    success_msg: "Preflight | Famille de distribution et gestionnaire de service compatibles."
+  tags: [always]
+
+- name: "Preflight | Verifier la matrice exacte des versions supportees (Debian/Ubuntu)"
+  ansible.builtin.assert:
+    that:
+      - >-
+        (ansible_facts.distribution == 'Debian' and ansible_facts.distribution_major_version in ['12', '13'])
+        or
+        (ansible_facts.distribution == 'Ubuntu' and ansible_facts.distribution_version in ['22.04', '24.04', '26.04'])
+    fail_msg: >-
+      VERSION DEBIAN/UBUNTU NON PRISE EN CHARGE : {{ ansible_facts.distribution }} {{ ansible_facts.distribution_version }}.
+      Versions autorisees : Debian 12, 13 ; Ubuntu 22.04, 24.04, 26.04.
+  when: ansible_facts.os_family == 'Debian'
+  tags: [always]
+
+- name: "Preflight | Verifier la matrice exacte des versions supportees (RHEL/Fedora)"
+  ansible.builtin.assert:
+    that:
+      - >-
+        (ansible_facts.distribution in ['RedHat', 'Rocky', 'AlmaLinux', 'CentOS']
+         and ansible_facts.distribution_major_version in ['9', '10'])
+        or
+        (ansible_facts.distribution == 'Fedora' and (ansible_facts.distribution_major_version | int) >= 40)
+    fail_msg: >-
+      VERSION RHEL/FEDORA NON PRISE EN CHARGE : {{ ansible_facts.distribution }} {{ ansible_facts.distribution_version }}.
+      Versions autorisees : RHEL/Rocky/AlmaLinux/CentOS 9 ou 10 ; Fedora >= 40.
+  when: ansible_facts.os_family == 'RedHat'
+  tags: [always]
+
+- name: "Preflight | Controler les privileges d'elevation"
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.user_uid == 0
+    fail_msg: >-
+      ELEVATION REQUISE : relancer avec --become --ask-become-pass (ou sudo) pour installer
+      Jenkins et creer le compte de service de l'agent.
+  when: not ansible_check_mode
+  tags: [always]
+
+- name: "Preflight | Rappel des limites du mode --check"
+  ansible.builtin.debug:
+    msg: >-
+      MODE --check : validation de syntaxe, de la matrice OS et de l'etat des fichiers uniquement.
+      Ne sont PAS verifies en --check : la validite du secret JNLP, la connexion reelle de l'agent,
+      l'acces effectif au daemon Docker, le contexte kubectl docker-desktop ni le telechargement
+      de agent.jar. Relancer sans --check pour une verification reelle.
+  when: ansible_check_mode
+  tags: [always]

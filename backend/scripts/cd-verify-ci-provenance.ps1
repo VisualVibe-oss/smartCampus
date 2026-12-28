@@ -9,7 +9,10 @@
       - La branche source n'est pas main de confiance (refuse PR, CHANGE_ID, CHANGE_FORK, feature/*, cd/*, etc.).
       - L'URL du depot Git ne correspond pas au depot autorise (VisualVibe-oss/smartCampus).
       - Les artefacts obligatoires (ci-summary.json, junit-summary.json, docker-image-summary.json,
+        frontend-checks-summary.json, frontend-image-summary.json, local-cluster-summary.json,
         compose-smoke-summary.json, terraform-validate-summary.json) sont manquants, incoherents ou en echec.
+      - Les deux images (backend et frontend) ne portent pas exactement le meme SHA ni la meme
+        provenance OCI, ou le prerequis local docker-desktop/smartcampus-test n'est pas valide.
       - Le nettoyage Docker Compose n'est pas PASSED ou signale une anomalie.
       - La validation Terraform est fausse ou a execute un apply/acces cluster.
       - Le scenario d'echec volontaire (controlledFailureDrill) etait actif.
@@ -114,12 +117,15 @@ if (-not [string]::IsNullOrWhiteSpace($env:CHANGE_ID) -or -not [string]::IsNullO
 }
 
 # 2. Chargement des 6 artefacts CI obligatoires (cd-release-manifest.json strictement obligatoire en Mission 30B)
-$ciSummary      = Read-RequiredJson "ci-summary.json"
-$cdManifest     = Read-RequiredJson "cd-release-manifest.json"
-$junitSummary   = Read-RequiredJson "junit-summary.json"
-$imageSummary   = Read-RequiredJson "docker-image-summary.json"
-$composeSummary = Read-RequiredJson "compose-smoke-summary.json"
-$tfSummary      = Read-RequiredJson "terraform-validate-summary.json"
+$ciSummary           = Read-RequiredJson "ci-summary.json"
+$cdManifest          = Read-RequiredJson "cd-release-manifest.json"
+$junitSummary        = Read-RequiredJson "junit-summary.json"
+$imageSummary        = Read-RequiredJson "docker-image-summary.json"
+$frontendChecks      = Read-RequiredJson "frontend-checks-summary.json"
+$frontendImage       = Read-RequiredJson "frontend-image-summary.json"
+$localClusterSummary = Read-RequiredJson "local-cluster-summary.json"
+$composeSummary      = Read-RequiredJson "compose-smoke-summary.json"
+$tfSummary           = Read-RequiredJson "terraform-validate-summary.json"
 
 # 3. Controle ci-summary.json
 Assert-Condition ([string]$ciSummary.jobName -eq $ExpectedJobName) "ci-summary.json jobName invalide : '$($ciSummary.jobName)' (attendu '$ExpectedJobName')."
@@ -131,6 +137,11 @@ Assert-Condition ($ciSummary.cleanupAnomaly -eq $false) "ci-summary.json signale
 Assert-Condition ($ciSummary.terraformValidated -eq $true) "ci-summary.json indique terraformValidated != true."
 Assert-Condition ($ciSummary.terraformApplyEnabled -eq $false) "ci-summary.json indique terraformApplyEnabled != false."
 Assert-Condition ([string]$ciSummary.gitCommitSha -eq $ExpectedGitSha) "ci-summary.json gitCommitSha incoherent : '$($ciSummary.gitCommitSha)' != '$ExpectedGitSha'."
+Assert-Condition ($ciSummary.frontendValidated -eq $true) "ci-summary.json frontendValidated != true."
+Assert-Condition ($ciSummary.localClusterReady -eq $true) "ci-summary.json localClusterReady != true."
+Assert-Condition ([string]$ciSummary.kubernetesContext -eq "docker-desktop") "ci-summary.json kubernetesContext invalide : '$($ciSummary.kubernetesContext)' (attendu 'docker-desktop')."
+Assert-Condition ([string]$ciSummary.namespace -eq "smartcampus-test") "ci-summary.json namespace invalide : '$($ciSummary.namespace)' (attendu 'smartcampus-test')."
+Assert-Condition ($ciSummary.remoteRegistryRequired -eq $false) "ci-summary.json remoteRegistryRequired != false (registre distant interdit pour la cible locale)."
 
 # Controle branche et depot (provenance Jenkins prioritaire + recoupement ci-summary / cd-release-manifest)
 $resolvedBranch = if (-not [string]::IsNullOrWhiteSpace($JenkinsSourceBranch)) {
@@ -174,6 +185,9 @@ Assert-Condition ([string]$cdManifest.imageId -eq [string]$imageSummary.imageId)
 Assert-Condition ($cdManifest.terraformValidated -eq $true) "cd-release-manifest.json terraformValidated != true."
 Assert-Condition ([string]$cdManifest.cleanupStatus -eq "PASSED" -and $cdManifest.cleanupAnomaly -eq $false) "cd-release-manifest.json cleanupStatus/cleanupAnomaly non conforme."
 Assert-Condition ($cdManifest.controlledFailureDrill -eq $false) "cd-release-manifest.json controlledFailureDrill != false."
+Assert-Condition ([string]$cdManifest.kubernetesContext -eq "docker-desktop") "cd-release-manifest.json kubernetesContext invalide : '$($cdManifest.kubernetesContext)'."
+Assert-Condition ([string]$cdManifest.namespace -eq "smartcampus-test") "cd-release-manifest.json namespace invalide : '$($cdManifest.namespace)'."
+Assert-Condition ($cdManifest.remoteRegistryRequired -eq $false) "cd-release-manifest.json remoteRegistryRequired != false."
 
 # 4. Controle junit-summary.json contre la reference centralisee (232 + 163 = 395 par defaut)
 $minSurefire = 232
@@ -206,6 +220,34 @@ Assert-Condition ([string]$imageSummary.imageId -match '^sha256:[0-9a-f]{64}$') 
 Assert-Condition ([string]$ciSummary.imageId -eq [string]$imageSummary.imageId) "Incoherence imageId entre ci-summary.json et docker-image-summary.json."
 Assert-Condition ([string]$ciSummary.imageRef -eq [string]$imageSummary.imageRef) "Incoherence imageRef entre ci-summary.json et docker-image-summary.json."
 
+# 5b. Controle du frontend reel (npm ci / lint / typecheck / Vitest / build) et de la seconde image du meme SHA
+$expectedFrontendRef = "smartcampus-frontend:$expectedTag"
+Assert-Condition ($frontendChecks.passed -eq $true) "frontend-checks-summary.json passed != true."
+Assert-Condition (-not [string]::IsNullOrWhiteSpace([string]$frontendChecks.lockfileVersion)) "frontend-checks-summary.json lockfileVersion absent."
+Assert-Condition ([string]$frontendChecks.internalApiOrigin -eq "http://smartcampus:80") "frontend-checks-summary.json internalApiOrigin invalide : '$($frontendChecks.internalApiOrigin)' (rewrite same-origin /api attendu)."
+Assert-Condition ([int]$frontendChecks.unitTestCount -gt 0) "frontend-checks-summary.json unitTestCount invalide : '$($frontendChecks.unitTestCount)'."
+foreach ($key in @("npmCi", "lint", "typecheck", "unitTests", "nextBuild")) {
+    Assert-Condition ([string]$frontendChecks.checks.$key.status -eq "PASS") "frontend-checks-summary.json : etape '$key' non PASS (aucun succes fictif accepte)."
+}
+Assert-Condition ($frontendImage.verified -eq $true) "frontend-image-summary.json verified != true."
+Assert-Condition ([string]$frontendImage.vcsRef -eq $ExpectedGitSha) "frontend-image-summary.json vcsRef incoherent : '$($frontendImage.vcsRef)' != '$ExpectedGitSha'."
+Assert-Condition ([string]$frontendImage.imageTag -eq $expectedTag) "frontend-image-summary.json imageTag incoherent : '$($frontendImage.imageTag)' != '$expectedTag'."
+Assert-Condition ([string]$frontendImage.imageRef -eq $expectedFrontendRef) "frontend-image-summary.json imageRef incoherent : '$($frontendImage.imageRef)' != '$expectedFrontendRef'."
+Assert-Condition ([string]$frontendImage.imageId -match '^sha256:[0-9a-f]{64}$') "frontend-image-summary.json imageId invalide : '$($frontendImage.imageId)'."
+Assert-Condition ([string]$frontendImage.dockerfile -eq "frontend/Dockerfile") "frontend-image-summary.json dockerfile incoherent : '$($frontendImage.dockerfile)'."
+Assert-Condition ([string]$ciSummary.frontendImageRef -eq $expectedFrontendRef) "ci-summary.json frontendImageRef incoherent : '$($ciSummary.frontendImageRef)' != '$expectedFrontendRef'."
+Assert-Condition ([string]$ciSummary.frontendImageId -eq [string]$frontendImage.imageId) "Incoherence frontendImageId entre ci-summary.json et frontend-image-summary.json."
+Assert-Condition ([string]$cdManifest.frontendImageRef -eq $expectedFrontendRef) "cd-release-manifest.json frontendImageRef incoherent."
+Assert-Condition ([string]$cdManifest.frontendImageTag -eq $expectedTag) "cd-release-manifest.json frontendImageTag incoherent."
+Assert-Condition ([string]$cdManifest.frontendImageId -eq [string]$frontendImage.imageId) "cd-release-manifest.json frontendImageId incoherent."
+
+# 5c. Prerequis local explicite (daemon Docker + noeud docker-desktop, sans registre distant)
+Assert-Condition ($localClusterSummary.passed -eq $true) "local-cluster-summary.json passed != true (prerequis local non valide)."
+Assert-Condition ([string]$localClusterSummary.kubernetesContext -eq "docker-desktop") "local-cluster-summary.json kubernetesContext invalide : '$($localClusterSummary.kubernetesContext)'."
+Assert-Condition ([string]$localClusterSummary.namespace -eq "smartcampus-test") "local-cluster-summary.json namespace invalide : '$($localClusterSummary.namespace)'."
+Assert-Condition ($localClusterSummary.remoteRegistryRequired -eq $false) "local-cluster-summary.json remoteRegistryRequired != false."
+Assert-Condition ($localClusterSummary.checks.docker_daemon.status -eq "PASS" -and $localClusterSummary.checks.docker_desktop_kubernetes_nodes.status -eq "PASS") "local-cluster-summary.json : daemon Docker ou noeuds docker-desktop non verifies."
+
 # 6. Controle compose-smoke-summary.json (prouve que l'image exacte a ete validee par Docker Compose)
 Assert-Condition ($composeSummary.passed -eq $true) "compose-smoke-summary.json passed != true."
 Assert-Condition ([string]$composeSummary.imageRef -eq $expectedRef) "compose-smoke-summary.json imageRef incoherent : '$($composeSummary.imageRef)' != '$expectedRef'."
@@ -237,6 +279,13 @@ $provenanceReport = [ordered]@{
     imageRef             = [string]$imageSummary.imageRef
     imageTag             = [string]$imageSummary.imageTag
     imageId              = [string]$imageSummary.imageId
+    frontendImageRef     = [string]$frontendImage.imageRef
+    frontendImageTag     = [string]$frontendImage.imageTag
+    frontendImageId      = [string]$frontendImage.imageId
+    frontendUnitTests    = [int]$frontendChecks.unitTestCount
+    kubernetesContext    = "docker-desktop"
+    namespace            = "smartcampus-test"
+    remoteRegistryRequired = $false
     junitTotalUnique     = [int]$junitSummary.totalUnique.tests
     junitSurefire        = [int]$junitSummary.surefire.tests
     junitFailsafe        = [int]$junitSummary.failsafe.tests
@@ -254,5 +303,5 @@ if (-not [string]::IsNullOrWhiteSpace($OutputJson)) {
     $provenanceReport | ConvertTo-Json -Depth 5 | Set-Content -Path $OutputJson -Encoding UTF8
 }
 
-Write-Output "[PASS] Provenance CI verifiee : $ExpectedJobName #$SourceBuildNumber ($ExpectedGitSha, $($imageSummary.imageId), $($junitSummary.totalUnique.tests) tests, Compose/Terraform/Cleanup PASS)."
+Write-Output "[PASS] Provenance CI verifiee : $ExpectedJobName #$SourceBuildNumber ($ExpectedGitSha, backend=$($imageSummary.imageId), frontend=$($frontendImage.imageId), $($junitSummary.totalUnique.tests)+$($frontendChecks.unitTestCount) tests, Compose/local-cluster/Terraform/Cleanup PASS)."
 exit 0

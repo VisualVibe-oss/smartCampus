@@ -4,11 +4,10 @@
 # Principes de securite (Mission 30 / 30B) :
 #   - Aucun cluster-admin.
 #   - Aucun droit 'create pods' ni 'delete pods' pour le compte de deploiement.
-#   - Droits d'ecriture strictement limites au Deployment "smartcampus" dans
-#     le namespace "smartcampus-test" uniquement.
-#   - Aucun droit de creation, modification, suppression ou rotation sur :
-#     Secrets, ConfigMaps, PersistentVolumeClaims, Deployment "postgres",
-#     Service "postgres" ni Namespace.
+#   - Droits d'ecriture strictement limites aux Deployments applicatifs
+#     "smartcampus" et "smartcampus-frontend" dans smartcampus-test.
+#   - Aucun droit de creation, modification, suppression ou rotation sur Secrets,
+#     ConfigMaps, PVC, Deployment/Service PostgreSQL ou Namespace.
 #   - Portee reelle de 'get secrets' sur "smartcampus-db-secret" :
 #     Dans Kubernetes RBAC, le verbe 'get' sur un Secret nomme autorise
 #     techniquement la lecture de son champ 'data' (base64). Ce droit est
@@ -36,7 +35,7 @@ metadata:
     component: cd-deployer
     managed-by: smartcampus-cd
 ---
-# 1. Role coeur de deploiement (moindre privilege, sans pods/exec ni pods/portforward)
+# 1. Role coeur de deploiement (sans pods/exec ni pods/portforward)
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -46,11 +45,15 @@ metadata:
     application: smartcampus
     component: cd-deployer
 rules:
-  # Mise a jour ciblee UNIQUEMENT du Deployment applicatif backend "smartcampus"
+  # Mise a jour ciblee des Deployments applicatifs uniquement
   - apiGroups: ["apps"]
     resources: ["deployments"]
-    resourceNames: ["smartcampus"]
+    resourceNames: ["smartcampus", "smartcampus-frontend"]
     verbs: ["get", "patch", "update"]
+  # Creation initiale des deux Deployments applicatifs.
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["create"]
   # Lecture/suivi rollout des Deployments (list/watch requis par kubectl rollout status ; aucune ecriture sur postgres)
   - apiGroups: ["apps"]
     resources: ["deployments"]
@@ -63,12 +66,16 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "watch"]
-  # Verification ciblee du Service smartcampus (port 80 -> 8080) et de ses Endpoints
+  # Lecture ciblee des Services applicatifs
   - apiGroups: [""]
     resources: ["services", "endpoints"]
-    resourceNames: ["smartcampus"]
+    resourceNames: ["smartcampus", "smartcampus-frontend"]
     verbs: ["get"]
-  # Verification en lecture seule de la presence du ConfigMap smartcampus-config
+  # Creation initiale des deux Services applicatifs.
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["create"]
+  # Lecture seule de la ConfigMap applicative
   - apiGroups: [""]
     resources: ["configmaps"]
     resourceNames: ["smartcampus-config"]
@@ -166,7 +173,7 @@ roleRef:
   kind: Role
   name: smartcampus-cd-smoke-portforward-role
 ---
-# 4. ClusterRole lecture seule minimale (namespace nomme + noeuds pour verification runtime)
+# 4. ClusterRole lecture seule minimale (namespace cible + noeuds)
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -175,7 +182,7 @@ metadata:
     application: smartcampus
     component: cd-deployer
 rules:
-  # Lecture seule du namespace smartcampus-test (phase Active + labels Pod Security)
+  # Lecture seule du namespace smartcampus-test.
   - apiGroups: [""]
     resources: ["namespaces"]
     resourceNames: ["smartcampus-test"]

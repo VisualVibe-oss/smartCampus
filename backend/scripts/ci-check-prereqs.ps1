@@ -3,8 +3,9 @@
     Verifie les prerequis reels de l'agent CI (Windows ou Linux) avant l'execution du pipeline SmartCampus.
 .DESCRIPTION
     Controle la presence et l'accessibilite effective par le compte d'execution courant de :
-    Git, JDK 21, Maven Wrapper, Docker Engine (daemon), Docker Compose et PowerShell.
-    Audite egalement a titre informatif kubectl, Terraform et la presence d'un module frontend (SC-95).
+    Git, JDK 21, Maven Wrapper, Node.js/npm (avec frontend/package-lock.json),
+    Docker Engine (daemon), Docker Compose, PowerShell et Terraform.
+    Audite egalement a titre informatif kubectl.
     N'exporte ni variables d'environnement brutes ni secrets.
 #>
 param(
@@ -68,7 +69,8 @@ $osName = if ($IsLinux) { "Linux" } elseif ($IsMacOS) { "macOS" } else { "Window
 Add-CheckResult -Key "agent_identity" -Ok ($whoami.ExitCode -eq 0) -Detail "OS=$osName user=$($whoami.FirstLine)" -Required $true
 
 # PowerShell
-Add-CheckResult -Key "powershell" -Ok $true -Detail "Version=$($PSVersionTable.PSVersion.ToString()) Edition=$($PSVersionTable.PSEdition)" -Required $true
+$pwshOk = $PSVersionTable.PSVersion.Major -ge 7
+Add-CheckResult -Key "powershell_7" -Ok $pwshOk -Detail "Version=$($PSVersionTable.PSVersion.ToString()) Edition=$($PSVersionTable.PSEdition)" -Required $true
 
 # Git
 $gitRes = Invoke-NativeCapture -FilePath "git" -Arguments @("--version")
@@ -145,17 +147,19 @@ if ($tfRes.ExitCode -ne 0 -and -not ($IsLinux -or $IsMacOS)) {
 $tfDetail = if ($tfRes.ExitCode -eq 0) { "$($tfRes.FirstLine) ($tfSource)" } else { "binaire natif absent du PATH de l'agent Jenkins" }
 Add-CheckResult -Key "terraform_audit" -Ok ($tfRes.ExitCode -eq 0) -Detail $tfDetail -Required $true
 
-# Verification reelle du module frontend Next.js (SC-95 — aucun succes fictif)
-$frontendMarkers = @(
-    (Join-Path $WorkspaceRoot "frontend\package.json"),
-    (Join-Path $WorkspaceRoot "package.json")
-) | Where-Object { Test-Path -LiteralPath $_ }
+# Node.js + npm et lockfile frontend reel (obligatoires pour npm ci)
+$nodeRes = Invoke-NativeCapture -FilePath "node" -Arguments @("--version")
+Add-CheckResult -Key "node_js" -Ok ($nodeRes.ExitCode -eq 0 -and $nodeRes.FirstLine -match '^v(2[4-9]|[3-9][0-9])\.') -Detail $nodeRes.FirstLine -Required $true
 
-if ($frontendMarkers.Count -gt 0) {
-    Add-CheckResult -Key "frontend_module_SC95" -Ok $true -Detail "Module detecte: $($frontendMarkers -join ', ')" -Required $false
-} else {
-    Add-CheckResult -Key "frontend_module_SC95" -Ok $false -Detail "Aucun module frontend Next.js present dans le depot (SC-95 reste ouvert, aucun succes fictif)" -Required $false
-}
+$npmRes = Invoke-NativeCapture -FilePath "npm" -Arguments @("--version")
+Add-CheckResult -Key "npm" -Ok ($npmRes.ExitCode -eq 0) -Detail $npmRes.FirstLine -Required $true
+
+$frontendLock = Join-Path $WorkspaceRoot "frontend\package-lock.json"
+$frontendPkg  = Join-Path $WorkspaceRoot "frontend\package.json"
+$frontendOk   = (Test-Path -LiteralPath $frontendLock) -and (Test-Path -LiteralPath $frontendPkg)
+Add-CheckResult -Key "frontend_lockfile" -Ok $frontendOk `
+    -Detail $(if ($frontendOk) { "frontend/package-lock.json present (npm ci)" } else { "frontend/package-lock.json ou package.json ABSENT — aucun succes fictif" }) `
+    -Required $true
 
 if (-not [string]::IsNullOrWhiteSpace($OutputJson)) {
     $outDir = Split-Path -Parent $OutputJson

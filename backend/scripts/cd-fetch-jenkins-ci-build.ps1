@@ -121,6 +121,9 @@ $requiredArtifacts = @(
     "cd-release-manifest.json",
     "junit-summary.json",
     "docker-image-summary.json",
+    "frontend-checks-summary.json",
+    "frontend-image-summary.json",
+    "local-cluster-summary.json",
     "compose-smoke-summary.json",
     "terraform-validate-summary.json"
 )

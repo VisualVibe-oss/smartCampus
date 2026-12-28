@@ -1,0 +1,17 @@
+# Modele d'inventaire pour une installation strictement LOCALE sur la machine Linux.
+# inventory/hosts.ini est deja fourni et versionne (sans secret) ; ce fichier sert
+# uniquement de reference commentee.
+#
+# Le contrôleur Jenkins et l'agent tournent sur la meme machine physique mais
+# avec des comptes de service et des processus systeme distincts :
+#   - jenkins (paquet officiel, /var/lib/jenkins, port 8090)
+#   - smartcampus-agent (compte systeme dedie, /opt/smartcampus-agent, label smartcampus-local)
+[local]
+# interpreter_python = auto_silent dans ansible.cfg (aucun chemin Python fixe requis)
+localhost ansible_connection=local
+
+[jenkins_controllers:children]
+local
+
+[jenkins_agents:children]
+local

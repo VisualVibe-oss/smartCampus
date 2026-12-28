@@ -1,0 +1,87 @@
+# ==============================================================================
+# Valeurs par defaut SANS SECRET — SmartCampus Jenkins local (Ansible)
+# Copier/inspecter librement : aucun mot de passe, token, cle privee ni secret
+# Jenkins ne doit jamais etre ecrit dans ce fichier.
+# Le secret de l'agent est fourni via Ansible Vault (group_vars/all/vault.yml)
+# ou la variable d'environnement SMARTCAMPUS_JENKINS_AGENT_SECRET.
+# ==============================================================================
+
+# --- Cible strictement locale -------------------------------------------------
+smartcampus_kubernetes_context: "docker-desktop"
+smartcampus_namespace: "smartcampus-test"
+smartcampus_tf_state_dir: "{{ jenkins_agent_home }}/.smartcampus-state/terraform/smartcampus-k8s"
+# Kubeconfig deja cree sur le poste par Docker Desktop (lu en lecture seule puis copie
+# avec ACL 0600 dans le home de l'agent ; jamais committé dans Git).
+smartcampus_docker_desktop_kubeconfig_source: "{{ lookup('env', 'HOME') }}/.kube/config"
+
+# --- Matrice de distributions prises en charge (verifiee par le role preflight) -
+smartcampus_supported_debian_versions: ["12", "13"]
+smartcampus_supported_ubuntu_versions: ["22.04", "24.04", "26.04"]
+smartcampus_supported_rhel_major_versions: ["9", "10"]
+smartcampus_supported_fedora_min_major: 40
+
+# --- Java : JDK 17 pour le controleur Jenkins, JDK 21 pour les builds ----------
+java_major_version: "21"                  # builds Maven / Spring Boot / Gradle
+jenkins_java_major_version: "21"          # runtime Jenkins actuel et builds SmartCampus
+java_debian_packages:
+  - "openjdk-17-jdk"
+  - "openjdk-21-jdk"
+java_redhat_packages:
+  - "java-17-openjdk-devel"
+  - "java-21-openjdk-devel"
+
+# --- Depot officiel Jenkins LTS (signature GPG verifyee, jamais apt-key) --------
+jenkins_release_channel: "lts"            # lts uniquement (pkg.jenkins.io)
+jenkins_debian_repo: "deb [signed-by=/usr/share/keyrings/jenkins-archive-keyring.asc] https://pkg.jenkins.io/debian-stable binary/"
+jenkins_debian_key_url: "https://pkg.jenkins.io/debian-stable/jenkins.io-2026.key"
+jenkins_debian_keyring: "/usr/share/keyrings/jenkins-archive-keyring.asc"
+jenkins_redhat_repo_url: "https://pkg.jenkins.io/redhat-stable/"
+jenkins_redhat_key_url: "https://pkg.jenkins.io/redhat-stable/jenkins.io-2026.key"
+jenkins_redhat_keyring: "/etc/pki/rpm-gpg/RPM-GPG-KEY-jenkins"
+jenkins_signing_key_fingerprint: "5E386EADB55F01504CAE8BCF7198F4B714ABFC68"
+
+# --- Controleur Jenkins --------------------------------------------------------
+jenkins_controller_port: 8090             # aligne sur la documentation docs/ci/
+jenkins_controller_host: "127.0.0.1"
+jenkins_controller_url: "http://{{ jenkins_controller_host }}:{{ jenkins_controller_port }}"
+jenkins_controller_home: "/var/lib/jenkins"
+jenkins_num_executors: 0                  # obligatoire : le controleur n'execute aucun build
+jenkins_controller_label: "smartcampus-controller"
+
+# --- Agent local dedie ---------------------------------------------------------
+jenkins_agent_user: "smartcampus-agent"
+jenkins_agent_group: "smartcampus-agent"
+jenkins_agent_home: "/opt/smartcampus-agent"
+jenkins_agent_workdir: "/opt/smartcampus-agent/work"
+jenkins_agent_name: "smartcampus-local-agent"
+jenkins_agent_label: "smartcampus-local"  # label explicite cible par tous les Jenkinsfiles
+jenkins_agent_executors: 2
+jenkins_agent_service_name: "smartcampus-agent"
+jenkins_agent_env_file: "/etc/smartcampus-agent/jenkins-agent.env"
+jenkins_agent_secret_file: "/etc/smartcampus-agent/jenkins-agent-secret"
+jenkins_agent_secret: "{{ vault_jenkins_agent_secret | default(lookup('env', 'SMARTCAMPUS_JENKINS_AGENT_SECRET') | default('', true)) }}"
+# Droits privilegies de l'agent : documentes dans README.md (Docker daemon + kubeconfig).
+# Aucun build de PR/fork non fiable ne doit etre execute sur cet agent.
+jenkins_agent_kubeconfig_source: "{{ smartcampus_docker_desktop_kubeconfig_source }}"
+
+# --- Versions et outils de l'agent (epingles) ----------------------------------
+node_major_version: "24"                  # Node.js 24 LTS (frontend Next.js)
+node_version: "24.24.0"                   # Node.js 24 LTS (SHA256 verifie)
+powershell_version: "7.4.6"               # PowerShell 7 LTS (scripts CI/CD communs)
+powershell_arch: "auto"                   # auto, x64 ou arm64 (les SHA256 ci-dessous sont ceux de x64)
+powershell_tarball_sha256: "6f6015203c47806c5cc444c19d8ed019695e610fbd948154264bf9ca8e157561"
+node_arch: "auto"                         # auto, x64 ou arm64 (les SHA256 ci-dessous sont ceux de x64)
+node_tarball_sha256: "e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17"
+terraform_version: "1.17.3"               # compatible versions.tf (>= 1.10, < 2.0)
+terraform_sha256: "c020da3e2b9e6ab1484119034bfe4233aa2b1669fc10e2455edded020ccd0510"
+kubectl_version: "1.36.1"                 # aligne sur Docker Desktop Kubernetes documente
+kubectl_sha256: "629d3f410e09bf49b64ae7079f7f0bda1191efed311f7d37fdbab0ad5b0ec2b7"
+
+# Installe uniquement le CLI Docker + Compose : sous Docker Desktop Linux, le daemon
+# est fourni par Docker Desktop. Passer a true pour un daemon docker-ce sans Desktop.
+smartcampus_install_docker_engine: false
+smartcampus_docker_engine_version: ""     # "" = derniere version stable du depot Docker
+
+# Verifications en fin de playbook (echec clair si le contexte n'est pas accessible)
+smartcampus_require_docker_daemon: true
+smartcampus_require_kubectl_docker_desktop: true

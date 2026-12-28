@@ -1,0 +1,165 @@
+---
+# ==============================================================================
+# Controleur Jenkins LTS depuis le depot officiel pkg.jenkins.io.
+# Cle GPG verifiee via signed-by (jamais apt-key, jamais script curl | bash).
+# Le controleur est configure avec 0 exécuteur : seuls les builds sur l'agent
+# separe 'smartcampus-local' sont autorises par les Jenkinsfiles.
+# ==============================================================================
+
+- name: "Jenkins | Resoudre la cle et le depot officiels (Debian/Ubuntu)"
+  ansible.builtin.set_fact:
+    smartcampus_jenkins_key_url: "{{ jenkins_debian_key_url }}"
+    smartcampus_jenkins_keyring: "{{ jenkins_debian_keyring }}"
+  when: ansible_facts.os_family == 'Debian'
+  tags: [jenkins]
+
+- name: "Jenkins | Resoudre la cle et le depot officiels (RHEL/Fedora)"
+  ansible.builtin.set_fact:
+    smartcampus_jenkins_key_url: "{{ jenkins_redhat_key_url }}"
+    smartcampus_jenkins_keyring: "{{ jenkins_redhat_keyring }}"
+  when: ansible_facts.os_family == 'RedHat'
+  tags: [jenkins]
+
+- name: "Jenkins | Telecharger la cle GPG officielle Jenkins"
+  ansible.builtin.get_url:
+    url: "{{ smartcampus_jenkins_key_url }}"
+    dest: "{{ smartcampus_jenkins_keyring }}"
+    mode: "0644"
+  tags: [jenkins]
+
+- name: "Jenkins | Verifier le fingerprint exact de la cle officielle"
+  ansible.builtin.command:
+    cmd: "gpg --show-keys --with-colons {{ smartcampus_jenkins_keyring }}"
+  register: smartcampus_jenkins_key_inspect
+  changed_when: false
+  when: not ansible_check_mode
+  failed_when: >-
+    smartcampus_jenkins_key_inspect.rc != 0 or
+    jenkins_signing_key_fingerprint not in smartcampus_jenkins_key_inspect.stdout
+  tags: [jenkins]
+
+- name: "Jenkins | Ajouter le depot officiel Debian Stable (signed-by)"
+  ansible.builtin.deb822_repository:
+    name: jenkins
+    types: deb
+    uris: https://pkg.jenkins.io/debian-stable
+    suites: binary/
+    signed_by: "{{ jenkins_debian_keyring }}"
+    state: present
+    enabled: true
+  when: ansible_facts.os_family == 'Debian'
+  tags: [jenkins]
+
+- name: "Jenkins | Ajouter le depot officiel RedHat Stable (gpgcheck + gpgkey)"
+  ansible.builtin.yum_repository:
+    name: jenkins
+    description: Jenkins LTS Official Repository
+    baseurl: "{{ jenkins_redhat_repo_url }}"
+    gpgcheck: true
+    gpgkey: "file://{{ smartcampus_jenkins_keyring }}"
+    enabled: true
+  when: ansible_facts.os_family == 'RedHat'
+  tags: [jenkins]
+
+- name: "Jenkins | Installer le paquet officiel jenkins (Debian/Ubuntu)"
+  ansible.builtin.apt:
+    name: jenkins
+    state: present
+    update_cache: true
+  when: ansible_facts.os_family == 'Debian'
+  tags: [jenkins]
+
+- name: "Jenkins | Installer le paquet officiel jenkins (RHEL/Fedora)"
+  ansible.builtin.dnf:
+    name: jenkins
+    state: present
+  when: ansible_facts.os_family == 'RedHat'
+  tags: [jenkins]
+
+- name: "Jenkins | Configurer l'ecoute locale et le port (Debian/Ubuntu)"
+  ansible.builtin.lineinfile:
+    path: /etc/default/jenkins
+    regexp: "^{{ item.key }}="
+    line: "{{ item.key }}={{ item.value }}"
+    create: true
+    mode: "0644"
+  loop:
+    - { key: "JENKINS_PORT", value: "{{ jenkins_controller_port }}" }
+    - { key: "JENKINS_LISTEN_ADDRESS", value: "{{ jenkins_controller_host }}" }
+  when: ansible_facts.os_family == 'Debian'
+  notify: ["Reload systemd daemon", "Restart Jenkins controller"]
+  tags: [jenkins]
+
+- name: "Jenkins | Configurer l'ecoute locale et le port (RHEL/Fedora)"
+  ansible.builtin.lineinfile:
+    path: /etc/sysconfig/jenkins
+    regexp: "^{{ item.key }}="
+    line: "{{ item.key }}={{ item.value }}"
+    create: true
+    mode: "0640"
+  loop:
+    - { key: "JENKINS_PORT", value: "{{ jenkins_controller_port }}" }
+    - { key: "JENKINS_LISTEN_ADDRESS", value: "{{ jenkins_controller_host }}" }
+  when: ansible_facts.os_family == 'RedHat'
+  notify: ["Reload systemd daemon", "Restart Jenkins controller"]
+  tags: [jenkins]
+
+- name: "Jenkins | Desactiver l'assistant de configuration initiale (admin a creer manuellement)"
+  ansible.builtin.lineinfile:
+    path: "{{ '/etc/default/jenkins' if ansible_facts.os_family == 'Debian' else '/etc/sysconfig/jenkins' }}"
+    regexp: '^JAVA_ARGS='
+    line: 'JAVA_ARGS="-Djenkins.install.runSetupWizard=false"'
+    create: true
+    mode: "{{ '0644' if ansible_facts.os_family == 'Debian' else '0640' }}"
+  notify: ["Reload systemd daemon", "Restart Jenkins controller"]
+  tags: [jenkins]
+
+- name: "Jenkins | Creer le repertoire init.groovy.d pour imposer 0 exécuteur au controleur"
+  ansible.builtin.file:
+    path: "{{ jenkins_controller_home }}/init.groovy.d"
+    state: directory
+    owner: jenkins
+    group: jenkins
+    mode: "0750"
+  tags: [jenkins]
+
+- name: "Jenkins | Script d'initialisation : 0 exécuteur sur le controleur"
+  ansible.builtin.copy:
+    dest: "{{ jenkins_controller_home }}/init.groovy.d/00-smartcampus-controller-executors.groovy"
+    owner: jenkins
+    group: jenkins
+    mode: "0640"
+    content: |
+      // SmartCampus : le controleur n'execute jamais de build.
+      // Tous les jobs CI/CD ciblent l'agent dedie '{{ jenkins_agent_label }}'.
+      import jenkins.model.Jenkins
+      def j = Jenkins.instance
+      if (j.getNumExecutors() != 0) {
+          j.setNumExecutors(0)
+          j.save()
+      }
+      if (j.getLabelString()?.trim() != '{{ jenkins_controller_label }}') {
+          j.setLabelString('{{ jenkins_controller_label }}')
+          j.save()
+      }
+  notify: ["Restart Jenkins controller"]
+  tags: [jenkins]
+
+- name: "Jenkins | Activer et demarrer le service du controleur"
+  ansible.builtin.systemd_service:
+    name: jenkins
+    state: started
+    enabled: true
+  when: not ansible_check_mode
+  tags: [jenkins]
+
+- name: "Jenkins | Rappel de la procedure manuelle de creation de l'administrateur"
+  ansible.builtin.debug:
+    msg: >-
+      Le controleur Jenkins ecoute sur {{ jenkins_controller_url }} avec
+      0 exécuteur. L'assistant initial est desactive : creer le premier compte
+      administrateur manuellement via la console (ou le plugin locale/offline),
+      puis configurer l'agent '{{ jenkins_agent_name }}' (label
+      '{{ jenkins_agent_label }}') avec le secret JNLP fourni hors Git.
+      Aucun mot de passe ni secret n'est lu ou affiche par ce playbook.
+  tags: [jenkins]

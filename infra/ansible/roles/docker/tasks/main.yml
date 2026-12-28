@@ -1,0 +1,176 @@
+---
+# ==============================================================================
+# Docker : CLI + plugin Compose depuis le depot officiel Docker, verification du
+# daemon et du contexte kubectl docker-desktop SANS modifier le contexte global.
+#
+# Important : sous Docker Desktop Linux, le daemon et le contexte Kubernetes
+# 'docker-desktop' sont fournis par l'application Docker Desktop. Le daemon
+# dockerd natif (docker-ce) et le cluster Docker Desktop ne sont PAS
+# interchangeables : on neinstalle PAS docker-ce par defaut et on ne bascule
+# jamais le contexte courant de kubectl.
+# ==============================================================================
+
+- name: "Docker | Verifier si un daemon Docker est deja accessible"
+  ansible.builtin.command:
+    cmd: "docker version --format {{ '{{.Server.Version}}' }}"
+  register: smartcampus_docker_probe
+  changed_when: false
+  failed_when: false
+  tags: [docker, tools]
+
+- name: "Docker | Afficher le resultat de la detection du daemon"
+  ansible.builtin.debug:
+    msg: >-
+      Daemon Docker detecte : {{ smartcampus_docker_probe.stdout | default('') | trim or 'NON' }}
+      (code={{ smartcampus_docker_probe.rc }}). docker-desktop / Kubernetes ne sont
+      pas deduits de la seule presence du daemon Docker.
+  tags: [docker, tools]
+
+# --- Depot officiel Docker (cle GPG dans /usr/share/keyrings, jamais apt-key) --
+
+- name: "Docker | Resoudre le nom de distribution du depot officiel"
+  ansible.builtin.set_fact:
+    smartcampus_docker_repo_distro: >-
+      {{ 'fedora' if ansible_facts.distribution == 'Fedora'
+         else ('ubuntu' if ansible_facts.distribution == 'Ubuntu'
+               else ('debian' if ansible_facts.distribution == 'Debian' else 'rhel')) }}
+  tags: [docker, tools]
+
+- name: "Docker | Installer la cle GPG officielle Docker (Debian/Ubuntu)"
+  ansible.builtin.get_url:
+    url: "https://download.docker.com/linux/{{ smartcampus_docker_repo_distro }}/gpg"
+    dest: "/usr/share/keyrings/docker-archive-keyring.asc"
+    mode: "0644"
+  when: ansible_facts.os_family == 'Debian'
+  tags: [docker, tools]
+
+- name: "Docker | Ajouter le depot officiel Docker (Debian/Ubuntu)"
+  ansible.builtin.deb822_repository:
+    name: docker
+    types: deb
+    uris: "https://download.docker.com/linux/{{ smartcampus_docker_repo_distro }}"
+    suites: "{{ ansible_facts.distribution_release }}"
+    components: [stable]
+    architectures: "{{ 'arm64' if ansible_facts.architecture in ['aarch64', 'arm64'] else 'amd64' }}"
+    signed_by: /usr/share/keyrings/docker-archive-keyring.asc
+    state: present
+    enabled: true
+  when: ansible_facts.os_family == 'Debian'
+  tags: [docker, tools]
+
+- name: "Docker | Installer la cle GPG officielle Docker (RHEL/Fedora)"
+  ansible.builtin.get_url:
+    url: "https://download.docker.com/linux/{{ smartcampus_docker_repo_distro }}/gpg"
+    dest: "/etc/pki/rpm-gpg/RPM-GPG-KEY-docker"
+    mode: "0644"
+  when: ansible_facts.os_family == 'RedHat'
+  tags: [docker, tools]
+
+- name: "Docker | Ajouter le depot officiel Docker (RHEL/Fedora)"
+  ansible.builtin.yum_repository:
+    name: docker-ce-stable
+    description: Docker CE Stable
+    baseurl: "https://download.docker.com/linux/{{ smartcampus_docker_repo_distro }}/{{ ansible_facts.distribution_major_version }}/{{ 'aarch64' if ansible_facts.architecture in ['aarch64', 'arm64'] else 'x86_64' }}/stable"
+    gpgcheck: true
+    gpgkey: "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-docker"
+    enabled: true
+  when: ansible_facts.os_family == 'RedHat'
+  tags: [docker, tools]
+
+- name: "Docker | Installer le CLI et le plugin Compose (Debian/Ubuntu)"
+  ansible.builtin.apt:
+    name:
+      - docker-ce-cli
+      - docker-compose-plugin
+    state: present
+    update_cache: true
+  when: ansible_facts.os_family == 'Debian'
+  tags: [docker, tools]
+
+- name: "Docker | Installer le CLI et le plugin Compose (RHEL/Fedora)"
+  ansible.builtin.dnf:
+    name:
+      - docker-ce-cli
+      - docker-compose-plugin
+    state: present
+  when: ansible_facts.os_family == 'RedHat'
+  tags: [docker, tools]
+
+- name: "Docker | Installer le daemon docker-ce uniquement si explicitement demande"
+  ansible.builtin.apt:
+    name: docker-ce
+    state: present
+    update_cache: false
+  when:
+    - smartcampus_install_docker_engine | bool
+    - ansible_facts.os_family == 'Debian'
+  tags: [docker]
+
+- name: "Docker | Installer le daemon docker-ce uniquement si explicitement demande (RHEL)"
+  ansible.builtin.dnf:
+    name: docker-ce
+    state: present
+  when:
+    - smartcampus_install_docker_engine | bool
+    - ansible_facts.os_family == 'RedHat'
+  tags: [docker]
+
+# --- Verifications finales (sans toucher au contexte Kubernetes global) --------
+
+- name: "Docker | Verifier le daemon Docker accessible (hors --check)"
+  ansible.builtin.command:
+    cmd: "docker version --format {{ '{{.Server.Version}}' }}"
+  register: smartcampus_docker_final
+  changed_when: false
+  when:
+    - smartcampus_require_docker_daemon | bool
+    - not ansible_check_mode
+  failed_when: smartcampus_docker_final.rc != 0
+  tags: [docker]
+
+- name: "Docker | Verifier le plugin Compose (hors --check)"
+  ansible.builtin.command:
+    cmd: "docker compose version"
+  register: smartcampus_compose_final
+  changed_when: false
+  when: not ansible_check_mode
+  failed_when: smartcampus_compose_final.rc != 0
+  tags: [docker]
+
+- name: "Docker | Lister les contextes kubectl en lecture seule"
+  ansible.builtin.command:
+    cmd: "kubectl config get-contexts -o name"
+  register: smartcampus_kube_contexts
+  changed_when: false
+  failed_when: false
+  tags: [docker]
+
+- name: "Docker | Verifier explicitement le contexte {{ smartcampus_kubernetes_context }}"
+  ansible.builtin.command:
+    cmd: "kubectl --context {{ smartcampus_kubernetes_context }} get nodes -o name"
+  register: smartcampus_kube_probe
+  changed_when: false
+  failed_when: false
+  when:
+    - smartcampus_require_kubectl_docker_desktop | bool
+    - not ansible_check_mode
+  tags: [docker]
+
+- name: "Docker | Echec clair si le contexte docker-desktop est indisponible"
+  ansible.builtin.assert:
+    that:
+      - smartcampus_kubernetes_context in (smartcampus_kube_contexts.stdout_lines | default([]))
+      - smartcampus_kube_probe.rc | default(1) == 0
+    fail_msg: >-
+      Le contexte '{{ smartcampus_kubernetes_context }}' et/ou le cluster ne
+      sont pas accessibles. Demarrer Docker Desktop
+      et activer Kubernetes : le playbook ne modifie jamais le contexte global
+      de kubectl et ne cree aucun objet Kubernetes.
+    success_msg: >-
+      Contexte '{{ smartcampus_kubernetes_context }}' confirme en lecture seule.
+      Le namespace {{ smartcampus_namespace }} sera cree/verifie par Terraform en CD.
+      Aucun objet Kubernetes n'a ete cree par Ansible.
+  when:
+    - smartcampus_require_kubectl_docker_desktop | bool
+    - not ansible_check_mode
+  tags: [docker]

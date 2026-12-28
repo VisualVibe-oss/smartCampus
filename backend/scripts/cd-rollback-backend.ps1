@@ -1,6 +1,7 @@
 ﻿<#
 .SYNOPSIS
-    Execute un retour arriere (rollback) securise du Deployment backend 'smartcampus' uniquement (SC-49 / Mission 30B).
+    Execute un retour arriere (rollback) applicatif securise des Deployments 'smartcampus'
+    et 'smartcampus-frontend' (SC-49 / Mission 30B).
 .DESCRIPTION
     Protections integrees :
       - Exige la preuve de mutation attribuable a ce build (-MutationReceiptPath).
@@ -12,8 +13,10 @@
       - Ne touche JAMAIS a PostgreSQL, son PVC, son Secret ni le ConfigMap (aucun retour arriere de base).
       - Controle OBLIGATOIREMENT la compatibilite du schema Flyway (exige flywayVerified=true et schema inchange).
         Sinon -> ROLLBACK_BLOCKED_SCHEMA_INCOMPATIBLE (0 ecriture).
-      - Restaure de maniere atomique (kubectl patch) l'image precedente verifiee ET la coherence des
-        annotations de provenance (deployed-git-sha, deployed-ci-build, deployed-image-id, deployed-at-utc).
+      - Restaure de maniere atomique (kubectl patch) les images precedentes verifiees ET la coherence des
+        annotations de provenance (deployed-git-sha, deployed-ci-build, deployed-image-id, deployed-at-utc)
+        pour le backend et, si un instantane precedent existe, pour le frontend Next.js.
+      - Ne touche JAMAIS au PVC, ni au Secret, ni a PostgreSQL, ni a l'etat Terraform.
       - Distingue clairement tentative, blocage, execution reussie (DEPLOY_FAILED_ROLLBACK_SUCCEEDED) et
         echec du rollback (DEPLOY_FAILED_ROLLBACK_FAILED). Ne transforme jamais une livraison echouee en SUCCESS.
 #>
@@ -163,6 +166,12 @@ $prevRev    = [string]$prev.previousRevision
 $prevSha    = if ($prev.PSObject.Properties['previousGitSha']) { [string]$prev.previousGitSha } else { "" }
 $prevBuild  = if ($prev.PSObject.Properties['previousCiBuild']) { [string]$prev.previousCiBuild } else { "" }
 $prevAtUtc  = if ($prev.PSObject.Properties['previousDeployedAtUtc']) { [string]$prev.previousDeployedAtUtc } else { "" }
+$fePrevImage  = if ($prev.PSObject.Properties['previousFrontendImageRef']) { [string]$prev.previousFrontendImageRef } else { "" }
+$fePrevDigest = if ($prev.PSObject.Properties['previousFrontendImageDigest']) { [string]$prev.previousFrontendImageDigest } else { "" }
+$fePrevSha    = if ($prev.PSObject.Properties['previousFrontendGitSha']) { [string]$prev.previousFrontendGitSha } else { "" }
+$fePrevBuild  = if ($prev.PSObject.Properties['previousFrontendCiBuild']) { [string]$prev.previousFrontendCiBuild } else { "" }
+$fePrevAtUtc  = if ($prev.PSObject.Properties['previousFrontendDeployedAtUtc']) { [string]$prev.previousFrontendDeployedAtUtc } else { "" }
+$feRollbackStatus = "SKIPPED_NO_PREVIOUS_FRONTEND"
 
 if ($ctx -ne 'docker-desktop') {
     throw "REFUS ROLLBACK : Contexte non autorise ('$ctx')."
@@ -392,6 +401,81 @@ try {
             }
         }
 
+        # 3b. Retour arriere applicatif du frontend UNIQUEMENT si un instantane precedent verifie existe
+        if (-not [string]::IsNullOrWhiteSpace($fePrevImage)) {
+            if ($fePrevImage -match '(?i)(:latest$|sha-replace-me)' -or $fePrevDigest -notmatch '^sha256:[0-9a-f]{64}$') {
+                throw "REFUS ROLLBACK FRONTEND : Instantane precedent invalide (image='$fePrevImage', digest='$fePrevDigest')."
+            }
+            $fePatchObj = [ordered]@{
+                metadata = [ordered]@{
+                    annotations = [ordered]@{
+                        "smartcampus.io/deployed-git-sha"           = $fePrevSha
+                        "smartcampus.io/deployed-ci-build"          = $fePrevBuild
+                        "smartcampus.io/deployed-image-id"          = $fePrevDigest
+                        "smartcampus.io/deployed-at-utc"            = $fePrevAtUtc
+                        "smartcampus.io/cd-operation-id"            = "rollback-$opId"
+                        "smartcampus.io/rollback-from-operation-id" = $opId
+                        "smartcampus.io/rollback-at-utc"            = $rollbackAtUtc
+                    }
+                }
+                spec = [ordered]@{
+                    template = [ordered]@{
+                        spec = [ordered]@{
+                            containers = @(
+                                [ordered]@{
+                                    name  = "smartcampus-frontend"
+                                    image = $fePrevImage
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+            $fePatchFile = Join-Path ([System.IO.Path]::GetTempPath()) ("sc-cd-rollback-fe-" + [Guid]::NewGuid().ToString("N").Substring(0, 8) + ".json")
+            try {
+                $fePatchObj | ConvertTo-Json -Depth 8 | Set-Content -Path $fePatchFile -Encoding UTF8
+                $fePatchRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments ((Get-KubectlBaseArgs -Context $ctx -Namespace $ns) + @(
+                    "patch", "deployment", "smartcampus-frontend", "--type=strategic", "--patch-file", $fePatchFile, "--request-timeout=${RequestTimeoutSeconds}s"
+                ))
+                if ($fePatchRes.ExitCode -ne 0) {
+                    throw "Echec kubectl patch de rollback sur deployment/smartcampus-frontend : $($fePatchRes.Output)"
+                }
+                $feRollRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments ((Get-KubectlBaseArgs -Context $ctx -Namespace $ns) + @(
+                    "rollout", "status", "deployment/smartcampus-frontend", "--timeout=${RolloutTimeoutSeconds}s"
+                ))
+                if ($feRollRes.ExitCode -ne 0) {
+                    throw "Le rollout de retour arriere frontend n'a pas converge : $($feRollRes.Output)"
+                }
+                $feDepRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments ((Get-KubectlBaseArgs -Context $ctx -Namespace $ns) + @(
+                    "get", "deployment", "smartcampus-frontend", "-o", "json", "--request-timeout=${RequestTimeoutSeconds}s"
+                ))
+                $feDep = $feDepRes.Output | ConvertFrom-Json
+                if ([int]$feDep.status.readyReplicas -ne 2) {
+                    throw "deployment/smartcampus-frontend n'est pas 2/2 Ready apres retour arriere."
+                }
+                $fePodsRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments ((Get-KubectlBaseArgs -Context $ctx -Namespace $ns) + @(
+                    "get", "pods", "-l", "app=smartcampus-frontend", "-o", "json", "--request-timeout=${RequestTimeoutSeconds}s"
+                ))
+                $feRunning = @((($fePodsRes.Output | ConvertFrom-Json).items) | Where-Object { $_.status.phase -eq 'Running' -and -not $_.metadata.deletionTimestamp })
+                if ($feRunning.Count -ne 2) {
+                    throw "Attendu 2 pods frontend actifs apres rollback, trouve $($feRunning.Count)."
+                }
+                foreach ($fePod in $feRunning) {
+                    $feCs = $fePod.status.containerStatuses | Where-Object { $_.name -eq 'smartcampus-frontend' } | Select-Object -First 1
+                    $feDigest = Extract-ImageSha256 -RuntimeImageId ([string]$feCs.imageID)
+                    if ($feCs.ready -ne $true -or $feDigest -ne $fePrevDigest) {
+                        throw "Pod frontend '$($fePod.metadata.name)' non conforme apres rollback (digest='$feDigest', attendu='$fePrevDigest')."
+                    }
+                }
+                $feRollbackStatus = "EXECUTED_SUCCEEDED"
+                Write-Output "[PASS] Rollback frontend applique : $fePrevImage ($fePrevDigest), 2/2 Ready."
+            } finally {
+                Remove-Item -LiteralPath $fePatchFile -Force -ErrorAction SilentlyContinue
+            }
+        } else {
+            Write-Output "[INFO] Aucun instantane frontend precedent : rollback frontend ignore (aucune image inventee)."
+        }
+
         $pgDepRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments ((Get-KubectlBaseArgs -Context $ctx -Namespace $ns) + @(
             "get", "deployment", "postgres", "-o", "json", "--request-timeout=${RequestTimeoutSeconds}s"
         ))
@@ -416,6 +500,7 @@ try {
             failureReason         = $FailureReason
             rollbackError         = $errMsg
             targetRestoredImage   = $prevImage
+            frontendRollbackStatus = $feRollbackStatus
             flywayBefore          = [string]$prev.flywayBefore.raw
             flywayAfter           = $flywayNowRaw
         }
@@ -445,6 +530,8 @@ $rollbackReport = [ordered]@{
     restoredImageDigest   = $prevDigest
     restoredGitSha        = $prevSha
     restoredCiBuild       = $prevBuild
+    restoredFrontendImageRef    = $(if ($feRollbackStatus -eq 'EXECUTED_SUCCEEDED') { $fePrevImage } else { '' })
+    frontendRollbackStatus      = $feRollbackStatus
     backendReadyReplicas  = 3
     postgresReadyReplicas = 1
     flywayBefore          = [string]$prev.flywayBefore.raw

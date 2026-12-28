@@ -1,0 +1,170 @@
+---
+# ==============================================================================
+# Outils de build et d'exploitation de l'agent (versions epinglees,_SHA256 verifies).
+# Aucun de ces outils n'est installe ou mis a jour pendant un build Jenkins.
+# ==============================================================================
+
+- name: "Tools | Resoudre l'architecture cible et les sommes de controle"
+  ansible.builtin.set_fact:
+    smartcampus_arch: "{{ 'x64' if ansible_facts.architecture in ['x86_64', 'amd64'] else ('arm64' if ansible_facts.architecture in ['aarch64', 'arm64'] else 'unsupported') }}"
+  tags: [tools]
+
+- name: "Tools | Verifier que l'architecture est prise en charge pour les binaires"
+  ansible.builtin.assert:
+    that:
+      - smartcampus_arch == 'x64'
+    fail_msg: >-
+      Architecture non prise en charge par les artefacts actuellement epingles : {{ ansible_facts.architecture }}.
+      Ce bootstrap est valide uniquement sur x86_64; les sommes de controle officielles arm64 doivent etre ajoutees avant support.
+  tags: [tools]
+
+# --- Node.js (lockfile frontend/package-lock.json => npm ci) -------------------
+
+- name: "Tools | Verifier la presence de Node.js {{ node_version }}"
+  ansible.builtin.command:
+    cmd: "node --version"
+  register: smartcampus_node_current
+  changed_when: false
+  failed_when: false
+  tags: [tools]
+
+- name: "Tools | Telecharger Node.js {{ node_version }} ({{ smartcampus_arch }})"
+  ansible.builtin.get_url:
+    url: "https://nodejs.org/dist/v{{ node_version }}/node-v{{ node_version }}-linux-{{ 'arm64' if smartcampus_arch == 'arm64' else 'x64' }}.tar.xz"
+    dest: "/tmp/node-v{{ node_version }}-linux-{{ smartcampus_arch }}.tar.xz"
+    checksum: "sha256:{{ node_tarball_sha256 }}"
+    mode: "0644"
+  when:
+    - smartcampus_node_current.stdout | default('') != ('v' ~ node_version)
+    - smartcampus_arch == 'x64'
+  tags: [tools]
+
+- name: "Tools | Installer Node.js {{ node_version }} dans /opt"
+  ansible.builtin.unarchive:
+    src: "/tmp/node-v{{ node_version }}-linux-{{ smartcampus_arch }}.tar.xz"
+    dest: "/opt"
+    remote_src: true
+    creates: "/opt/node-v{{ node_version }}-linux-{{ smartcampus_arch }}/bin/node"
+  when:
+    - smartcampus_node_current.stdout | default('') != ('v' ~ node_version)
+    - smartcampus_arch == 'x64'
+  tags: [tools]
+
+- name: "Tools | Installer les liens symboliques Node.js"
+  ansible.builtin.file:
+    src: "/opt/node-v{{ node_version }}-linux-{{ smartcampus_arch }}/bin/{{ item }}"
+    dest: "/usr/local/bin/{{ item }}"
+    state: link
+    force: true
+  loop: [node, npm, npx, corepack]
+  when:
+    - smartcampus_node_current.stdout | default('') != ('v' ~ node_version)
+    - smartcampus_arch == 'x64'
+  tags: [tools]
+
+# --- PowerShell 7 (scripts CI/CD partages) ------------------------------------
+
+- name: "Tools | Verifier la presence de pwsh {{ powershell_version }}"
+  ansible.builtin.command:
+    cmd: "pwsh --version"
+  register: smartcampus_pwsh_current
+  changed_when: false
+  failed_when: false
+  tags: [tools]
+
+- name: "Tools | Telecharger PowerShell {{ powershell_version }} ({{ smartcampus_arch }})"
+  ansible.builtin.get_url:
+    url: "https://github.com/PowerShell/PowerShell/releases/download/v{{ powershell_version }}/powershell-{{ powershell_version }}-linux-{{ 'arm64' if smartcampus_arch == 'arm64' else 'x64' }}.tar.gz"
+    dest: "/tmp/powershell-{{ powershell_version }}-linux-{{ smartcampus_arch }}.tar.gz"
+    checksum: "sha256:{{ powershell_tarball_sha256 }}"
+    mode: "0644"
+  when:
+    - "'PowerShell ' ~ powershell_version not in (smartcampus_pwsh_current.stdout | default(''))"
+    - smartcampus_arch == 'x64'
+  tags: [tools]
+
+- name: "Tools | Installer PowerShell {{ powershell_version }} dans /opt/microsoft/powershell/7"
+  ansible.builtin.unarchive:
+    src: "/tmp/powershell-{{ powershell_version }}-linux-{{ smartcampus_arch }}.tar.gz"
+    dest: "/opt/microsoft/powershell/{{ powershell_version }}"
+    remote_src: true
+    creates: "/opt/microsoft/powershell/{{ powershell_version }}/pwsh"
+  when:
+    - "'PowerShell ' ~ powershell_version not in (smartcampus_pwsh_current.stdout | default(''))"
+    - smartcampus_arch == 'x64'
+  tags: [tools]
+
+- name: "Tools | Lien symbolique pwsh"
+  ansible.builtin.file:
+    src: "/opt/microsoft/powershell/{{ powershell_version }}/pwsh"
+    dest: "/usr/local/bin/pwsh"
+    state: link
+    force: true
+  when:
+    - "'PowerShell ' ~ powershell_version not in (smartcampus_pwsh_current.stdout | default(''))"
+    - smartcampus_arch == 'x64'
+  tags: [tools]
+
+# --- Terraform (CLI uniquement ; aucun apply/destroy dans ce playbook) ---------
+
+- name: "Tools | Verifier la presence de Terraform {{ terraform_version }}"
+  ansible.builtin.command:
+    cmd: "terraform version"
+  register: smartcampus_tf_current
+  changed_when: false
+  failed_when: false
+  tags: [tools]
+
+- name: "Tools | Telecharger Terraform {{ terraform_version }}"
+  ansible.builtin.get_url:
+    url: "https://releases.hashicorp.com/terraform/{{ terraform_version }}/terraform_{{ terraform_version }}_linux_{{ smartcampus_arch }}.zip"
+    dest: "/tmp/terraform_{{ terraform_version }}_linux_{{ smartcampus_arch }}.zip"
+    checksum: "sha256:{{ terraform_sha256 }}"
+    mode: "0644"
+  when:
+    - smartcampus_arch == 'x64'
+    - "'Terraform v' ~ terraform_version not in (smartcampus_tf_current.stdout | default(''))"
+  tags: [tools]
+
+- name: "Tools | Extraire Terraform {{ terraform_version }}"
+  ansible.builtin.unarchive:
+    src: "/tmp/terraform_{{ terraform_version }}_linux_{{ smartcampus_arch }}.zip"
+    dest: "/usr/local/bin"
+    remote_src: true
+    creates: "/usr/local/bin/terraform"
+  when:
+    - smartcampus_arch == 'x64'
+    - "'Terraform v' ~ terraform_version not in (smartcampus_tf_current.stdout | default(''))"
+  tags: [tools]
+
+# --- kubectl ------------------------------------------------------------------
+
+- name: "Tools | Verifier la presence de kubectl {{ kubectl_version }}"
+  ansible.builtin.command:
+    cmd: "kubectl version --client -o json"
+  register: smartcampus_kubectl_current
+  changed_when: false
+  failed_when: false
+  tags: [tools]
+
+- name: "Tools | Telecharger kubectl {{ kubectl_version }}"
+  ansible.builtin.get_url:
+    url: "https://dl.k8s.io/release/v{{ kubectl_version }}/bin/linux/{{ smartcampus_arch }}/kubectl"
+    dest: "/tmp/kubectl-{{ kubectl_version }}"
+    checksum: "sha256:{{ kubectl_sha256 }}"
+    mode: "0755"
+  when:
+    - smartcampus_arch == 'x64'
+    - ("'v' ~ kubectl_version") not in (smartcampus_kubectl_current.stdout | default(''))
+  tags: [tools]
+
+- name: "Tools | Installer kubectl {{ kubectl_version }}"
+  ansible.builtin.copy:
+    src: "/tmp/kubectl-{{ kubectl_version }}"
+    dest: "/usr/local/bin/kubectl"
+    remote_src: true
+    mode: "0755"
+  when:
+    - smartcampus_arch == 'x64'
+    - ("'v' ~ kubectl_version") not in (smartcampus_kubectl_current.stdout | default(''))
+  tags: [tools]

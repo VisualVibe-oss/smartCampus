@@ -20,7 +20,11 @@ $allowedSteps = @(
     "acquire-lock",
     "release-lock",
     "verify-image-only",
+    "check-deployment-state",
+    "render-kustomize",
+    "apply-kustomize-bootstrap",
     "publish-image-approved",
+    "prepare-terraform",
     "plan-deploy",
     "apply-deploy",
     "rollback",
@@ -76,7 +80,7 @@ function Invoke-ScriptChecked {
         [string]$ScriptFile,
         [hashtable]$NamedParams
     )
-    $fullScript = Join-Path $PSScriptRoot $ScriptFile
+    $fullScript = if ([System.IO.Path]::IsPathRooted($ScriptFile)) { $ScriptFile } else { Join-Path $PSScriptRoot $ScriptFile }
     if (-not (Test-Path -LiteralPath $fullScript -PathType Leaf)) {
         throw "Script CD introuvable : $fullScript"
     }
@@ -233,13 +237,14 @@ switch ($step) {
         $c = Get-Content -LiteralPath $contractPath -Raw -Encoding UTF8 | ConvertFrom-Json
         $mode = Get-OptEnv "CD_DELIVERY_MODE" "local-docker-desktop"
         $p = @{
-            DockerImageSummaryPath = (Join-Path $artifactsFull "source-ci\docker-image-summary.json")
-            ExpectedGitSha         = (Get-ReqEnv "CD_EXPECTED_GIT_SHA")
-            KubernetesContext      = [string]$c.kubernetes_context
-            DeliveryMode           = $mode
-            RegistryAllowlistPath  = (Get-OptEnv "CD_REGISTRY_ALLOWLIST_PATH" (Join-Path $wsRoot "infra\cd\contracts\registry-allowlist.json"))
-            VerifyOnly             = $true
-            OutputJson             = (Join-Path $artifactsFull "image-traceability-summary.json")
+            DockerImageSummaryPath     = (Join-Path $artifactsFull "source-ci\docker-image-summary.json")
+            FrontendImageSummaryPath   = (Join-Path $artifactsFull "source-ci\frontend-image-summary.json")
+            ExpectedGitSha             = (Get-ReqEnv "CD_EXPECTED_GIT_SHA")
+            KubernetesContext          = [string]$c.kubernetes_context
+            DeliveryMode               = $mode
+            RegistryAllowlistPath      = (Get-OptEnv "CD_REGISTRY_ALLOWLIST_PATH" (Join-Path $wsRoot "infra\cd\contracts\registry-allowlist.json"))
+            VerifyOnly                 = $true
+            OutputJson                 = (Join-Path $artifactsFull "image-traceability-summary.json")
         }
         $kc = Get-OptEnv "CD_KUBECONFIG"
         if ($kc) { $p['KubeconfigPath'] = $kc }
@@ -268,20 +273,153 @@ switch ($step) {
         exit 0
     }
 
+    "prepare-terraform" {
+        $contractPath = Resolve-ApprovedContractPath
+        $c = Get-Content -LiteralPath $contractPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $p = @{
+            WorkspaceRoot     = $wsRoot
+            KubernetesContext = [string]$c.kubernetes_context
+            Namespace         = [string]$c.namespace_name
+            PostgresPvcName   = [string]$c.postgres_pvc_name
+            OutputJson        = (Join-Path $artifactsFull "terraform-baseline-summary.json")
+        }
+        $kc = Get-OptEnv "CD_KUBECONFIG"
+        if ($kc) { $p['KubeconfigPath'] = $kc }
+        $stateDir = Get-OptEnv "CD_TERRAFORM_STATE_DIR"
+        if ($stateDir) { $p['StateDir'] = $stateDir }
+        if ((Get-OptEnv "CD_APPLY_TERRAFORM_BASELINE" "false") -eq "true") {
+            if ((Get-OptEnv "CD_DRY_RUN_ONLY" "true") -eq "true") {
+                throw "REFUS TERRAFORM : application du socle interdite lorsque CD_DRY_RUN_ONLY=true."
+            }
+            $p['ApplyBaseline'] = $true
+        }
+        Invoke-ScriptChecked -ScriptFile "cd-prepare-terraform.ps1" -NamedParams $p
+        exit 0
+    }
+
+    "check-deployment-state" {
+        $contractPath = Resolve-ApprovedContractPath
+        $c = Get-Content -LiteralPath $contractPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $outPath = Join-Path $artifactsFull "deployment-state-summary.json"
+        $namespaceArgs = @("--context", [string]$c.kubernetes_context, "get", "namespace", [string]$c.namespace_name, "-o", "name")
+        if (-not [string]::IsNullOrWhiteSpace((Get-OptEnv "CD_KUBECONFIG"))) {
+            $namespaceArgs = @("--kubeconfig", (Get-OptEnv "CD_KUBECONFIG")) + $namespaceArgs
+        }
+        $nsOut = & kubectl @namespaceArgs 2>&1
+        $nsCode = $LASTEXITCODE
+        $nsText = (($nsOut | ForEach-Object { "$_" }) -join "`n")
+        $bootstrapRequired = $false
+        if ($nsCode -ne 0) {
+            if ($nsText -match '(?i)not found') { $bootstrapRequired = $true }
+            else { throw "REFUS ETAT CLUSTER : lecture du namespace cible impossible (contexte explicite, aucun objet modifie). $nsText" }
+        } else {
+            $depArgs = @("--context", [string]$c.kubernetes_context, "-n", [string]$c.namespace_name, "get", "deployment", "smartcampus", "-o", "name")
+            if (-not [string]::IsNullOrWhiteSpace((Get-OptEnv "CD_KUBECONFIG"))) {
+                $depArgs = @("--kubeconfig", (Get-OptEnv "CD_KUBECONFIG")) + $depArgs
+            }
+            $depOut = & kubectl @depArgs 2>&1
+            $depCode = $LASTEXITCODE
+            $depText = (($depOut | ForEach-Object { "$_" }) -join "`n")
+            if ($depCode -ne 0) {
+                if ($depText -match '(?i)not found') { $bootstrapRequired = $true }
+                else { throw "REFUS ETAT CLUSTER : lecture du Deployment smartcampus impossible (aucun objet modifie). $depText" }
+            }
+        }
+        $summary = [ordered]@{
+            generatedAtUtc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            passed = $true
+            kubernetesContext = [string]$c.kubernetes_context
+            namespace = [string]$c.namespace_name
+            bootstrapRequired = $bootstrapRequired
+            clusterWriteExecuted = $false
+        }
+        $summary | ConvertTo-Json -Depth 4 | Set-Content -Path $outPath -Encoding UTF8
+        Write-Output "[PASS] Etat de deploiement lu : bootstrapRequired=$bootstrapRequired (aucune ecriture)."
+        exit 0
+    }
+
+    "render-kustomize" {
+        $contractPath = Resolve-ApprovedContractPath
+        $c = Get-Content -LiteralPath $contractPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $imgTrace = Get-Content -LiteralPath (Join-Path $artifactsFull "image-traceability-summary.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+        $p = @{
+            ImageRef = [string]$imgTrace.deployImageRef
+            FrontendImageRef = [string]$imgTrace.frontendDeployImageRef
+            WorkspaceRoot = $wsRoot
+            Namespace = [string]$c.namespace_name
+            PostgresPvcName = [string]$c.postgres_pvc_name
+            KubernetesContext = [string]$c.kubernetes_context
+            RenderOnly = $true
+            OutputYamlPath = (Join-Path $artifactsFull "rendered-kustomize.yaml")
+        }
+        $kustomizeScript = Join-Path $wsRoot "infra/k8s/scripts/deploy-terraform-lab.ps1"
+        Invoke-ScriptChecked -ScriptFile $kustomizeScript -NamedParams $p
+        $plan = [ordered]@{
+            generatedAtUtc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            mode = "BOOTSTRAP_RENDER_ONLY"
+            passed = $true
+            clusterWriteExecuted = $false
+            kubernetesContext = [string]$c.kubernetes_context
+            namespace = [string]$c.namespace_name
+            previousRevision = ""
+            previousResourceVersion = ""
+            previousImageRef = "initialisation"
+        }
+        $plan | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $artifactsFull "deploy-plan-summary.json") -Encoding UTF8
+        exit 0
+    }
+
+    "apply-kustomize-bootstrap" {
+        $contractPath = Resolve-ApprovedContractPath
+        $c = Get-Content -LiteralPath $contractPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $imgTrace = Get-Content -LiteralPath (Join-Path $artifactsFull "image-traceability-summary.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+        $receiptPath = Join-Path $artifactsFull "mutation-receipt.json"
+        $receipt = [ordered]@{
+            generatedAtUtc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            operationId = (Get-ReqEnv "CD_OPERATION_ID")
+            mutationState = "APPLY_UNCERTAIN"
+            clusterWriteConfirmed = $false
+            note = "Bootstrap Kustomize commence apres Terraform; aucun rollback automatique de l'infrastructure ou de PostgreSQL."
+        }
+        $receipt | ConvertTo-Json -Depth 4 | Set-Content -Path $receiptPath -Encoding UTF8
+        $p = @{
+            ImageRef = [string]$imgTrace.deployImageRef
+            FrontendImageRef = [string]$imgTrace.frontendDeployImageRef
+            WorkspaceRoot = $wsRoot
+            Namespace = [string]$c.namespace_name
+            PostgresPvcName = [string]$c.postgres_pvc_name
+            KubernetesContext = [string]$c.kubernetes_context
+            OutputYamlPath = (Join-Path $artifactsFull "rendered-kustomize.yaml")
+        }
+        $kc = Get-OptEnv "CD_KUBECONFIG"
+        if ($kc) { $p['KubeconfigPath'] = $kc }
+        $kustomizeScript = Join-Path $wsRoot "infra/k8s/scripts/deploy-terraform-lab.ps1"
+        $savedKubeconfig = $env:KUBECONFIG
+        if ($kc) { $env:KUBECONFIG = $kc }
+        try {
+            Invoke-ScriptChecked -ScriptFile $kustomizeScript -NamedParams $p
+        } finally {
+            $env:KUBECONFIG = $savedKubeconfig
+        }
+        exit 0
+    }
+
     "plan-deploy" {
         $contractPath = Resolve-ApprovedContractPath
         $imgTrace = Get-Content -LiteralPath (Join-Path $artifactsFull "image-traceability-summary.json") -Raw -Encoding UTF8 | ConvertFrom-Json
         $p = @{
-            ContractPath        = $contractPath
-            DeployImageRef      = [string]$imgTrace.deployImageRef
-            ExpectedPodDigest   = [string]$imgTrace.expectedPodDigest
-            GitCommitSha        = (Get-ReqEnv "CD_EXPECTED_GIT_SHA")
-            SourceCiBuildNumber = (Get-ReqEnv "CD_SOURCE_CI_BUILD_NUMBER")
-            OperationId         = (Get-ReqEnv "CD_OPERATION_ID")
-            WorkspaceRoot       = $wsRoot
-            PreviousReleasePath = (Join-Path $artifactsFull "previous-release.json")
-            OutputJson          = (Join-Path $artifactsFull "deploy-plan-summary.json")
-            PlanOnly            = $true
+            ContractPath             = $contractPath
+            DeployImageRef           = [string]$imgTrace.deployImageRef
+            ExpectedPodDigest        = [string]$imgTrace.expectedPodDigest
+            FrontendDeployImageRef   = [string]$imgTrace.frontendDeployImageRef
+            FrontendExpectedPodDigest = [string]$imgTrace.frontendExpectedPodDigest
+            GitCommitSha             = (Get-ReqEnv "CD_EXPECTED_GIT_SHA")
+            SourceCiBuildNumber      = (Get-ReqEnv "CD_SOURCE_CI_BUILD_NUMBER")
+            OperationId              = (Get-ReqEnv "CD_OPERATION_ID")
+            WorkspaceRoot            = $wsRoot
+            PreviousReleasePath      = (Join-Path $artifactsFull "previous-release.json")
+            OutputJson               = (Join-Path $artifactsFull "deploy-plan-summary.json")
+            PlanOnly                 = $true
         }
         $kc = Get-OptEnv "CD_KUBECONFIG"
         if ($kc) { $p['KubeconfigPath'] = $kc }
@@ -302,6 +440,8 @@ switch ($step) {
             ContractPath                = $contractPath
             DeployImageRef              = [string]$imgTrace.deployImageRef
             ExpectedPodDigest           = [string]$imgTrace.expectedPodDigest
+            FrontendDeployImageRef      = [string]$imgTrace.frontendDeployImageRef
+            FrontendExpectedPodDigest   = [string]$imgTrace.frontendExpectedPodDigest
             GitCommitSha                = (Get-ReqEnv "CD_EXPECTED_GIT_SHA")
             SourceCiBuildNumber         = (Get-ReqEnv "CD_SOURCE_CI_BUILD_NUMBER")
             OperationId                 = (Get-ReqEnv "CD_OPERATION_ID")

@@ -65,6 +65,7 @@ if ($env:MOCK_KUBECTL_LOG) {
 }
 
 if ($Rest.Count -ge 1 -and $Rest[0] -eq "kustomize") {
+    $mockSha = if ($env:MOCK_IMAGE_SHA) { $env:MOCK_IMAGE_SHA } else { "4193e2a56360b763de40a39d60f18a1f1ba0e8bd" }
     @"
 apiVersion: v1
 kind: ConfigMap
@@ -107,7 +108,7 @@ spec:
         runAsNonRoot: true
       containers:
         - name: smartcampus
-          image: smartcampus-backend:sha-4193e2a56360b763de40a39d60f18a1f1ba0e8bd
+          image: smartcampus-backend:sha-$mockSha
           securityContext:
             readOnlyRootFilesystem: true
           resources:
@@ -128,6 +129,34 @@ metadata:
   name: smartcampus
   namespace: smartcampus-test
 "@
+    if ($env:MOCK_INCLUDE_FRONTEND -eq "true") {
+        @"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: smartcampus-frontend
+  namespace: smartcampus-test
+spec:
+  replicas: 2
+  template:
+    spec:
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: smartcampus-frontend
+          image: smartcampus-frontend:sha-$mockSha
+          readinessProbe:
+            httpGet:
+              path: /
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: smartcampus-frontend
+  namespace: smartcampus-test
+"@
+    }
     exit 0
 }
 
@@ -222,7 +251,7 @@ if ($joined -match 'create secret generic smartcampus-db-secret') {
         }
     }
 }
-if ($joined -match '\bapply -f -' -or $joined -match '\brollout status\b') {
+if ($joined -match '\bapply\b' -or $joined -match '\brollout status\b') {
     Write-Output "mock ok"
     exit 0
 }
@@ -251,7 +280,10 @@ function Invoke-DeployMocked {
         [string]$PgDeployExists = "false",
         [string]$PgPodsExist = "false",
         [string]$CreateSecretMode = "ok",
-        [switch]$AllowInitialSecretCreation
+        [string]$FrontendImageRef = "",
+        [string]$IncludeFrontend = "false",
+        [switch]$AllowInitialSecretCreation,
+        [switch]$DryRun
     )
     $caseId = [Guid]::NewGuid().ToString("N").Substring(0, 8)
     $logFile = Join-Path $tempRoot "kubectl-$caseId.log"
@@ -267,6 +299,8 @@ function Invoke-DeployMocked {
         $env:MOCK_PG_DEPLOY_EXISTS = $PgDeployExists
         $env:MOCK_PG_PODS_EXIST = $PgPodsExist
         $env:MOCK_CREATE_SECRET_MODE = $CreateSecretMode
+        $env:MOCK_INCLUDE_FRONTEND = $IncludeFrontend
+        $env:MOCK_IMAGE_SHA = "4193e2a56360b763de40a39d60f18a1f1ba0e8bd"
 
         $argsList = @(
             "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
@@ -277,6 +311,12 @@ function Invoke-DeployMocked {
             "-PostgresPvcName", "postgres-data",
             "-KubernetesContext", "docker-desktop"
         )
+        if (-not [string]::IsNullOrWhiteSpace($FrontendImageRef)) {
+            $argsList += @("-FrontendImageRef", $FrontendImageRef)
+        }
+        if ($DryRun) {
+            $argsList += "-DryRun"
+        }
         if ($AllowInitialSecretCreation) {
             $argsList += "-AllowInitialSecretCreation"
         }
@@ -297,14 +337,14 @@ function Invoke-DeployMocked {
 
         return [PSCustomObject]@{
             ExitCode           = $code
-            Output             = ((($out | ForEach-Object { "$_" }) -join " ") -replace '\s+', ' ')
+            Output             = ((($out | ForEach-Object { "$_" }) -join " ") -replace '\x1b\[[0-9;]*m', '' -replace '\s+', ' ')
             KubectlCalls       = $calls
             RecordedSecretFile = $recordedSecretFile
             TempFileCleaned    = (-not $tempStillExists) -and (-not $tempDirStillExists)
         }
     } finally {
         $env:PATH = $savedPath
-        Remove-Item Env:MOCK_KUBECTL_LOG,Env:MOCK_SECRET_FILE_RECORD,Env:MOCK_GET_SECRET_MODE,Env:MOCK_PG_DEPLOY_EXISTS,Env:MOCK_PG_PODS_EXIST,Env:MOCK_CREATE_SECRET_MODE -ErrorAction SilentlyContinue
+        Remove-Item Env:MOCK_KUBECTL_LOG,Env:MOCK_SECRET_FILE_RECORD,Env:MOCK_GET_SECRET_MODE,Env:MOCK_PG_DEPLOY_EXISTS,Env:MOCK_PG_PODS_EXIST,Env:MOCK_CREATE_SECRET_MODE,Env:MOCK_INCLUDE_FRONTEND,Env:MOCK_IMAGE_SHA -ErrorAction SilentlyContinue
     }
 }
 
@@ -356,6 +396,14 @@ try {
 
     $r9c = Invoke-DeployMocked -GetSecretMode "ambiguous_exec_notfound" -AllowInitialSecretCreation
     Assert-Case "Secret-9c Erreur ambigue (plugin not found) jamais assimilee au Secret absent" ($r9c.ExitCode -ne 0 -and $r9c.KubectlCalls -notmatch 'create secret' -and $r9c.Output -match 'ERREUR KUBECTL \(OtherError\)') "exit=$($r9c.ExitCode)"
+
+    # 9d. Frontend + meme SHA + dry-run server (aucune ecriture ni rollout)
+    $sha = "4193e2a56360b763de40a39d60f18a1f1ba0e8bd"
+    $r9d = Invoke-DeployMocked -GetSecretMode "exists" -IncludeFrontend "true" -FrontendImageRef "smartcampus-frontend:sha-$sha" -DryRun
+    Assert-Case "Frontend-1 Dry-run server avec images du meme SHA (aucune ecriture)" ($r9d.ExitCode -eq 0 -and $r9d.KubectlCalls -match 'apply --dry-run=server' -and $r9d.KubectlCalls -notmatch 'rollout status' -and $r9d.Output -match 'Image Frontend reelle injectee' -and $r9d.Output -match 'Dry-run server termine') "exit=$($r9d.ExitCode)"
+
+    $r9e = Invoke-DeployMocked -GetSecretMode "exists" -IncludeFrontend "true" -FrontendImageRef "smartcampus-frontend:sha-0000000000000000000000000000000000000000"
+    Assert-Case "Frontend-2 Refus si SHA frontend different du backend" ($r9e.ExitCode -ne 0 -and $r9e.Output -match 'doivent porter le' -and $r9e.Output -match 'tag SHA immuable') "exit=$($r9e.ExitCode)"
 
     # 10. Controle non destructif + analyse syntaxique PowerShell 5.1 de la section 8 (README)
     $readmeText = Get-Content -LiteralPath $tfReadme -Raw

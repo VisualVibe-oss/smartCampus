@@ -1,0 +1,94 @@
+---
+# ==============================================================================
+# SmartCampus — Bootstrap local reproductible (INDEPENDANT DE JENKINS)
+#
+# Prepare une nouvelle machine Linux prise en charge avant la premiere execution
+# de Jenkins : distribution, paquets systeme, Java 17/21, Git, Node.js,
+# PowerShell 7, Terraform, kubectl, Docker, controleur Jenkins a 0 exécuteur et
+# compte de service separe pour l'agent (label smartcampus-local).
+#
+# NE FAIT JAMAIS : terraform apply, kubectl apply, terraform destroy,
+# installation/mise a jour des outils a chaque build CI, lecture/affichage de
+# credentials, tokens, kubeconfig ou mots de passe.
+#
+# Elevation necessaire pour une execution reelle :
+#   ansible-playbook -i inventory/hosts.ini site.yml --become --ask-become-pass \
+#     --ask-vault-pass        # si group_vars/all/vault.yml chiffre est present
+# ==============================================================================
+
+- name: "SmartCampus | Preparer la machine locale (bootstrap Jenkins + agent)"
+  hosts: local
+  connection: local
+  gather_facts: true
+  any_errors_fatal: true
+
+  pre_tasks:
+    - name: "Bootstrap | Afficher la cible strictement locale"
+      ansible.builtin.debug:
+        msg: >-
+          Cible locale : {{ inventory_hostname }} ({{ ansible_facts.distribution }}
+          {{ ansible_facts.distribution_version }}, {{ ansible_facts.architecture }})
+          — contexte K8s={{ smartcampus_kubernetes_context }},
+          namespace={{ smartcampus_namespace }}, mode check={{ ansible_check_mode }}
+      tags: [always]
+
+  roles:
+    - role: preflight
+      tags: [always]
+    - role: system
+      tags: [system]
+    - role: java
+      tags: [system, tools]
+    - role: tools
+      tags: [tools]
+    - role: docker
+      tags: [docker, tools]
+    - role: jenkins
+      tags: [jenkins]
+    - role: agent
+      tags: [agent, docker, jenkins]
+
+  post_tasks:
+    - name: "Bootstrap | Rappel des limites du mode --check"
+      ansible.builtin.debug:
+        msg: >-
+          MODE --check : aucune installation ni modification systeme effectuee.
+          Ne sont pas verifies en --check : la validite du secret JNLP, la connexion
+          reelle de l'agent Jenkins, l'acces effectif au daemon Docker, le contexte
+          kubectl docker-desktop ni le telechargement de agent.jar.
+          Relancer sans --check avec --become --ask-become-pass pour une execution reelle.
+      when: ansible_check_mode
+      tags: [always]
+
+    - name: "Bootstrap | Resume de fin d'installation"
+      ansible.builtin.debug:
+        msg: >-
+          Bootstrap termine. Controleur Jenkins : {{ jenkins_controller_url }}
+          (0 exécuteur). Agent : {{ jenkins_agent_name }} / label
+          '{{ jenkins_agent_label }}' (compte {{ jenkins_agent_user }}).
+          Etat Terraform prive : {{ smartcampus_tf_state_dir }}.
+          Consulter infra/ansible/README.md pour la procedure manuelle du secret
+          JNLP et le demarrage de l'agent.
+      when: not ansible_check_mode
+      tags: [always]
+
+  handlers:
+    - name: "Reload systemd daemon"
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      listen: "Reload systemd daemon"
+
+    - name: "Restart Jenkins controller"
+      ansible.builtin.systemd_service:
+        name: jenkins
+        state: restarted
+        enabled: true
+      listen: "Restart Jenkins controller"
+
+    - name: "Restart SmartCampus local agent"
+      ansible.builtin.systemd_service:
+        name: "{{ jenkins_agent_service_name }}"
+        state: restarted
+        enabled: true
+      listen: "Restart SmartCampus local agent"
+

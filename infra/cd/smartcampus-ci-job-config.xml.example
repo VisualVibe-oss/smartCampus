@@ -1,0 +1,55 @@
+<?xml version='1.1' encoding='UTF-8'?>
+<!--
+  Exemple de configuration Jenkins pour SmartCampus-CI.
+  Job Pipeline SCM borne a main, Poll SCM toutes les 5 minutes, sans decouverte PR/forks.
+  Le Jenkinsfile lui-meme impose le label smartcampus-windows-local.
+  Cette configuration reste inactive tant qu'elle n'est pas appliquee dans Jenkins.
+-->
+<flow-definition plugin="workflow-job">
+  <actions/>
+  <description>CI SmartCampus sur l'agent Windows local smartcampus-windows-local. Scrute origin/main toutes les 5 minutes. Aucun build PR/fork non fiable.</description>
+  <keepDependencies>false</keepDependencies>
+  <properties>
+    <hudson.model.ParametersDefinitionProperty>
+      <parameterDefinitions>
+        <hudson.model.BooleanParameterDefinition>
+          <name>RUN_CONTROLLED_FAILURE_DRILL</name>
+          <defaultValue>false</defaultValue>
+          <description>Scenario d'echec controle, reserve a une execution manuelle.</description>
+        </hudson.model.BooleanParameterDefinition>
+        <hudson.model.BooleanParameterDefinition>
+          <name>TRIGGER_CD_HANDOFF</name>
+          <defaultValue>true</defaultValue>
+          <description>Transmet le build SUCCESS eligible sur main a SmartCampus-CD.</description>
+        </hudson.model.BooleanParameterDefinition>
+      </parameterDefinitions>
+    </hudson.model.ParametersDefinitionProperty>
+  </properties>
+  <definition class="org.jenkinsci.plugins.workflow.cps.CpsScmFlowDefinition" plugin="workflow-cps">
+    <scm class="hudson.plugins.git.GitSCM" plugin="git">
+      <configVersion>2</configVersion>
+      <userRemoteConfigs>
+        <hudson.plugins.git.UserRemoteConfig>
+          <url>https://github.com/VisualVibe-oss/smartCampus.git</url>
+        </hudson.plugins.git.UserRemoteConfig>
+      </userRemoteConfigs>
+      <branches>
+        <hudson.plugins.git.BranchSpec>
+          <name>*/main</name>
+        </hudson.plugins.git.BranchSpec>
+      </branches>
+      <doGenerateSubmoduleConfigurations>false</doGenerateSubmoduleConfigurations>
+      <submoduleCfg class="empty-list"/>
+      <extensions/>
+    </scm>
+    <scriptPath>backend/demo/Jenkinsfile</scriptPath>
+    <lightweight>true</lightweight>
+  </definition>
+  <triggers>
+    <hudson.triggers.SCMTrigger>
+      <spec>H/5 * * * *</spec>
+      <ignorePostCommitHooks>false</ignorePostCommitHooks>
+    </hudson.triggers.SCMTrigger>
+  </triggers>
+  <disabled>false</disabled>
+</flow-definition>

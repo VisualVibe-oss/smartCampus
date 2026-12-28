@@ -66,4 +66,8 @@ kubeconfig
 ci-artifacts/
 cd-artifacts/
 
+# Ansible : fichiers Vault chiffres / secrets locaux (ne jamais versionner)
+infra/ansible/group_vars/all/vault.yml
+**/*.vault
+
 **/photos/*

@@ -1,13 +1,17 @@
 // ==============================================================================
-// SmartCampus — Pipeline Jenkins de Livraison Continue (CD) Backend sur Kubernetes
+// SmartCampus — Pipeline Jenkins de Livraison Continue (CD) SmartCampus sur Kubernetes
 // Job recommande : SmartCampus-CD (distinct de SmartCampus-CI)
 // Script Path    : infra/cd/Jenkinsfile.cd (branche unique : */main)
 // Tickets Jira   : SC-47, SC-139, SC-140, SC-141, SC-142, SC-49 (Mission 30 / 30B)
 //
-// GARANTIES DE SECURITE (Mission 30B) :
+// GARANTIES DE SECURITE (Mission 30B / pipeline local) :
+//   - Execution EXCLUSIVEMENT sur l'agent Windows local
+//     'smartcampus-windows-local' (jamais 'built-in') :
+//     cet agent dispose du daemon Docker et du kubeconfig docker-desktop ; aucune
+//     PR/fork non fiable ne doit y etre lancee.
 //   - DRY_RUN_ONLY=true par defaut : aucune publication, aucune ecriture cluster
-//     ni aucun rollback lors d'un essai.
-//   - ZERO interpolation Groovy dans les blocs sh/powershell : toutes les donnees
+//     ni aucun rollback lors d'un essai (plan Terraform examine sans apply).
+//   - ZERO interpolation Groovy dans les blocs PowerShell : toutes les donnees
 //     transitent par variables d'environnement lues et validees par cd-invoke-step.ps1
 //     et cd-read-json-field.ps1.
 //   - Contrat cible choisi dans une liste positive fixe (TARGET_ENV=smartcampus-test).
@@ -23,7 +27,7 @@
 // ==============================================================================
 
 pipeline {
-    agent { label 'smartcampus-cd || smartcampus-ci || built-in' }
+    agent { label 'smartcampus-windows-local' }
 
     options {
         skipDefaultCheckout(true)
@@ -61,8 +65,8 @@ pipeline {
         )
         choice(
             name: 'DELIVERY_MODE',
-            choices: ['local-docker-desktop', 'registry'],
-            description: 'Mode image : local-docker-desktop (sans reconstruction) ou registry (bloque tant qu aucun registre prive n est autorise dans infra/cd/contracts/registry-allowlist.json).'
+            choices: ['local-docker-desktop'],
+            description: 'Cible strictement locale : images présentes dans le daemon Docker partagé avec Docker Desktop.'
         )
         booleanParam(
             name: 'DRY_RUN_ONLY',
@@ -100,6 +104,9 @@ pipeline {
             }
             steps {
                 script {
+                    if (isUnix()) {
+                        error('ENVIRONNEMENT NON SUPPORTE : SmartCampus-CD doit s executer sur un worker Windows.')
+                    }
                     env.CD_LOCK_ACQUIRED      = 'false'
                     env.CD_LOCK_OWNER         = "${env.JOB_NAME ?: 'SmartCampus-CD'}-b${env.BUILD_NUMBER ?: '0'}"
                     env.CD_OPERATION_ID       = "cd-b${env.BUILD_NUMBER ?: '0'}-${(params.EXPECTED_GIT_SHA ?: '0000000').take(7)}"
@@ -113,6 +120,7 @@ pipeline {
                     env.CD_ROLLBACK_STATUS    = 'NOT_NEEDED'
                     env.CD_SMOKE_STATUS       = 'SKIPPED'
                     env.CD_EXTERNAL_PUBLISHED = 'false'
+                    env.CD_BOOTSTRAP_REQUIRED = 'false'
 
                     // Garde-fous stricts avant tout checkout ou acces credentials
                     if ((env.CHANGE_ID != null && env.CHANGE_ID.trim() != '') || (env.CHANGE_FORK != null && env.CHANGE_FORK.trim() != '')) {
@@ -123,6 +131,9 @@ pipeline {
                     }
                     if (params.TARGET_ENV?.trim() != env.APPROVED_TARGET_ENV) {
                         error("REFUS CD : Cible '${params.TARGET_ENV}' absente de la liste positive approuvee.")
+                    }
+                    if (params.DELIVERY_MODE?.trim() != 'local-docker-desktop') {
+                        error('REFUS CD : seul le mode local-docker-desktop est autorise pour cette installation locale.')
                     }
                     if (!params.SOURCE_CI_BUILD_NUMBER?.trim() || !(params.SOURCE_CI_BUILD_NUMBER.trim() ==~ /^\d+$/)) {
                         error("REFUS CD : SOURCE_CI_BUILD_NUMBER obligatoire et numerique.")
@@ -146,7 +157,7 @@ pipeline {
                         CD_EXPECTED_GIT_SHA: params.EXPECTED_GIT_SHA.trim()
                     ])
 
-                    // Verification serveur cote Jenkins + telechargement obligatoire des 6 artefacts dont cd-release-manifest.json
+                    // Verification serveur cote Jenkins + telechargement obligatoire des 9 artefacts dont cd-release-manifest.json.
                     withCredentials([usernamePassword(
                         credentialsId: 'smartcampus-jenkins-ci-reader',
                         usernameVariable: 'JENKINS_CI_READER_USER',
@@ -194,27 +205,42 @@ pipeline {
                         ])
                     }
 
-                    env.CD_DEPLOY_IMAGE_REF    = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/image-traceability-summary.json", 'deployImageRef')
-                    env.CD_EXPECTED_POD_DIGEST = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/image-traceability-summary.json", 'expectedPodDigest')
-                    env.CD_EXTERNAL_PUBLISHED  = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/image-traceability-summary.json", 'externalRegistryPublish')
+                    env.CD_DEPLOY_IMAGE_REF           = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/image-traceability-summary.json", 'deployImageRef')
+                    env.CD_EXPECTED_POD_DIGEST        = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/image-traceability-summary.json", 'expectedPodDigest')
+                    env.CD_FRONTEND_DEPLOY_IMAGE_REF  = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/image-traceability-summary.json", 'frontendDeployImageRef')
+                    env.CD_FRONTEND_EXPECTED_DIGEST   = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/image-traceability-summary.json", 'frontendExpectedPodDigest')
+                    env.CD_EXTERNAL_PUBLISHED         = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/image-traceability-summary.json", 'externalRegistryPublish')
                 }
             }
         }
 
-        stage('3. Target Contract, RBAC & Server-Side Dry-Run') {
+        stage('3. Terraform Baseline Plan, Target Contract, RBAC & Server-Side Dry-Run') {
             options {
                 timeout(time: 5, unit: 'MINUTES')
             }
             steps {
                 script {
                     withCredentials([file(credentialsId: 'smartcampus-k8s-cd-kubeconfig', variable: 'CD_KUBECONFIG')]) {
-                        runCdStep('plan-deploy', [
-                            CD_TARGET_ENV               : params.TARGET_ENV.trim(),
-                            CD_EXPECTED_GIT_SHA         : params.EXPECTED_GIT_SHA.trim(),
-                            CD_SOURCE_CI_BUILD_NUMBER   : params.SOURCE_CI_BUILD_NUMBER.trim(),
-                            CD_OPERATION_ID             : env.CD_OPERATION_ID,
-                            CD_ALLOW_IDEMPOTENT_REDEPLOY: (params.ALLOW_IDEMPOTENT_REDEPLOY == true).toString()
+                        // Le socle Terraform est planifie avec un etat prive et durable.
+                        // L'application reste reservee a l'etape approuvee (DRY_RUN_ONLY=false).
+                        runCdStep('prepare-terraform', [
+                            CD_TARGET_ENV: params.TARGET_ENV.trim(),
+                            CD_DRY_RUN_ONLY: params.DRY_RUN_ONLY.toString(),
+                            CD_APPLY_TERRAFORM_BASELINE: 'false'
                         ])
+                        runCdStep('check-deployment-state', [CD_TARGET_ENV: params.TARGET_ENV.trim()])
+                        env.CD_BOOTSTRAP_REQUIRED = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/deployment-state-summary.json", 'bootstrapRequired')
+                        if (env.CD_BOOTSTRAP_REQUIRED == 'true') {
+                            runCdStep('render-kustomize', [CD_TARGET_ENV: params.TARGET_ENV.trim()])
+                        } else {
+                            runCdStep('plan-deploy', [
+                                CD_TARGET_ENV               : params.TARGET_ENV.trim(),
+                                CD_EXPECTED_GIT_SHA         : params.EXPECTED_GIT_SHA.trim(),
+                                CD_SOURCE_CI_BUILD_NUMBER   : params.SOURCE_CI_BUILD_NUMBER.trim(),
+                                CD_OPERATION_ID             : env.CD_OPERATION_ID,
+                                CD_ALLOW_IDEMPOTENT_REDEPLOY: (params.ALLOW_IDEMPOTENT_REDEPLOY == true).toString()
+                            ])
+                        }
                     }
                     if (params.DRY_RUN_ONLY == true) {
                         env.CD_OUTCOME        = 'DRY_RUN_SUCCEEDED'
@@ -240,13 +266,15 @@ pipeline {
                     def planPrevRv  = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/deploy-plan-summary.json", 'previousResourceVersion')
                     env.CD_APPROVER = input(
                         id: 'cd-approval-gate',
-                        message: """Valider la livraison backend SmartCampus sur ${planCtx} / ${planNs} ?
+                        message: """Valider la livraison SmartCampus sur ${planCtx} / ${planNs} ?
 - Operation ID      : ${env.CD_OPERATION_ID}
 - Commit SHA        : ${params.EXPECTED_GIT_SHA.trim()}
 - Build CI source   : ${params.SOURCE_CI_JOB} #${params.SOURCE_CI_BUILD_NUMBER} (${env.SOURCE_CI_BUILD_URL})
 - Image cible       : ${env.CD_DEPLOY_IMAGE_REF} (${env.CD_EXPECTED_POD_DIGEST})
-- Etat actuel cible : ${planPrevImg} (rev=${planPrevRev}, rv=${planPrevRv})
-- Validation serveur: --dry-run=server PASS""",
+- Image frontend    : ${env.CD_FRONTEND_DEPLOY_IMAGE_REF} (${env.CD_FRONTEND_EXPECTED_DIGEST})
+- Etat actuel cible : ${planPrevImg} (rev=${planPrevRev}, rv=${planPrevRv}, bootstrap=${env.CD_BOOTSTRAP_REQUIRED})
+- Socle Terraform   : plan examine (aucune suppression/remplacement)
+- Validation       : ${env.CD_BOOTSTRAP_REQUIRED == 'true' ? 'rendu Kustomize local PASS; validation serveur apres socle' : '--dry-run=server PASS'}""",
                         ok: 'Approuver le deploiement',
                         submitterParameter: 'CD_APPROVER'
                     )
@@ -288,8 +316,45 @@ pipeline {
                             CD_TRUSTED_REPO_SLUG: env.TRUSTED_REPO_SLUG
                         ])
 
-                        // 5b. Si mode registre prive autorise dans la liste positive, publication UNIQUEMENT ici (post-approbation)
-                        if (params.DELIVERY_MODE == 'registry') {
+                        runCdStep('check-deployment-state', [CD_TARGET_ENV: params.TARGET_ENV.trim()])
+                        def bootstrapNow = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/deployment-state-summary.json", 'bootstrapRequired')
+                        if (bootstrapNow != env.CD_BOOTSTRAP_REQUIRED) {
+                            error('REFUS CHANGEMENT CONCURRENT : etat de bootstrap Kubernetes modifie depuis le plan approuve.')
+                        }
+                        if (env.CD_BOOTSTRAP_REQUIRED == 'true' && params.DELIVERY_MODE != 'local-docker-desktop') {
+                            error('REFUS BOOTSTRAP : la premiere initialisation accepte uniquement les images locales Docker Desktop.')
+                        }
+
+                        // L'approbation couvre aussi le socle namespace/PVC.
+                        // Le script recalcule son plan et refuse toute suppression/remplacement.
+                        withCredentials([file(credentialsId: 'smartcampus-k8s-cd-kubeconfig', variable: 'CD_KUBECONFIG')]) {
+                            runCdStep('prepare-terraform', [
+                                CD_TARGET_ENV: params.TARGET_ENV.trim(),
+                                CD_DRY_RUN_ONLY: 'false',
+                                CD_APPLY_TERRAFORM_BASELINE: 'true'
+                            ])
+                        }
+
+                        // 5b. Premier deploiement : appliquer tout le rendu Kustomize (PostgreSQL + backend + frontend).
+                        if (env.CD_BOOTSTRAP_REQUIRED == 'true') {
+                            withCredentials([file(credentialsId: 'smartcampus-k8s-cd-kubeconfig', variable: 'CD_KUBECONFIG')]) {
+                                runCdStep('verify-image-only', [
+                                    CD_TARGET_ENV      : params.TARGET_ENV.trim(),
+                                    CD_EXPECTED_GIT_SHA: params.EXPECTED_GIT_SHA.trim(),
+                                    CD_DELIVERY_MODE   : 'local-docker-desktop'
+                                ])
+                                env.CD_DEPLOY_IMAGE_REF          = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/image-traceability-summary.json", 'deployImageRef')
+                                env.CD_EXPECTED_POD_DIGEST       = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/image-traceability-summary.json", 'expectedPodDigest')
+                                env.CD_FRONTEND_DEPLOY_IMAGE_REF = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/image-traceability-summary.json", 'frontendDeployImageRef')
+                                env.CD_FRONTEND_EXPECTED_DIGEST  = readJsonFieldSafe("${env.CD_ARTIFACTS_DIR}/image-traceability-summary.json", 'frontendExpectedPodDigest')
+                                runCdStep('apply-kustomize-bootstrap', [
+                                    CD_TARGET_ENV: params.TARGET_ENV.trim(),
+                                    CD_OPERATION_ID: env.CD_OPERATION_ID
+                                ])
+                            }
+                            env.CD_MUTATION_STATE = 'APPLY_UNCERTAIN'
+                        // 5c. Sur une cible déjà initialisée, publier (si autorisé) ou vérifier les deux images.
+                        } else if (params.DELIVERY_MODE == 'registry') {
                             runCdStep('check-registry-policy', [
                                 CD_DELIVERY_MODE: 'registry'
                             ])
@@ -317,7 +382,7 @@ pipeline {
                             }
                         }
 
-                        // 5c. Application ciblee (verifie en interne que revision/resourceVersion/image n'ont pas derive)
+                        // 5d. Application ciblee; en bootstrap, ajoute la provenance CI après le déploiement complet.
                         withCredentials([file(credentialsId: 'smartcampus-k8s-cd-kubeconfig', variable: 'CD_KUBECONFIG')]) {
                             runCdStep('apply-deploy', [
                                 CD_TARGET_ENV               : params.TARGET_ENV.trim(),
@@ -325,7 +390,7 @@ pipeline {
                                 CD_SOURCE_CI_BUILD_NUMBER   : params.SOURCE_CI_BUILD_NUMBER.trim(),
                                 CD_OPERATION_ID             : env.CD_OPERATION_ID,
                                 CD_DRY_RUN_ONLY             : 'false',
-                                CD_ALLOW_IDEMPOTENT_REDEPLOY: (params.ALLOW_IDEMPOTENT_REDEPLOY == true).toString()
+                                CD_ALLOW_IDEMPOTENT_REDEPLOY: ((params.ALLOW_IDEMPOTENT_REDEPLOY == true || env.CD_BOOTSTRAP_REQUIRED == 'true')).toString()
                             ])
                         }
                         env.CD_MUTATION_STATE = 'DEPLOY_SUCCEEDED'
@@ -443,8 +508,11 @@ pipeline {
   "externalRegistryPublish": ${env.CD_EXTERNAL_PUBLISHED == 'true'},
   "deployImageRef": "${env.CD_DEPLOY_IMAGE_REF ?: ''}",
   "expectedPodDigest": "${env.CD_EXPECTED_POD_DIGEST ?: ''}",
+  "frontendDeployImageRef": "${env.CD_FRONTEND_DEPLOY_IMAGE_REF ?: ''}",
+  "frontendExpectedPodDigest": "${env.CD_FRONTEND_EXPECTED_DIGEST ?: ''}",
   "targetContext": "${env.CD_TARGET_CONTEXT ?: ''}",
   "targetNamespace": "${env.CD_TARGET_NAMESPACE ?: ''}",
+  "bootstrapRequired": ${env.CD_BOOTSTRAP_REQUIRED == 'true'},
   "dryRunOnly": ${params.DRY_RUN_ONLY == true},
   "approver": "${env.CD_APPROVER ?: 'not-approved'}",
   "outcome": "${env.CD_OUTCOME ?: 'UNKNOWN'}",
@@ -482,7 +550,7 @@ def readJsonFieldSafe(String jsonPath, String fieldName) {
                 returnStdout: true
             )
         } else {
-            out = powershell(
+            out = pwsh(
                 script: '''
                     $ErrorActionPreference = 'Stop'
                     & .\\backend\\scripts\\cd-read-json-field.ps1
@@ -510,7 +578,7 @@ def runCdStep(String stepName, Map extraEnv) {
                 pwsh -NoProfile -NonInteractive -File backend/scripts/cd-invoke-step.ps1
             '''
         } else {
-            powershell '''
+            pwsh '''
                 $ErrorActionPreference = 'Stop'
                 & .\\backend\\scripts\\cd-invoke-step.ps1
                 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

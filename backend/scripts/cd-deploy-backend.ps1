@@ -31,6 +31,14 @@ param(
 
     [Parameter(Mandatory = $true)]
     [ValidateNotNullOrEmpty()]
+    [string]$FrontendDeployImageRef,
+
+    [Parameter(Mandatory = $true)]
+    [ValidateNotNullOrEmpty()]
+    [string]$FrontendExpectedPodDigest,
+
+    [Parameter(Mandatory = $true)]
+    [ValidateNotNullOrEmpty()]
     [string]$GitCommitSha,
 
     [Parameter(Mandatory = $true)]
@@ -52,6 +60,7 @@ param(
     [switch]$AllowIdempotentRedeploy,
     [switch]$SkipFlywayCheck,
     [int]$RolloutTimeoutSeconds = 240,
+    [int]$FrontendRolloutTimeoutSeconds = 180,
     [int]$RequestTimeoutSeconds = 15
 )
 
@@ -213,12 +222,18 @@ function Test-CdRbacPermissions {
         @{ Verb = "get";    Resource = "deployments.apps/smartcampus";             Subresource = "";     Namespaced = $true;  Label = "get deployment/smartcampus" },
         @{ Verb = "patch";  Resource = "deployments.apps/smartcampus";             Subresource = "";     Namespaced = $true;  Label = "patch deployment/smartcampus" },
         @{ Verb = "update"; Resource = "deployments.apps/smartcampus";             Subresource = "";     Namespaced = $true;  Label = "update deployment/smartcampus" },
+        @{ Verb = "get";    Resource = "deployments.apps/smartcampus-frontend";    Subresource = "";     Namespaced = $true;  Label = "get deployment/smartcampus-frontend" },
+        @{ Verb = "patch";  Resource = "deployments.apps/smartcampus-frontend";    Subresource = "";     Namespaced = $true;  Label = "patch deployment/smartcampus-frontend" },
+        @{ Verb = "update"; Resource = "deployments.apps/smartcampus-frontend";    Subresource = "";     Namespaced = $true;  Label = "update deployment/smartcampus-frontend" },
+        @{ Verb = "create"; Resource = "deployments.apps";                         Subresource = "";     Namespaced = $true;  Label = "create deployments (premiere installation)" },
         @{ Verb = "list";   Resource = "deployments.apps";                         Subresource = "";     Namespaced = $true;  Label = "list deployments (rollout status)" },
         @{ Verb = "watch";  Resource = "deployments.apps";                         Subresource = "";     Namespaced = $true;  Label = "watch deployments (rollout status)" },
         @{ Verb = "get";    Resource = "deployments.apps/postgres";                Subresource = "";     Namespaced = $true;  Label = "get deployment/postgres" },
         @{ Verb = "list";   Resource = "replicasets.apps";                         Subresource = "";     Namespaced = $true;  Label = "list replicasets" },
         @{ Verb = "list";   Resource = "pods";                                     Subresource = "";     Namespaced = $true;  Label = "list pods" },
         @{ Verb = "get";    Resource = "services/smartcampus";                     Subresource = "";     Namespaced = $true;  Label = "get service/smartcampus" },
+        @{ Verb = "get";    Resource = "services/smartcampus-frontend";            Subresource = "";     Namespaced = $true;  Label = "get service/smartcampus-frontend" },
+        @{ Verb = "create"; Resource = "services";                                 Subresource = "";     Namespaced = $true;  Label = "create services (premiere installation)" },
         @{ Verb = "get";    Resource = "configmaps/smartcampus-config";            Subresource = "";     Namespaced = $true;  Label = "get configmap/smartcampus-config" },
         @{ Verb = "get";    Resource = "secrets/smartcampus-db-secret";            Subresource = "";     Namespaced = $true;  Label = "get secret/smartcampus-db-secret" },
         @{ Verb = "get";    Resource = "persistentvolumeclaims/$PostgresPvcName";  Subresource = "";     Namespaced = $true;  Label = "get pvc/$PostgresPvcName" }
@@ -344,6 +359,22 @@ if ($isDigestRef -and $imgQualifier -ne $ExpectedPodDigest) {
     throw "REFUS IMAGE : Le digest '$imgQualifier' ne correspond pas a ExpectedPodDigest '$ExpectedPodDigest'."
 }
 
+$trimmedFeImg = $FrontendDeployImageRef.Trim()
+if ($FrontendExpectedPodDigest -notmatch '^sha256:[0-9a-f]{64}$') {
+    throw "REFUS IMAGE : FrontendExpectedPodDigest invalide : '$FrontendExpectedPodDigest'"
+}
+if ($trimmedFeImg -match '(?i)(:latest$|sha-replace-me)') {
+    throw "REFUS IMAGE : Tag frontend interdit ('$trimmedFeImg')."
+}
+if ($trimmedFeImg -notmatch '^([a-z0-9._/-]+):(sha-[0-9a-f]{40})$') {
+    throw "REFUS IMAGE : Reference frontend CD non conforme ('$trimmedFeImg'). Attendu '<repo>:sha-<40-hex>' du meme SHA que le backend."
+}
+$feRepoPart = $Matches[1]
+$feTagPart  = $Matches[2]
+if ($feTagPart -ne "sha-$GitCommitSha") {
+    throw "REFUS IMAGE : Le tag frontend '$feTagPart' ne correspond pas au GitCommitSha '$GitCommitSha' du backend."
+}
+
 # 2. Valider le contrat filtre Terraform
 $contract = Test-FilteredTerraformContract -Path $ContractPath
 $receipt['kubernetesContext'] = $contract.KubernetesContext
@@ -461,6 +492,25 @@ $prevDeployedAtAnn = if ($liveDep.metadata.annotations -and $liveDep.metadata.an
     [string]$liveDep.metadata.annotations.'smartcampus.io/deployed-at-utc'
 } else { "" }
 
+$prevFeImageRef = ""
+$prevFeDigest = ""
+$prevFeSha = ""
+$prevFeBuild = ""
+$prevFeAtUtc = ""
+$liveFeRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments ((Get-KubectlBaseArgs -Context $contract.KubernetesContext -Namespace $contract.Namespace) + @(
+    "get", "deployment", "smartcampus-frontend", "-o", "json", "--request-timeout=${RequestTimeoutSeconds}s"
+))
+if ($liveFeRes.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($liveFeRes.Output)) {
+    $liveFe = $liveFeRes.Output | ConvertFrom-Json
+    $prevFeImageRef = [string]$liveFe.spec.template.spec.containers[0].image
+    if ($liveFe.metadata.annotations) {
+        $prevFeDigest = [string]$liveFe.metadata.annotations.'smartcampus.io/deployed-image-id'
+        $prevFeSha    = [string]$liveFe.metadata.annotations.'smartcampus.io/deployed-git-sha'
+        $prevFeBuild  = [string]$liveFe.metadata.annotations.'smartcampus.io/deployed-ci-build'
+        $prevFeAtUtc  = [string]$liveFe.metadata.annotations.'smartcampus.io/deployed-at-utc'
+    }
+}
+
 # Verification anti-derive post-approbation (changement concurrent entre plan et application)
 if (-not [string]::IsNullOrWhiteSpace($ExpectedLiveRevision) -and $prevRevision -ne $ExpectedLiveRevision) {
     throw "REFUS CHANGEMENT CONCURRENT : La revision live de deployment/smartcampus ('$prevRevision') a change depuis le plan approuve ('$ExpectedLiveRevision'). Aucune ecriture effectuee ; generer un nouveau plan."
@@ -518,6 +568,11 @@ $previousSnapshot = [ordered]@{
     previousGitSha          = $prevShaAnn
     previousCiBuild         = $prevBuildAnn
     previousDeployedAtUtc   = $prevDeployedAtAnn
+    previousFrontendImageRef      = $prevFeImageRef
+    previousFrontendImageDigest   = $prevFeDigest
+    previousFrontendGitSha        = $prevFeSha
+    previousFrontendCiBuild       = $prevFeBuild
+    previousFrontendDeployedAtUtc = $prevFeAtUtc
     flywayVerified          = $flywayVerified
     flywayBefore            = if ($flywayBefore) {
         [ordered]@{
@@ -547,6 +602,8 @@ $tempOverlayDir = Join-Path (Split-Path -Parent $overlayDir) (".tmp-cd-render-" 
 New-Item -ItemType Directory -Path $tempOverlayDir -Force | Out-Null
 
 $targetDeploymentYaml = ""
+$targetBackendYaml = ""
+$targetFrontendYaml = ""
 try {
     $imageOverrideBlock = if ($isDigestRef) {
 @"
@@ -554,6 +611,9 @@ images:
   - name: smartcampus-backend
     newName: $imgRepoPart
     digest: $imgQualifier
+  - name: smartcampus-frontend
+    newName: $feRepoPart
+    newTag: $feTagPart
 "@
     } else {
 @"
@@ -561,6 +621,9 @@ images:
   - name: smartcampus-backend
     newName: $imgRepoPart
     newTag: $imgQualifier
+  - name: smartcampus-frontend
+    newName: $feRepoPart
+    newTag: $feTagPart
 "@
     }
 
@@ -587,6 +650,20 @@ patches:
           smartcampus.io/deployed-image-id: "$ExpectedPodDigest"
           smartcampus.io/deployed-at-utc: "$deployedAtUtc"
           smartcampus.io/cd-operation-id: "$OperationId"
+  - target:
+      kind: Deployment
+      name: smartcampus-frontend
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: smartcampus-frontend
+        annotations:
+          smartcampus.io/deployed-git-sha: "$GitCommitSha"
+          smartcampus.io/deployed-ci-build: "$SourceCiBuildNumber"
+          smartcampus.io/deployed-image-id: "$FrontendExpectedPodDigest"
+          smartcampus.io/deployed-at-utc: "$deployedAtUtc"
+          smartcampus.io/cd-operation-id: "$OperationId"
 "@
     Set-Content -Path (Join-Path $tempOverlayDir "kustomization.yaml") -Value $ephemeralKust -Encoding UTF8
     $kustRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments @("kustomize", $tempOverlayDir)
@@ -595,16 +672,20 @@ patches:
     }
     $allDocs = @($kustRes.Output -split '(?m)^---\s*$' | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 
-    $matchedDocs = @()
-    foreach ($d in $allDocs) {
-        if ($d -match '(?m)^kind:\s*Deployment\s*$' -and $d -match '(?m)^metadata:\r?\n(?:[ \t]+.+\r?\n)*?[ \t]+name:\s*smartcampus\s*$') {
-            $matchedDocs += $d
+    function Get-SingleDeploymentDoc {
+        param([string]$Name, [string[]]$Docs)
+        $matched = @($Docs | Where-Object {
+            $_ -match '(?m)^kind:\s*Deployment\s*$' -and
+            $_ -match "(?m)^metadata:\r?\n(?:[ \t]+.+\r?\n)*?[ \t]+name:\s*$([Regex]::Escape($Name))\s*$"
+        })
+        if ($matched.Count -ne 1) {
+            throw "REFUS PERIMETRE : Le rendu Kustomize doit produire exactement 1 Deployment '$Name' (trouve: $($matched.Count))."
         }
+        return $matched[0]
     }
-    if ($matchedDocs.Count -ne 1) {
-        throw "REFUS PERIMETRE : Le rendu Kustomize doit produire exactement 1 Deployment 'smartcampus' (trouve: $($matchedDocs.Count))."
-    }
-    $targetDeploymentYaml = $matchedDocs[0]
+    $targetBackendYaml  = Get-SingleDeploymentDoc -Name "smartcampus" -Docs $allDocs
+    $targetFrontendYaml = Get-SingleDeploymentDoc -Name "smartcampus-frontend" -Docs $allDocs
+    $targetDeploymentYaml = @($targetBackendYaml, $targetFrontendYaml) -join "`n---`n"
 } finally {
     if (Test-Path -LiteralPath $tempOverlayDir) {
         Remove-Item -LiteralPath $tempOverlayDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -613,7 +694,7 @@ patches:
 
 # 10. Verifier strictement le perimetre et les invariants de securite du manifeste cible
 $manifestChecks = @(
-    @{ Name = "Ressource unique Deployment";         Ok = (($targetDeploymentYaml -split '(?m)^---\s*$').Count -eq 1 -and $targetDeploymentYaml -match '(?m)^kind:\s*Deployment\s*$') },
+    @{ Name = "Exactement 2 Deployments cibles (backend + frontend)"; Ok = ((@($targetBackendYaml, $targetFrontendYaml) | Where-Object { $_ -match '(?m)^kind:\s*Deployment\s*$' }).Count -eq 2 -and $targetBackendYaml -notmatch '(?m)^---\s*$' -and $targetFrontendYaml -notmatch '(?m)^---\s*$') },
     @{ Name = "Aucun PVC dans le manifeste CD";      Ok = ($targetDeploymentYaml -notmatch '(?m)^kind:\s*PersistentVolumeClaim\s*$') },
     @{ Name = "Aucun Secret dans le manifeste CD";   Ok = ($targetDeploymentYaml -notmatch '(?m)^kind:\s*Secret\s*$') },
     @{ Name = "Aucun ConfigMap dans le manifeste CD";Ok = ($targetDeploymentYaml -notmatch '(?m)^kind:\s*ConfigMap\s*$') },
@@ -624,7 +705,13 @@ $manifestChecks = @(
     @{ Name = "3 replicas preserves";                Ok = ($targetDeploymentYaml -match '(?m)^\s+replicas:\s*3\s*$') },
     @{ Name = "Pod Security restricted preserve";    Ok = ($targetDeploymentYaml -match 'runAsNonRoot:\s*true' -and $targetDeploymentYaml -match 'allowPrivilegeEscalation:\s*false' -and $targetDeploymentYaml -match 'readOnlyRootFilesystem:\s*true' -and $targetDeploymentYaml -match 'RuntimeDefault') },
     @{ Name = "Sondes Actuator preservees";          Ok = ($targetDeploymentYaml -match '/actuator/health/readiness' -and $targetDeploymentYaml -match '/actuator/health/liveness') },
-    @{ Name = "References ConfigMap & Secret";       Ok = ($targetDeploymentYaml -match 'name:\s*smartcampus-config' -and $targetDeploymentYaml -match 'name:\s*smartcampus-db-secret') }
+    @{ Name = "References ConfigMap & Secret";       Ok = ($targetDeploymentYaml -match 'name:\s*smartcampus-config' -and $targetDeploymentYaml -match 'name:\s*smartcampus-db-secret') },
+    @{ Name = "Image Frontend exacte injectee";      Ok = ($targetFrontendYaml -match "(?m)^\s+image:\s*$([Regex]::Escape($trimmedFeImg))\s*$") },
+    @{ Name = "2 replicas Frontend preserves";       Ok = ($targetFrontendYaml -match '(?m)^\s+replicas:\s*2\s*$') },
+    @{ Name = "Profil securite Frontend preserve";   Ok = ($targetFrontendYaml -match 'runAsNonRoot:\s*true' -and $targetFrontendYaml -match 'allowPrivilegeEscalation:\s*false' -and $targetFrontendYaml -match 'RuntimeDefault') },
+    @{ Name = "Sonde HTTP Frontend preservee";       Ok = ($targetFrontendYaml -match '(?m)^\s+path:\s*/\s*$') },
+    @{ Name = "Aucune origine API publique injectee";Ok = ($targetDeploymentYaml -notmatch 'NEXT_PUBLIC_API_BASE_URL') },
+    @{ Name = "Annotations SHA Frontend injectees";  Ok = ($targetFrontendYaml -match [Regex]::Escape("smartcampus.io/deployed-git-sha: `"$GitCommitSha`"")) }
 )
 foreach ($chk in $manifestChecks) {
     if (-not $chk.Ok) {
@@ -670,6 +757,8 @@ try {
             previousImageDigest     = $prevVerifiedDigest
             targetImageRef          = $trimmedImg
             targetPodDigest         = $ExpectedPodDigest
+            targetFrontendImageRef  = $trimmedFeImg
+            targetFrontendPodDigest = $FrontendExpectedPodDigest
             gitCommitSha            = $GitCommitSha
             sourceCiBuildNumber     = $SourceCiBuildNumber
             flywayVerified          = $flywayVerified
@@ -685,7 +774,7 @@ try {
     }
 
     # 12. Application ciblee de UNIQUEMENT Deployment/smartcampus + preuve de mutation attribuable a ce build
-    Write-Output "=== Application ciblee de Deployment/smartcampus dans '$($contract.Namespace)' (op=$OperationId) ==="
+    Write-Output "=== Application ciblee des Deployments smartcampus + smartcampus-frontend dans '$($contract.Namespace)' (op=$OperationId) ==="
     $receipt['mutationState']         = "APPLY_UNCERTAIN"
     $receipt['clusterWriteAttempted'] = $true
     $receipt['updatedAtUtc']          = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
@@ -726,9 +815,9 @@ try {
         }
         $receipt['updatedAtUtc'] = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
         Write-MutationReceipt -Receipt $receipt
-        throw "ECHEC DEPLOIEMENT (mutationState=$($receipt['mutationState'])) : kubectl apply sur Deployment/smartcampus a echoue : $($applyRes.Output)"
+        throw "ECHEC DEPLOIEMENT (mutationState=$($receipt['mutationState'])) : kubectl apply sur les Deployments backend/frontend a echoue : $($applyRes.Output)"
     }
-    Write-Output "[PASS] kubectl apply Deployment/smartcampus : $($applyRes.Output)"
+    Write-Output "[PASS] kubectl apply Deployments backend + frontend : $($applyRes.Output)"
 } finally {
     Remove-Item -LiteralPath $tmpManifestFile -Force -ErrorAction SilentlyContinue
 }
@@ -830,6 +919,73 @@ try {
     }
     Write-Output "[PASS] Service 'smartcampus' verifie : port 80 -> targetPort $($svcPort.targetPort)"
 
+    # 13b. Rollout et verifications du frontend Next.js (2/2 Ready, digest du meme SHA, Service 80->3000)
+    $feRolloutRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments ((Get-KubectlBaseArgs -Context $contract.KubernetesContext -Namespace $contract.Namespace) + @(
+        "rollout", "status", "deployment/smartcampus-frontend", "--timeout=${FrontendRolloutTimeoutSeconds}s"
+    ))
+    if ($feRolloutRes.ExitCode -ne 0) {
+        throw "ECHEC ROLLOUT FRONTEND : deployment/smartcampus-frontend n'a pas converge dans ${FrontendRolloutTimeoutSeconds}s : $($feRolloutRes.Output)"
+    }
+    $feDepRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments ((Get-KubectlBaseArgs -Context $contract.KubernetesContext -Namespace $contract.Namespace) + @(
+        "get", "deployment", "smartcampus-frontend", "-o", "json", "--request-timeout=${RequestTimeoutSeconds}s"
+    ))
+    if ($feDepRes.ExitCode -ne 0) {
+        throw "ECHEC VERIFICATION FRONTEND : Impossible de relire deployment/smartcampus-frontend : $($feDepRes.Output)"
+    }
+    $feDep = $feDepRes.Output | ConvertFrom-Json
+    $feReadyReplicas = [int]$feDep.status.readyReplicas
+    $feUpdReplicas   = [int]$feDep.status.updatedReplicas
+    $feAvailReplicas = [int]$feDep.status.availableReplicas
+    if ($feReadyReplicas -ne 2 -or $feUpdReplicas -ne 2 -or $feAvailReplicas -ne 2) {
+        throw "ECHEC VERIFICATION FRONTEND : Deployment smartcampus-frontend non conforme 2/2 (ready=$feReadyReplicas, updated=$feUpdReplicas, available=$feAvailReplicas)."
+    }
+    $fePodsRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments ((Get-KubectlBaseArgs -Context $contract.KubernetesContext -Namespace $contract.Namespace) + @(
+        "get", "pods", "-l", "app=smartcampus-frontend", "-o", "json", "--request-timeout=${RequestTimeoutSeconds}s"
+    ))
+    if ($fePodsRes.ExitCode -ne 0) {
+        throw "ECHEC VERIFICATION FRONTEND : Impossible de lire les pods smartcampus-frontend : $($fePodsRes.Output)"
+    }
+    $fePods = @((($fePodsRes.Output | ConvertFrom-Json).items) | Where-Object { $_.status.phase -eq 'Running' -and -not $_.metadata.deletionTimestamp })
+    if ($fePods.Count -ne 2) {
+        throw "ECHEC VERIFICATION FRONTEND : Attendu 2 pods smartcampus-frontend en cours d'execution, trouve $($fePods.Count)."
+    }
+    $fePodEvidences = @()
+    foreach ($fePod in $fePods) {
+        $feCs = $fePod.status.containerStatuses | Where-Object { $_.name -eq 'smartcampus-frontend' } | Select-Object -First 1
+        if ($null -eq $feCs -or $feCs.ready -ne $true) {
+            throw "ECHEC VERIFICATION FRONTEND : Le pod '$($fePod.metadata.name)' n'est pas Ready."
+        }
+        $feDigest = Extract-ImageSha256 -RuntimeImageId ([string]$feCs.imageID)
+        if ($feDigest -ne $FrontendExpectedPodDigest) {
+            throw "ECHEC IDENTITE IMAGE FRONTEND : Pod '$($fePod.metadata.name)' execute '$($feCs.imageID)' (digest='$feDigest'), attendu '$FrontendExpectedPodDigest'."
+        }
+        $fePodSec = $fePod.spec.securityContext
+        $feCSpec  = $fePod.spec.containers | Where-Object { $_.name -eq 'smartcampus-frontend' } | Select-Object -First 1
+        $feCSec   = $feCSpec.securityContext
+        if (-not ($fePodSec.runAsNonRoot -eq $true -and [string]$fePodSec.seccompProfile.type -eq 'RuntimeDefault' -and $feCSec.allowPrivilegeEscalation -eq $false -and (@($feCSec.capabilities.drop) -contains 'ALL'))) {
+            throw "ECHEC POD SECURITY FRONTEND : Le pod '$($fePod.metadata.name)' ne respecte pas le profil restreint."
+        }
+        $fePodEvidences += [ordered]@{
+            name    = [string]$fePod.metadata.name
+            image   = [string]$feCs.image
+            imageID = [string]$feCs.imageID
+            digest  = $feDigest
+            ready   = $true
+        }
+    }
+    $feSvcRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments ((Get-KubectlBaseArgs -Context $contract.KubernetesContext -Namespace $contract.Namespace) + @(
+        "get", "service", "smartcampus-frontend", "-o", "json", "--request-timeout=${RequestTimeoutSeconds}s"
+    ))
+    if ($feSvcRes.ExitCode -ne 0) {
+        throw "ECHEC VERIFICATION FRONTEND : Service 'smartcampus-frontend' introuvable : $($feSvcRes.Output)"
+    }
+    $feSvcObj = $feSvcRes.Output | ConvertFrom-Json
+    $feSvcPort = $feSvcObj.spec.ports | Where-Object { [int]$_.port -eq 80 } | Select-Object -First 1
+    if ($null -eq $feSvcPort -or ([string]$feSvcPort.targetPort -notin @("3000", "http"))) {
+        throw "ECHEC VERIFICATION FRONTEND : Service 'smartcampus-frontend' ne route pas le port 80 vers 3000."
+    }
+    Write-Output "[PASS] Frontend 2/2 Ready (digests verifies), Service smartcampus-frontend : 80 -> $($feSvcPort.targetPort)"
+
     $pgPostRes = Invoke-NativeCapture -FilePath "kubectl" -Arguments ((Get-KubectlBaseArgs -Context $contract.KubernetesContext -Namespace $contract.Namespace) + @(
         "get", "deployment", "postgres", "-o", "json", "--request-timeout=${RequestTimeoutSeconds}s"
     ))
@@ -877,13 +1033,18 @@ $deployReport = [ordered]@{
     newRevision           = $newRevision
     deployedImageRef      = $trimmedImg
     expectedPodDigest     = $ExpectedPodDigest
+    frontendImageRef      = $trimmedFeImg
+    frontendPodDigest     = $FrontendExpectedPodDigest
     backendReadyReplicas  = $readyReplicas
+    frontendReadyReplicas = $feReadyReplicas
     postgresReadyReplicas = 1
     servicePortMapping    = "80->$($svcPort.targetPort)"
+    frontendServicePortMapping = "80->$($feSvcPort.targetPort)"
     flywayVerified        = $flywayVerified
     flywayBefore          = if ($flywayBefore) { $flywayBefore.Raw } else { "UNVERIFIED_SKIPPED" }
     flywayAfter           = if ($flywayAfter) { $flywayAfter.Raw } else { "UNVERIFIED_SKIPPED" }
     pods                  = $podEvidences
+    frontendPods          = $fePodEvidences
 }
 
 if (-not [string]::IsNullOrWhiteSpace($OutputJson)) {
@@ -892,5 +1053,5 @@ if (-not [string]::IsNullOrWhiteSpace($OutputJson)) {
     $deployReport | ConvertTo-Json -Depth 6 | Set-Content -Path $OutputJson -Encoding UTF8
 }
 
-Write-Output "=== Deploiement cible SmartCampus reussi (rev=$newRevision, 3/3 Ready, imageID verifie) ==="
+Write-Output "=== Deploiement cible SmartCampus reussi (backend 3/3, frontend 2/2, postgres 1/1, images du SHA verifiees) ==="
 exit 0

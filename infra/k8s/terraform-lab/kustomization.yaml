@@ -8,11 +8,13 @@
 #     supprime le PVC du rendu applicatif ($patch: delete) pour eviter tout
 #     conflit d'administration Terraform/kubectl, et conserve integralement :
 #     ConfigMap, reference Secret, Deployment/Service PostgreSQL, Deployment/Service
-#     Spring Boot (3 replicas, sondes Actuator, ressources CPU/RAM, securityContext).
+#     Spring Boot (3 replicas, sondes Actuator, ressources CPU/RAM, securityContext)
+#     et Deployment/Service Frontend Next.js (rewrite same-origin /api vers
+#     http://smartcampus:80).
 #
 # Important : utiliser infra/k8s/scripts/deploy-terraform-lab.ps1 pour injecter
-# dynamiquement le namespace issu de Terraform et une reference d'image Docker
-# reelle (refuse sha-replace-me).
+# dynamiquement le namespace issu de Terraform et les references d'images Docker
+# reelles du meme SHA (refuse sha-replace-me).
 # ==============================================================================
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization

@@ -11,6 +11,11 @@ export default defineConfig({
   },
   test: {
     environment: "jsdom",
+    // Origine explicite : sans URL, jsdom cree une origine opaque et
+    // window.localStorage/sessionStorage levent SecurityError sur Node >= 20.
+    environmentOptions: {
+      jsdom: { url: "http://localhost:3000" },
+    },
     globals: true,
     setupFiles: ["./src/test/setup.ts"],
     include: ["src/**/*.test.{ts,tsx}"],

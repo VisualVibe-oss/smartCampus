@@ -1,0 +1,53 @@
+---
+# ==============================================================================
+# Prerequisits systeme generiques (idempotents, aucun outil CI reinstalle a chaque build)
+# ==============================================================================
+
+- name: "System | Installer les paquets de base (Debian/Ubuntu)"
+  ansible.builtin.apt:
+    name:
+      - ca-certificates
+      - curl
+      - gnupg
+      - wget
+      - unzip
+      - tar
+      - jq
+      - git
+      - python3
+      - python3-venv
+      - python3-debian
+      - build-essential
+      - acl
+      - util-linux
+    state: present
+    update_cache: false
+  when: ansible_facts.os_family == 'Debian'
+  tags: [system]
+
+- name: "System | Installer les paquets de base (RHEL/Fedora)"
+  ansible.builtin.dnf:
+    name:
+      - ca-certificates
+      - curl
+      - gnupg2
+      - wget
+      - unzip
+      - tar
+      - jq
+      - git
+      - python3
+      - gcc
+      - make
+      - acl
+      - util-linux
+    state: present
+  when: ansible_facts.os_family == 'RedHat'
+  tags: [system]
+
+- name: "System | Verifier que systemd est le gestionnaire de services actif"
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.service_mgr == 'systemd'
+    fail_msg: "systemd est obligatoire pour les services jenkins et {{ jenkins_agent_service_name }}."
+  tags: [system]

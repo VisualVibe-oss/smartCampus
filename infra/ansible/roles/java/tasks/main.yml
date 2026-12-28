@@ -1,0 +1,105 @@
+---
+# ==============================================================================
+# Java : JDK 17 pour le controleur Jenkins LTS, JDK 21 pour les builds SmartCampus.
+# Le JDK 21 est defini comme java systeme par defaut (alternatives).
+# ==============================================================================
+
+- name: "Java | Installer les JDK (Debian/Ubuntu)"
+  ansible.builtin.apt:
+    name: "{{ java_debian_packages }}"
+    state: present
+    update_cache: false
+  when: ansible_facts.os_family == 'Debian'
+  tags: [system, tools]
+
+- name: "Java | Installer les JDK (RHEL/Fedora)"
+  ansible.builtin.dnf:
+    name: "{{ java_redhat_packages }}"
+    state: present
+  when: ansible_facts.os_family == 'RedHat'
+  tags: [system, tools]
+
+- name: "Java | Determiner les chemins candidats des JAVA_HOME"
+  ansible.builtin.set_fact:
+    smartcampus_java17_candidates: >-
+      {{ (['/usr/lib/jvm/java-17-openjdk-' ~ (ansible_facts.architecture | replace('x86_64', 'amd64') | replace('aarch64', 'arm64')),
+           '/usr/lib/jvm/java-17-openjdk',
+           '/usr/lib/jvm/java-17-openjdk.' ~ ansible_facts.architecture])
+         if ansible_facts.os_family == 'Debian'
+         else ['/usr/lib/jvm/java-17-openjdk',
+               '/usr/lib/jvm/java-17-openjdk-' ~ ansible_facts.architecture,
+               '/usr/lib/jvm/java-17-openjdk.' ~ ansible_facts.architecture] }}
+    smartcampus_java21_candidates: >-
+      {{ (['/usr/lib/jvm/java-21-openjdk-' ~ (ansible_facts.architecture | replace('x86_64', 'amd64') | replace('aarch64', 'arm64')),
+           '/usr/lib/jvm/java-21-openjdk',
+           '/usr/lib/jvm/java-21-openjdk.' ~ ansible_facts.architecture])
+         if ansible_facts.os_family == 'Debian'
+         else ['/usr/lib/jvm/java-21-openjdk',
+               '/usr/lib/jvm/java-21-openjdk-' ~ ansible_facts.architecture,
+               '/usr/lib/jvm/java-21-openjdk.' ~ ansible_facts.architecture] }}
+  tags: [system, tools]
+
+- name: "Java | Detecter JAVA_HOME JDK 17 installe"
+  ansible.builtin.stat:
+    path: "{{ item }}/bin/java"
+  loop: "{{ smartcampus_java17_candidates }}"
+  loop_control:
+    label: "{{ item }}"
+  register: smartcampus_java17_stat
+  tags: [system, tools]
+
+- name: "Java | Detecter JAVA_HOME JDK 21 installe"
+  ansible.builtin.stat:
+    path: "{{ item }}/bin/java"
+  loop: "{{ smartcampus_java21_candidates }}"
+  loop_control:
+    label: "{{ item }}"
+  register: smartcampus_java21_stat
+  tags: [system, tools]
+
+- name: "Java | Resoudre les JAVA_HOME detects"
+  ansible.builtin.set_fact:
+    smartcampus_java17_home: "{{ (smartcampus_java17_stat.results | selectattr('stat.exists') | map(attribute='item') | list | first) | default('') }}"
+    smartcampus_java21_home: "{{ (smartcampus_java21_stat.results | selectattr('stat.exists') | map(attribute='item') | list | first) | default('') }}"
+  tags: [system, tools]
+
+- name: "Java | Rappeler les JAVA_HOME en mode --check (avant installation)"
+  ansible.builtin.debug:
+    msg: >-
+      JAVA_HOME detectes : JDK17='{{ smartcampus_java17_home | default('', true) }}',
+      JDK21='{{ smartcampus_java21_home | default('', true) }}'.
+      En mode --check, les JDK ne sont pas installes : les chemins seront resous
+      lors de l'execution reelle.
+  when: ansible_check_mode or not smartcampus_java17_home or not smartcampus_java21_home
+  tags: [system, tools]
+
+- name: "Java | Definir le JDK 21 comme java systeme par defaut (Debian)"
+  ansible.builtin.command:
+    cmd: "update-alternatives --set java {{ smartcampus_java21_home }}/bin/java"
+  when:
+    - ansible_facts.os_family == 'Debian'
+    - smartcampus_java21_home | default('', true) != ''
+    - not ansible_check_mode
+  register: smartcampus_java_alternatives
+  changed_when: "'using' not in (smartcampus_java_alternatives.stdout | default('')) and 'already' not in (smartcampus_java_alternatives.stdout | default(''))"
+  tags: [system, tools]
+
+- name: "Java | Definir le JDK 21 comme java systeme par defaut (RHEL/Fedora)"
+  ansible.builtin.command:
+    cmd: "alternatives --set java {{ smartcampus_java21_home }}/bin/java"
+  when:
+    - ansible_facts.os_family == 'RedHat'
+    - smartcampus_java21_home | default('', true) != ''
+    - not ansible_check_mode
+  register: smartcampus_java_alternatives_rhel
+  changed_when: "'has been updated' in (smartcampus_java_alternatives_rhel.stdout | default(''))"
+  tags: [system, tools]
+
+- name: "Java | Verifier la version du java systeme par defaut (JDK 21)"
+  ansible.builtin.command:
+    cmd: "java -version"
+  when: not ansible_check_mode
+  register: smartcampus_java_version_out
+  changed_when: false
+  failed_when: "'version \"21.' not in (smartcampus_java_version_out.stderr | default(''))"
+  tags: [system, tools]

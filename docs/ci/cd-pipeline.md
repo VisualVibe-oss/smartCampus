@@ -8,13 +8,13 @@ Ce guide documente le pipeline déclaratif Jenkins de livraison continue **`Smar
 
 ```mermaid
 flowchart LR
-    CI["SmartCampus-CI (main uniquement)\n8 etapes CI + post/always\n6 artefacts dont cd-release-manifest.json"]
-    GATE["Etape 1 — Provenance & Tete distante\ngit ls-remote refs/heads/main\nAPI Jenkins + 6 artefacts (cd-release-manifest obligatoire, eligibleForCd=true)\nPolitique registre versionnee avant credentials"]
+    CI["SmartCampus-CI (main uniquement)\nBackend + frontend checks et images\nHandoff build exact + SHA"]
+    GATE["Etape 1 — Provenance & Tete distante\ngit ls-remote refs/heads/main\nAPI Jenkins + 9 artefacts (manifeste eligibleForCd=true)\nPolitique registre versionnee avant credentials"]
     IMG["Etape 2 — Verrou cible + Verification image\n-VerifyOnly (0 build, 0 login, 0 push)\nlocal-docker-desktop (imageID) ou verification liste positive registre"]
-    PLAN["Etape 3 — Contrat Terraform + RBAC + Dry-Run\nCible fixe smartcampus-test (0 tfstate)\nRBAC cible (pvc/postgres-data, pods --subresource=exec)\n--dry-run=server + previous-release.json (PLAN_SNAPSHOT_ONLY)"]
+    PLAN["Etape 3 — Plan Terraform + RBAC + Dry-Run\nEtat prive persistant hors workspace\nNamespace/PVC + manifests backend/frontend\nCible docker-desktop / smartcampus-test"]
     APPROVAL["Etape 4 — Approbation humaine\nSi DRY_RUN_ONLY=false (defaut: true)\ninput Jenkins + timeout 15 min"]
-    DEPLOY["Etape 5 — Re-verification + Publication (si autorise) + Deploiement\nRe-verifie main distant, build CI, image, revision/resourceVersion\nEcrit mutation-receipt.json (NOT_APPLIED -> APPLY_UNCERTAIN -> APPLIED_CONFIRMED)\nApply Deployment/smartcampus seul + 3/3 + imageID + Postgres 1/1"]
-    ROLLBACK["Rollback garde (SC-49)\nExige APPLIED_CONFIRMED / ROLLOUT_FAILED\nVerifie cd-operation-id + compatibilite Flyway\nPatch atomique image + annotations de provenance\nStatut final = FAILURE"]
+    DEPLOY["Etape 5 — Re-verification + Socle + Deploiement\nRe-verifie main distant, build CI et deux images\nApplique namespace/PVC Terraform apres approbation\nKustomize backend + frontend, attend postgres/backend/frontend"]
+    ROLLBACK["Rollback applicatif garde\nExige mutation confirmee et images precedentes verifiees\nRestaure uniquement les Deployments backend/frontend\nNe modifie ni PVC, ni donnees PostgreSQL, ni Secret\nStatut final = FAILURE"]
     SMOKE["Etape 6 (optionnelle)\nSmoke HTTP via Service smartcampus:80\ncan-i create pods --subresource=portforward"]
 
     CI -- "Handoff identite build\n(ou declenchement manuel)" --> GATE
@@ -27,7 +27,7 @@ flowchart LR
 
 ### Garanties de sécurité (Missions 30 & 30B)
 
-1. **`DRY_RUN_ONLY=true` par défaut** : tout essai exécuté avec les valeurs par défaut valide la provenance, la politique registre, l'image locale, les droits RBAC et `--dry-run=server`, sans jamais publier d'image, écrire sur le cluster ni déclencher de rollback.
+1. **`DRY_RUN_ONLY=true` par défaut** : tout essai valide la provenance, les deux images locales, le plan Terraform et les contrôles d'application sans publication ni écriture. `--dry-run=server` nécessite déjà un namespace `smartcampus-test` et le Secret PostgreSQL présent ; si ces prérequis manquent, la première exécution dry-run s'arrête explicitement avant approbation et n'initialise pas les données.
 2. **Aucune interpolation Groovy dans `sh`/`powershell`** : `infra/cd/Jenkinsfile.cd` invoque uniquement des blocs littéraux sans interpolation (`'''...'''`) vers [`backend/scripts/cd-invoke-step.ps1`](../../backend/scripts/cd-invoke-step.ps1) et [`backend/scripts/cd-read-json-field.ps1`](../../backend/scripts/cd-read-json-field.ps1). Toutes les valeurs dynamiques et credentials transitent par variables d'environnement validées avant usage (splatting PowerShell, jamais `Invoke-Expression`).
 3. **Listes positives versionnées hors paramètres de build** :
    - Cible approuvée fixe : `TARGET_ENV=smartcampus-test` → [`infra/cd/contracts/smartcampus-test.contract.json`](../../infra/cd/contracts/smartcampus-test.contract.json) (5 sorties Terraform non sensibles, tout `.tfstate` refusé).
@@ -37,7 +37,7 @@ flowchart LR
    - La tête distante `refs/heads/main` est vérifiée via `git ls-remote` (et jamais déduite du seul checkout local).
 5. **Protection contre les changements concurrents (post-approbation)** :
    - Entre le plan (étape 3) et l'application (étape 5), jusqu'à 15 minutes peuvent s'écouler pendant l'approbation humaine.
-   - Juste après l'approbation et avant toute écriture/publication, l'étape 5 revérifie la tête distante `refs/heads/main`, le dernier build `SUCCESS` de `SmartCampus-CI`, l'image locale, et vérifie dans `cd-deploy-backend.ps1` que la `revision`, le `resourceVersion` et l'`image` live de `Deployment/smartcampus` correspondent toujours exactement au plan approuvé. En cas de dérive concurrente, le déploiement s'arrête immédiatement avec **0 écriture** (`REFUS CHANGEMENT CONCURRENT`) et exige un nouveau plan.
+   - Juste après l'approbation, l'étape 5 revérifie `main`, le build CI, les deux images puis recalcule le plan Terraform ; toute suppression, remplacement ou modification non autorisée bloque le socle. L'application Kustomize revalide ensuite la `revision`, le `resourceVersion` et les images des Deployments avant mutation.
 6. **Séparation stricte plan / preuve de mutation (`mutation-receipt.json`)** :
    - `previous-release.json` est un instantané de plan ; il n'autorise **jamais** un rollback à lui seul.
    - `mutation-receipt.json` trace l'état exact de mutation attribuable à l'`operationId` de ce build : `NOT_APPLIED` → `APPLY_UNCERTAIN` → `APPLIED_CONFIRMED` → `ROLLOUT_FAILED` / `DEPLOY_SUCCEEDED`.
@@ -52,13 +52,14 @@ Le manifeste [`infra/cd/rbac-smartcampus-cd.yaml`](../../infra/cd/rbac-smartcamp
 
 | Objet RBAC | Portée | Justification et limites documentées |
 | --- | --- | --- |
-| `Role/smartcampus-cd-deployer-role` | Namespace `smartcampus-test` | `get/patch/update` uniquement sur `deployments/smartcampus` ; `get/list/watch` en lecture seule sur `deployments`, `replicasets`, `pods` (requis par `kubectl rollout status` ; **jamais** `create pods` ni `delete pods`) ; `get` ciblé sur `services/smartcampus`, `endpoints/smartcampus`, `configmaps/smartcampus-config`, `secrets/smartcampus-db-secret` et `persistentvolumeclaims/postgres-data`. |
+| `Role/smartcampus-cd-deployer-role` | Namespace `smartcampus-test` | Rôle de référence pour le déploiement applicatif après bootstrap. Il ne peut pas créer le namespace et n'accorde pas la gestion Terraform du PVC. |
+| Credential CD configuré dans Jenkins | Cluster local Docker Desktop | Le pipeline actuel utilise un kubeconfig local privilégié afin que Terraform puisse créer le namespace/PVC et que Kustomize puisse créer tous les workloads. Docker Desktop ne fournit pas ici un compte de service préexistant capable de franchir le bootstrap. Ce credential est équivalent à un accès administrateur au cluster : réservé aux builds de confiance sur `main`, jamais aux PR/forks. |
 | **Portée réelle de `get secrets` sur `smartcampus-db-secret`** | 1 ressource nommée (`smartcampus-db-secret`) | Dans Kubernetes RBAC, le verbe `get` sur un Secret nommé autorise techniquement la lecture de son champ `data` (Base64). Ce droit est limité à l'unique Secret nommé (jamais `list`, `create`, `update` ou `delete`) et les scripts CD n'invoquent que `kubectl get secret smartcampus-db-secret -o name` sans jamais lire ni journaliser ses données. |
 | `Role/smartcampus-cd-flyway-exec-role` *(séparé, privilégié)* | `create` sur `pods/exec` | Permet `kubectl exec` sur le pod PostgreSQL pour lire `flyway_schema_history`. **Attention sécurité** : les noms de pods étant dynamiques, `pods/exec` ne peut pas être borné par `resourceNames` et constitue un droit privilégié sur le namespace. Il est isolé dans un Role distinct : s'il n'est pas lié (ou si `-SkipFlywayCheck` est utilisé), le déploiement marque explicitement `flywayVerified=false` (`UNVERIFIED_SKIPPED`, jamais masqué en succès) et le rollback automatique reste bloqué par sécurité. |
 | `Role/smartcampus-cd-smoke-portforward-role` *(séparé, optionnel)* | `create` sur `pods/portforward` | Requis uniquement si `RUN_POST_DEPLOY_SMOKE=true` via `kubectl port-forward`. Vérifié par `kubectl auth can-i create pods --subresource=portforward`. |
 | `ClusterRole/smartcampus-cd-cluster-readonly` | `get` sur `namespaces/smartcampus-test` ; `get/list` sur `nodes` | Lecture seule minimale pour contrôler l'état `Active` du namespace et le runtime `docker://` du nœud `docker-desktop`. |
 
-Les contrôles `Test-CdRbacPermissions` dans `backend/scripts/cd-deploy-backend.ps1` correspondent exactement à ces règles :
+Les contrôles `Test-CdRbacPermissions` dans `backend/scripts/cd-deploy-backend.ps1` couvrent les opérations du parcours normal; la voie bootstrap utilise aussi les droits Kustomize sur PostgreSQL et le ConfigMap décrits dans le Role :
 - PVC vérifié par nom exact issu du contrat : `kubectl auth can-i get persistentvolumeclaims/<postgres_pvc_name>` (jamais `persistentvolumeclaims` générique).
 - Sous-ressources vérifiées par la syntaxe Kubernetes exacte : `kubectl auth can-i create pods --subresource=exec` (et `--subresource=portforward` côté smoke), jamais `create pods` ni `create pods/exec`.
 
@@ -68,20 +69,35 @@ Les contrôles `Test-CdRbacPermissions` dans `backend/scripts/cd-deploy-backend.
 
 | Mode (`DELIVERY_MODE`) | Prérequis | Comportement | Critère publication `SC-47` |
 | --- | --- | --- | --- |
-| **`local-docker-desktop`** (défaut) | Nœud `docker-desktop` sur runtime `docker://...` partageant le démon Docker local. | Vérifie localement `smartcampus-backend:sha-<SHA>` (`imageId` + labels OCI) sans `docker build`, puis vérifie post-rollout la concordance du `sha256` sur les 3/3 pods. | **Reste ouvert** (`externalRegistryPublish: false`). |
-| **`registry`** | Registre privé explicitement ajouté et activé dans `infra/cd/contracts/registry-allowlist.json` + credential `smartcampus-registry-creds`. | **Bloqué avant demande de credentials** tant que `registryModeEnabled != true` ou la liste est vide. Une fois autorisé : `-VerifyOnly` en étape 2/3, puis publication par `@sha256:` uniquement en étape 5 **après approbation humaine** et si `DRY_RUN_ONLY=false`. | **Satisfait** uniquement après exécution réelle sur registre privé autorisé. |
+| **`local-docker-desktop`** (défaut) | Kubernetes Docker Desktop doit consommer les images présentes dans le daemon Docker local. | Vérifie backend et frontend (`imageId` + labels OCI) sans `docker build`, puis confirme les digests des pods après rollout. | Aucune publication externe. |
+| **Tout mode distant** | Aucun. | Refusé par le paramètre Jenkins et par la garde CD. | Hors périmètre de cette cible locale. |
 
 ---
 
-## 4. Configuration reproductible dans Jenkins (étapes manuelles post-fusion)
+## 4. Configuration reproductible dans Jenkins (étapes manuelles post-bootstrap)
 
-1. **Appliquer le RBAC moindre privilège** (`infra/cd/rbac-smartcampus-cd.yaml`) et générer le `kubeconfig` temporaire du ServiceAccount `smartcampus-cd-deployer` (supprimer le fichier local après import dans Jenkins).
+1. **Préparer le credential local privilégié** `smartcampus-k8s-cd-kubeconfig` dans Jenkins à partir du kubeconfig Docker Desktop, en vérifiant explicitement le contexte `docker-desktop`. Ne pas copier le kubeconfig dans Git ou les logs. Le manifeste `infra/cd/rbac-smartcampus-cd.yaml` décrit des rôles namespace de référence, mais le ServiceAccount n'est pas le credential actif de ce pipeline : il ne peut pas amorcer le namespace/PVC Terraform.
 2. **Créer les credentials distincts** dans **Manage Jenkins → Credentials** :
    - `smartcampus-jenkins-ci-reader` (*Username with password* — API token lecture seule `SmartCampus-CI`),
-   - `smartcampus-k8s-cd-kubeconfig` (*Secret file* — kubeconfig du ServiceAccount `smartcampus-cd-deployer`),
-   - *(optionnel)* `smartcampus-registry-creds` (uniquement si un registre privé est activé dans `registry-allowlist.json`),
+   - `smartcampus-k8s-cd-kubeconfig` (*Secret file* — kubeconfig local Docker Desktop privilégié, conservé dans Jenkins),
    - *(optionnel)* `smartcampus-smoke-test-user` (uniquement si `RUN_POST_DEPLOY_SMOKE=true`).
-3. **Créer le job séparé `SmartCampus-CD`** (Pipeline script from SCM, `*/main`, Script Path `infra/cd/Jenkinsfile.cd`, référence XML : [`infra/cd/smartcampus-cd-job-config.xml.example`](../../infra/cd/smartcampus-cd-job-config.xml.example)). Ne pas modifier `SmartCampus-CI`.
+3. **Créer le job séparé `SmartCampus-CD`** (Pipeline script from SCM, `*/main`, Script Path `infra/cd/Jenkinsfile.cd`, référence XML : [`infra/cd/smartcampus-cd-job-config.xml.example`](../../infra/cd/smartcampus-cd-job-config.xml.example)). Créer `SmartCampus-CI` à partir de [`infra/cd/smartcampus-ci-job-config.xml.example`](../../infra/cd/smartcampus-ci-job-config.xml.example) pour `Poll SCM`; tant que ces exemples ne sont pas importés, le déclencheur n'est pas actif. Ne pas créer de job PR/fork sur `smartcampus-local`.
+
+### Accès local à l'application
+
+Les Services restent internes au cluster et aucun Ingress ou proxy réseau n'est ajouté. Depuis la machine hôte, ouvrir des tunnels explicites :
+
+```bash
+kubectl --context docker-desktop -n smartcampus-test port-forward svc/smartcampus-frontend 3000:80
+# Frontend : http://127.0.0.1:3000
+
+kubectl --context docker-desktop -n smartcampus-test port-forward svc/smartcampus 8080:80
+# Backend direct : http://127.0.0.1:8080 (API sous /api, readiness /actuator/health/readiness)
+```
+
+Le frontend appelle `/api/*` même origine et Next.js réécrit ces requêtes vers `http://smartcampus:80` à l'intérieur du cluster. Il n'a donc pas besoin d'une URL backend publique.
+
+Lors du tout premier CD, le dry-run planifie Terraform et valide le rendu Kustomize localement sans écrire dans Kubernetes. Après approbation, Terraform peut créer le namespace/PVC; le Secret PostgreSQL doit ensuite être créé à partir du coffre-fort local suivant [`docs/k8s/README.md`](../k8s/README.md), puis relancer le CD. Le pipeline refuse de générer ou d'afficher ce secret. Une fois les objets présents, le CD applique PostgreSQL, backend et frontend, attend les trois rollouts et vérifie les images.
 
 ---
 
