@@ -81,10 +81,13 @@ Add-CheckResult -Key "powershell_runtime" -Ok $powerShellOk `
 $gitRes = Invoke-NativeCapture -FilePath "git" -Arguments @("--version")
 Add-CheckResult -Key "git" -Ok ($gitRes.ExitCode -eq 0) -Detail $gitRes.FirstLine -Required $true
 
-# JDK 21 (strictement Java 21)
+# JDK 21 minimum : un JDK plus recent peut compiler/executer la cible Java 21 du pom.xml.
 $javaRes = Invoke-NativeCapture -FilePath "java" -Arguments @("-version")
-$javaOk = ($javaRes.ExitCode -eq 0) -and ($javaRes.Output -match 'version\s+"21\.')
-Add-CheckResult -Key "java_21" -Ok $javaOk -Detail $javaRes.FirstLine -Required $true
+$javaVersionMatch = [regex]::Match($javaRes.Output, '(?im)\bversion\s+"?(?<major>\d+)')
+$javaMajor = if ($javaVersionMatch.Success) { [int]$javaVersionMatch.Groups['major'].Value } else { 0 }
+$javaOk = ($javaRes.ExitCode -eq 0) -and ($javaMajor -ge 21)
+Add-CheckResult -Key "java_21_or_newer" -Ok $javaOk `
+    -Detail "$($javaRes.FirstLine) (version majeure=$javaMajor, minimum=21)" -Required $true
 
 # Maven Wrapper
 $mvnwDir = Join-Path $WorkspaceRoot "backend\demo"
