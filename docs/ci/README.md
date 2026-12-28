@@ -1,4 +1,40 @@
-# Intégration Continue Jenkins et Politique de Qualité des PR (`SC-27`, `SC-28`)
+# Jenkins dans SmartCampus
+
+## Démonstration locale avec SmartCampus-Demo
+
+Le job `SmartCampus-Demo` lit le [Jenkinsfile à la racine](../../Jenkinsfile) sur la branche `*/main`.
+Jenkins interroge GitHub toutes les deux minutes avec `pollSCM('H/2 * * * *')`.
+Une fusion dans `main` déclenche le pipeline dès que Jenkins détecte la nouvelle révision.
+
+L’agent Windows doit avoir accès à Docker Desktop et au contexte Kubernetes `docker-desktop`.
+Le namespace `smartcampus-demo` doit déjà contenir les déploiements `postgres`, `smartcampus` et `smartcampus-frontend`.
+
+| Étape | Action |
+| --- | --- |
+| 1. Git | Jenkins récupère le code et affiche la branche et le SHA du commit. |
+| 2. Backend | Maven exécute les tests, y compris ceux du profil `postgres-it`, et Jenkins publie les résultats JUnit. |
+| 3. Frontend | npm installe les dépendances, puis lance la vérification des types, ESLint, les tests et la compilation Next.js. |
+| 4. Terraform | Jenkins vérifie le format et la validité de la configuration Kubernetes sans exécuter `apply`. |
+| 5. Docker | Jenkins construit les deux images locales avec le même tag `ci-<numéro du build>-<SHA complet>`. |
+| 6. Kubernetes | Sur `origin/main`, Jenkins met à jour le backend puis le frontend et attend que chaque déploiement soit prêt. |
+| 7. Vérification | Sur `origin/main`, Jenkins vérifie depuis le pod Next.js que `/login` répond 200 et que `/api/auth/me` répond 401 sans session. |
+
+Terraform gère le namespace `smartcampus-test` et sa demande de volume persistant `postgres-data`.
+Le déploiement de la démo cible `smartcampus-demo` et conserve son volume PostgreSQL.
+
+### Vérifier le déclenchement automatique
+
+1. Fusionner une pull request dans `main` et laisser Jenkins démarrer le build sans intervention.
+2. Dans la console, vérifier que la cause est `Started by an SCM change` et que le SHA correspond à la nouvelle révision de `main`.
+3. Après le succès des sept étapes, comparer le tag des deux images au numéro du build et au SHA.
+
+```powershell
+kubectl --context docker-desktop -n smartcampus-demo get deployment smartcampus smartcampus-frontend -o 'custom-columns=NAME:.metadata.name,READY:.status.readyReplicas,IMAGE:.spec.template.spec.containers[0].image'
+```
+
+Si aucun build ne démarre après deux cycles, consulter le journal de scrutation Git (Polling Log) du job et vérifier la branche surveillée.
+
+## Intégration continue du backend et qualité des PR (`SC-27`, `SC-28`)
 
 Ce document décrit le pipeline déclaratif Jenkins du backend SmartCampus, la référence minimale JUnit centralisée, les scripts CI versionnés, la sécurité des builds non fiables au niveau Jenkins, la configuration des jobs (dont `Poll SCM`) et la procédure de validation (exécution verte et scénario d'échec contrôlé).
 
@@ -8,7 +44,7 @@ Ce document décrit le pipeline déclaratif Jenkins du backend SmartCampus, la r
 
 ## 1. Architecture du pipeline (`backend/demo/Jenkinsfile`)
 
-Le dépôt conserve un **unique** Jenkinsfile au chemin historique **`backend/demo/Jenkinsfile`** afin de préserver la compatibilité du job existant `SmartCampus-CI`.
+Le job `SmartCampus-CI` utilise le fichier [`backend/demo/Jenkinsfile`](../../backend/demo/Jenkinsfile). Les sections suivantes détaillent ce pipeline backend.
 
 ### Propriétés globales
 
