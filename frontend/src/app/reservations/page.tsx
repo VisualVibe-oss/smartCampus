@@ -91,6 +91,33 @@ function MyReservationsContent() {
   const detailSeqRef = useRef<number>(0);
   const detailIsFreshRef = useRef(false);
 
+  const filterTabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+
+  const handleFilterTabKeyDown = (
+    event: React.KeyboardEvent<HTMLButtonElement>,
+    currentKey: ReservationListFilter
+  ) => {
+    const idx = FILTER_TABS.findIndex((t) => t.key === currentKey);
+    if (idx === -1) {
+      return;
+    }
+    let nextTab: (typeof FILTER_TABS)[number] | null = null;
+    if (event.key === "ArrowRight") {
+      nextTab = FILTER_TABS[(idx + 1) % FILTER_TABS.length]!;
+    } else if (event.key === "ArrowLeft") {
+      nextTab = FILTER_TABS[(idx - 1 + FILTER_TABS.length) % FILTER_TABS.length]!;
+    } else if (event.key === "Home") {
+      nextTab = FILTER_TABS[0]!;
+    } else if (event.key === "End") {
+      nextTab = FILTER_TABS[FILTER_TABS.length - 1]!;
+    }
+    if (nextTab) {
+      event.preventDefault();
+      setStatusFilter(nextTab.key);
+      filterTabRefs.current[nextTab.key]?.focus();
+    }
+  };
+
   const searchInputId = useId();
   const filterSelectId = useId();
   const sortSelectId = useId();
