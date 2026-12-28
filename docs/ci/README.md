@@ -1,6 +1,6 @@
 # Intégration continue Jenkins sur `main` (`SC-27`, `SC-28`)
 
-Ce document décrit les pipelines Jenkins SmartCampus, la référence minimale JUnit, la sécurité des builds privilégiés, la configuration versionnée des jobs et les validations CI backend/frontend. La CI décrite ici est associée uniquement à `main` : elle ne vérifie pas les Pull Requests avant fusion.
+Ce document décrit les pipelines Jenkins SmartCampus, la référence minimale JUnit, la sécurité des builds privilégiés, la configuration versionnée des jobs et les validations CI backend/frontend. Le job principal CI reste configuré sur `main`; le Jenkinsfile autorise aussi explicitement `test/devops` pour les essais manuels. Les Pull Requests et forks ne sont pas exécutés.
 
 > **Périmètre CI/CD** : `backend/demo/Jenkinsfile` valide backend et frontend puis construit les deux images taguées par SHA. La livraison contrôlée est isolée dans **`SmartCampus-CD`** ([`infra/cd/Jenkinsfile.cd`](../../infra/cd/Jenkinsfile.cd)).
 
@@ -49,9 +49,9 @@ Le dépôt conserve un **unique** Jenkinsfile au chemin historique **`backend/de
 ### Job principal conservé : `SmartCampus-CI`
 
 - **URL locale** : `http://localhost:8090/job/SmartCampus-CI/`
-- **Type** : Pipeline (`Pipeline script from SCM`) — **branche unique de confiance**
+- **Type** : Pipeline (`Pipeline script from SCM`) — job principal de confiance
 - **SCM** : Git — `https://github.com/VisualVibe-oss/smartCampus.git`
-- **Branche** : `*/main`
+- **Branche normale** : `*/main` ; pour tester la branche autorisée, configurer temporairement `*/test/devops`
 - **Script Path** : `backend/demo/Jenkinsfile`
 - **Lightweight checkout** : activé
 
@@ -63,7 +63,7 @@ L'exemple [`infra/cd/smartcampus-ci-job-config.xml.example`](../../infra/cd/smar
 
 > **Important** : ne jamais modifier les fichiers internes sous `JENKINS_HOME` pour configurer les jobs ou l'authentification.
 
-Un éventuel ancien job `SmartCampus-CI-Validation` sur une branche de travail n’est pas la configuration versionnée de `SmartCampus-CI` et son état courant n’est pas vérifiable depuis le dépôt. Le job décrit ici reste strictement sur `main`; le scénario d’échec contrôlé est réservé à une exécution manuelle et doit être lancé uniquement sur un SHA de `main` dans un contexte prévu pour cela.
+Un éventuel ancien job `SmartCampus-CI-Validation` n’est pas la configuration versionnée de `SmartCampus-CI` et son état courant n’est pas vérifiable depuis le dépôt. Le job principal reste configuré sur `main`; pour les essais, seule la branche explicitement autorisée `test/devops` peut être sélectionnée. Le scénario d’échec contrôlé reste réservé à une exécution manuelle et à un contexte prévu pour cela.
 
 ---
 
@@ -71,13 +71,13 @@ Un éventuel ancien job `SmartCampus-CI-Validation` sur une branche de travail n
 
 ### Limite des Pull Requests
 
-`SmartCampus-CI` est un job Pipeline depuis SCM sur `*/main`, avec `backend/demo/Jenkinsfile` comme Script Path. Il n’y a pas de job Multibranch PR, pas de découverte de PR/forks et pas de scan des branches de PR. Une PR ouverte ou mise à jour n’exécute donc rien avant fusion; seuls les commits déjà présents sur `main` sont détectés par `Poll SCM`. La fusion n’est pas effectuée automatiquement par Jenkins.
+Le job normal `SmartCampus-CI` est configuré depuis SCM sur `*/main`, avec `backend/demo/Jenkinsfile` comme Script Path. Le Jenkinsfile accepte aussi `test/devops` pour un essai manuel lorsque la branche SCM du job est temporairement réglée sur `*/test/devops`. Il n’y a pas de job Multibranch PR, de découverte de PR/forks ni de scan de branches; les PR et forks restent refusés. La fusion n’est pas effectuée automatiquement par Jenkins.
 
-L’agent `smartcampus-windows-local` a accès au démon Docker Desktop et potentiellement au kubeconfig; ses droits sont privilégiés. Réserver ce label au code de confiance exécuté depuis `main`. Le contrôleur Jenkins doit rester à zéro exécuteur. Cette CI ne constitue pas un contrôle de statut préalable à la fusion.
+L’agent `smartcampus-windows-local` a accès au démon Docker Desktop et potentiellement au kubeconfig; ses droits sont privilégiés. Réserver ce label au code de confiance de `main` et de la branche de test contrôlée `test/devops`; ne pas l’utiliser pour des PR ou forks. Le contrôleur Jenkins doit rester à zéro exécuteur. Cette CI ne constitue pas un contrôle de statut préalable à la fusion.
 
 ### Interrogation SCM et publication d’un statut
 
-`Poll SCM` est une interrogation périodique sortante depuis Jenkins vers le dépôt Git. Elle détecte un changement de `main` puis lance le job. Elle n’exige ni webhook entrant, ni ngrok. Pour un dépôt public, le checkout Git HTTPS et le polling Git peuvent généralement être configurés sans credential de lecture; le plugin Git utilise le polling distant `git ls-remote` dans les cas compatibles ([documentation Git Jenkins](https://www.jenkins.io/doc/pipeline/steps/params/scmgit/)). Les réglages réels doivent être vérifiés dans Jenkins.
+`Poll SCM` est une interrogation périodique sortante depuis Jenkins vers le dépôt Git. Dans la configuration normale, elle détecte les changements de `main`; un essai manuel de `test/devops` nécessite de régler explicitement la branche SCM sur cette branche. Elle n’exige ni webhook entrant, ni ngrok. Pour un dépôt public, le checkout Git HTTPS et le polling Git peuvent généralement être configurés sans credential de lecture; le plugin Git utilise le polling distant `git ls-remote` dans les cas compatibles ([documentation Git Jenkins](https://www.jenkins.io/doc/pipeline/steps/params/scmgit/)). Les réglages réels doivent être vérifiés dans Jenkins.
 
 La publication du résultat est une opération distincte : après avoir testé un SHA de `main`, un plugin Jenkins peut appeler l’API GitHub Commit Statuses et publier `pending`, `success` ou `failure` avec un contexte identifiable. Le plugin `GitHub Status Wrapper` est une option Jenkins pour encadrer les étapes du pipeline et publier ces transitions ([documentation Jenkins](https://www.jenkins.io/doc/pipeline/steps/pipeline-gitstatuswrapper/)). Il faut alors configurer dans Jenkins un credential dédié au dépôt, avec uniquement la permission fine-grained `Commit statuses: write` (et les permissions de lecture de métadonnées demandées par GitHub), puis sélectionner ce credential dans le plugin; ne pas mettre de token dans Git/Jenkinsfile. **Le Jenkinsfile versionné n’appelle pas actuellement ce wrapper : aucun statut GitHub n’est publié par ce dépôt tant que cette intégration n’a pas été ajoutée puis configurée.** GitHub exige la permission d’écriture `Commit statuses` pour créer un commit status ([documentation de l’API GitHub](https://docs.github.com/en/rest/commits/statuses?apiVersion=2022-11-28)). Le token partagé précédemment dans le chat n’est pas employé ici et doit être révoqué/renouvelé par son propriétaire.
 
@@ -98,7 +98,7 @@ Vérifier le statut publié sur le SHA de `main`. Si un ruleset est voulu, un ad
 
 - Pousser un commit de test sur `main` et confirmer que le prochain poll (au plus tard environ cinq minutes, selon la phase Jenkins) lance un build pour le SHA exact.
 - Introduire dans un commit de test sur `main` une panne contrôlée non destructive (par exemple le paramètre existant `RUN_CONTROLLED_FAILURE_DRILL=true`), puis confirmer un build `FAILURE` et un statut GitHub `failure` pour ce SHA. Revenir ensuite à un commit sain; ne pas fusionner ce test comme changement applicatif.
-- Vérifier qu’un commit d’une branche non `main` ne déclenche pas ce job et qu’une PR ouverte/mise à jour n’a aucun statut Jenkins de ce pipeline avant fusion.
+- Vérifier qu’une branche autre que `main` ou `test/devops` est refusée par le Jenkinsfile et qu’une PR ouverte/mise à jour n’a aucun statut Jenkins de ce pipeline avant fusion.
 - Confirmer dans la console que les images portent `sha-<SHA>` et que le manifeste de provenance indique le même SHA; la CI ne fait aucun `kubectl apply` ni `terraform apply`.
 
 ### Trouver les journaux et résultats d'une exécution Jenkins

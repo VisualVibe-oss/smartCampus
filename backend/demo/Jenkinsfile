@@ -8,8 +8,8 @@
 // 'smartcampus-windows-local'
 // (jamais sur le controleur built-in). Cet agent dispose d'un acces privilegie au
 // daemon Docker et au kubeconfig docker-desktop : aucun build de PR/fork non
-// fiable ne doit y etre lance. Le job Jenkins est configure sur main uniquement;
-// les PR ne sont donc pas verifiees avant leur fusion.
+// fiable ne doit y etre lance. Seules les branches main et test/devops sont admises;
+// le handoff CD reste reserve a main et les PR ne sont pas executees.
 // ==============================================================================
 
 pipeline {
@@ -117,8 +117,18 @@ pipeline {
                     if (!env.GIT_REMOTE_URL && scmVars?.GIT_URL) {
                         env.GIT_REMOTE_URL = scmVars.GIT_URL.trim()
                     }
-                    if (!(env.GIT_BRANCH_REF in ['main', 'origin/main', 'refs/heads/main', 'refs/remotes/origin/main'])) {
-                        error("SECURITE : branche non autorisee '${env.GIT_BRANCH_REF}' (seule main est permise).")
+                    def allowedBranches = [
+                        'main',
+                        'origin/main',
+                        'refs/heads/main',
+                        'refs/remotes/origin/main',
+                        'test/devops',
+                        'origin/test/devops',
+                        'refs/heads/test/devops',
+                        'refs/remotes/origin/test/devops'
+                    ]
+                    if (!(env.GIT_BRANCH_REF in allowedBranches)) {
+                        error("SECURITE : branche non autorisee '${env.GIT_BRANCH_REF}' (branches permises : main, test/devops).")
                     }
 
                     if (!env.GIT_FULL_SHA || env.GIT_FULL_SHA.length() != 40) {
