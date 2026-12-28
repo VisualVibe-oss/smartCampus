@@ -664,27 +664,89 @@ export function AdminApiWorkspace(_props: AdminApiWorkspaceProps) {
     (userFilters.active !== "ALL" ? 1 : 0);
   const hasUserFiltersActive = activeUserFilterCount > 0;
 
-  const activeRoomFilterCount =
-    (roomFilters.active !== "ALL" ? 1 : 0) +
-    (roomFilters.name.trim() ? 1 : 0) +
-    (roomFilters.building.trim() ? 1 : 0);
-  const hasRoomFiltersActive = activeRoomFilterCount > 0;
+  const countRoomFilters = (f: AdminRoomSearchFilters) =>
+    (f.active !== "ALL" ? 1 : 0) + (f.name.trim() ? 1 : 0) + (f.building.trim() ? 1 : 0);
 
-  const activeAdvancedResFilterCount =
-    (resFilters.userId ? 1 : 0) +
-    (resFilters.status ? 1 : 0) +
-    (resFilters.fromDate || resFilters.fromTime ? 1 : 0) +
-    (resFilters.toDate || resFilters.toTime ? 1 : 0);
+  const countAdvancedResFilters = (f: AdminReservationSearchFilters) =>
+    (f.userId ? 1 : 0) +
+    (f.status ? 1 : 0) +
+    (f.fromDate || f.fromTime ? 1 : 0) +
+    (f.toDate || f.toTime ? 1 : 0);
 
-  const activeResFilterCount =
-    (resFilters.roomId ? 1 : 0) +
-    (resFilters.displayStatus ? 1 : 0) +
-    activeAdvancedResFilterCount;
-  const hasResFiltersActive = activeResFilterCount > 0;
+  const countResFilters = (f: AdminReservationSearchFilters) =>
+    (f.roomId ? 1 : 0) + (f.displayStatus ? 1 : 0) + countAdvancedResFilters(f);
 
-  const selectedRoomLabel = useMemo(() => {
-    if (!resFilters.roomId) {
-      return "Toutes les salles";
+  const activeRoomFilterCount = countRoomFilters(roomFilters);
+  const appliedRoomFilterCount = countRoomFilters(appliedRoomFilters);
+  const hasUnappliedRoomChanges =
+    roomFilters.active !== appliedRoomFilters.active ||
+    roomFilters.name.trim() !== appliedRoomFilters.name.trim() ||
+    roomFilters.building.trim() !== appliedRoomFilters.building.trim();
+  const hasRoomFiltersActive =
+    activeRoomFilterCount > 0 ||
+    appliedRoomFilterCount > 0 ||
+    Boolean(roomFilterErrors.name || roomFilterErrors.building);
+
+  const activeAdvancedResFilterCount = countAdvancedResFilters(resFilters);
+  const activeResFilterCount = countResFilters(resFilters);
+  const appliedResFilterCount = countResFilters(appliedResFilters);
+  const hasUnappliedResChanges =
+    resFilters.roomId !== appliedResFilters.roomId ||
+    resFilters.userId !== appliedResFilters.userId ||
+    resFilters.status !== appliedResFilters.status ||
+    resFilters.displayStatus !== appliedResFilters.displayStatus ||
+    resFilters.fromDate !== appliedResFilters.fromDate ||
+    resFilters.fromTime !== appliedResFilters.fromTime ||
+    resFilters.toDate !== appliedResFilters.toDate ||
+    resFilters.toTime !== appliedResFilters.toTime ||
+    resFilters.timezoneOffset !== appliedResFilters.timezoneOffset;
+  const hasResFiltersActive =
+    activeResFilterCount > 0 ||
+    appliedResFilterCount > 0 ||
+    hasAdminReservationFilterErrors(resFilterErrors);
+
+  const resolveRoomLabel = useCallback(
+    (roomId: string) => {
+      if (!roomId) {
+        return "Toutes les salles";
+      }
+      const found = allRooms.find((r) => r.id === roomId);
+      if (!found) {
+        return "Salle sélectionnée";
+      }
+      return `${found.code} · ${found.name} (${found.building})${found.active ? "" : " — désactivée"}`;
+    },
+    [allRooms]
+  );
+
+  const resolveHolderLabel = useCallback(
+    (userId: string) => {
+      if (!userId) {
+        return "Tous les titulaires";
+      }
+      const found = holderOptions.find((h) => h.id === userId);
+      return found?.label ?? "Titulaire sélectionné";
+    },
+    [holderOptions]
+  );
+
+  const selectedRoomLabel = useMemo(
+    () => resolveRoomLabel(resFilters.roomId),
+    [resolveRoomLabel, resFilters.roomId]
+  );
+
+  const selectedHolderLabel = useMemo(
+    () => resolveHolderLabel(resFilters.userId),
+    [resolveHolderLabel, resFilters.userId]
+  );
+
+  const buildRoomFilterPills = useCallback((f: AdminRoomSearchFilters) => {
+    const items: string[] = [];
+    if (f.name.trim()) {
+      items.push(`Nom : ${f.name.trim()}`);
+    }
+    if (f.building.trim()) {
+      items.push(`Bâtiment : ${f.building.trim()}`);
     }
     if (f.active === "ACTIVE") {
       items.push("Actives uniquement");
