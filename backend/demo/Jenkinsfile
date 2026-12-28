@@ -13,7 +13,7 @@
 // ==============================================================================
 
 pipeline {
-    agent { label 'smartcampus-windows-local' }
+    agent any
 
     options {
         skipDefaultCheckout(true)
