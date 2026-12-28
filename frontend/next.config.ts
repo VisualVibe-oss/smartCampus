@@ -32,6 +32,8 @@ function resolveInternalApiOrigin(): string | null {
 const internalApiOrigin = resolveInternalApiOrigin();
 
 const nextConfig: NextConfig = {
+  // Le serveur autonome est reserve a l'image Docker. npm start reste utilisable en local.
+  ...(process.env.SMARTCAMPUS_STANDALONE === "1" ? { output: "standalone" as const } : {}),
   distDir: process.env.NEXT_DIST_DIR || ".next",
   reactStrictMode: true,
   poweredByHeader: false,
