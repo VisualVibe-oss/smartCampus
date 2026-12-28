@@ -11,22 +11,69 @@ Le namespace `smartcampus-demo` doit déjà contenir les déploiements `postgres
 
 | Étape | Action |
 | --- | --- |
-| 1. Git | Jenkins récupère le code et affiche la branche et le SHA du commit. |
-| 2. Backend | Maven exécute les tests, y compris ceux du profil `postgres-it`, et Jenkins publie les résultats JUnit. |
-| 3. Frontend | npm installe les dépendances, puis lance la vérification des types, ESLint, les tests et la compilation Next.js. |
-| 4. Terraform | Jenkins vérifie le format et la validité de la configuration Kubernetes sans exécuter `apply`. |
-| 5. Docker | Jenkins construit les deux images locales avec le même tag `ci-<numéro du build>-<SHA complet>`. |
-| 6. Kubernetes | Sur `origin/main`, Jenkins met à jour le backend puis le frontend et attend que chaque déploiement soit prêt. |
-| 7. Vérification | Sur `origin/main`, Jenkins vérifie depuis le pod Next.js que `/login` répond 200 et que `/api/auth/me` répond 401 sans session. |
+| 1. Git | Jenkins récupère le SHA et vérifie Docker et le fichier Compose. |
+| 2. Backend | Maven lance les tests avec PostgreSQL et copie les bibliothèques Java pour SonarQube. |
+| 3. Frontend | npm vérifie les types et le style, lance Vitest et compile Next.js. Jenkins publie les résultats JUnit des deux applications. |
+| 4. SonarQube | Sur main, le scanner analyse Java et TypeScript, puis attend la décision du Quality Gate pendant cinq minutes au maximum. |
+| 5. Terraform | Le script CI vérifie le format et la validité de la configuration Kubernetes dans une copie isolée. |
+| 6. Docker | Les deux images locales reçoivent le tag `ci-<numéro du build>-<SHA complet>`. |
+| 7. Trivy | Trivy examine les dépendances des deux images locales avant publication. Un problème de gravité CRITICAL avec correctif disponible ou une erreur du scanner bloque la suite. |
+| 8. Docker Hub | Sur main, Jenkins publie les deux images dans le dépôt privé `smartcampus` avec des tags distincts et vérifie leur présence via l’API Docker Hub. |
+| 9. Terraform | Sur main, Jenkins vérifie puis applique automatiquement un plan enregistré pour le socle de test. |
+| 10. Kubernetes | Sur main, Jenkins déploie les images locales déjà analysées dans la démo et attend le démarrage de chaque application. |
+| 11. Vérification | Depuis le pod Next.js, Jenkins vérifie la disponibilité de Spring Boot et PostgreSQL (200 et UP), la connexion (page 200) et la protection de l’API (401 sans session). |
 
-Terraform gère le namespace `smartcampus-test` et sa demande de volume persistant `postgres-data`.
-Le déploiement de la démo cible `smartcampus-demo` et conserve son volume PostgreSQL.
+### Configuration sur Docker Desktop avant la première fusion
+
+Le job de démonstration utilise le Jenkinsfile à la racine. Réserver ce job et ses identifiants à la branche de confiance `*/main` et relire les modifications de la CI avant fusion. Sur ce poste de TP, seul le code de confiance peut tourner avec les droits Docker et Kubernetes de Jenkins. Les étapes de publication et de déploiement exigent `origin/main`.
+
+1. Depuis la racine du dépôt, démarrer le serveur local et télécharger les outils. Le serveur utilise la base embarquée de SonarQube et trois volumes Docker dédiés à la démonstration.
+
+   ```powershell
+   docker compose -f ci/demo/sonar.compose.yaml up -d
+   docker pull sonarsource/sonar-scanner-cli:12.5.0.4351_8.5.0
+   docker pull aquasec/trivy:0.77.0
+   (Invoke-RestMethod http://127.0.0.1:9000/api/system/status).status
+   ```
+
+2. Attendre `UP`. Ouvrir [SonarQube](http://127.0.0.1:9000), se connecter avec le compte initial `admin` et le mot de passe initial `admin`, puis changer le mot de passe. Créer manuellement un projet de clé `smartcampus` et de nom SmartCampus. Dans **My Account → Security**, générer un jeton d’analyse limité à ce projet. Le scanner communique avec le service `sonarqube` sur le réseau Docker `smartcampus-sonar`. Aucun webhook n’est requis. Les rapports JUnit donnent les résultats des tests. La couverture du code demande des rapports distincts, par exemple JaCoCo et LCOV, absents de cette configuration.
+3. Sur le compte personnel [Docker Hub](https://hub.docker.com/), créer un seul dépôt **privé** nommé `smartcampus` dans l’espace de ton Docker ID. Si le quota gratuit est déjà utilisé, vérifier le dépôt existant avant de poursuivre. Ne pas le rendre public. Créer un jeton personnel dédié avec les droits **Repo Read & Write**, une durée limitée et sans droit de suppression. Le nom d’utilisateur est le Docker ID personnel, sans adresse e-mail ni préfixe.
+4. Dans Jenkins, utiliser le magasin d’identifiants accessible au job de confiance. Ajouter les deux entrées ci-dessous avec le plugin Credentials Binding. Conserver les jetons uniquement dans Jenkins.
+
+   | ID | Type | Valeurs |
+   |---|---|---|
+   | `smartcampus-sonar-token` | Secret text | Jeton du projet SonarQube |
+   | `smartcampus-dockerhub` | Username with password | Docker ID et jeton personnel dans le champ Password |
+
+5. Sous le même compte Windows que l’agent Jenkins, vérifier le contexte, les ressources et l’état Terraform existant.
+
+   ```powershell
+   kubectl --context docker-desktop -n smartcampus-demo get deploy
+   kubectl --context docker-desktop -n smartcampus-test get pvc postgres-data
+   Test-Path "$env:USERPROFILE\.smartcampus-state\terraform\smartcampus-k8s\terraform.tfstate"
+   ```
+
+   Le dernier résultat doit être `True`. Le script ne crée pas de nouvel état. Si Jenkins fonctionne sous un autre compte, résoudre l’accès à l’état initial avant la fusion. Ne jamais déposer l’état ou le kubeconfig dans Git.
+
+### Périmètre du déploiement automatique
+
+- [Trivy](../../ci/demo/scan-images.ps1) utilise une archive temporaire par image et un cache Docker. Le premier lancement télécharge la base du scanner. Le conteneur n’a pas accès au socket Docker. Le seuil choisi laisse passer les alertes sans correctif et les niveaux inférieurs à CRITICAL.
+- [Docker Hub](../../ci/demo/publish-private.ps1) vérifie le propriétaire, le nom et la visibilité privée via l’API Hub avant chaque envoi. Les deux destinations sont `<docker-id>/smartcampus:backend-ci-<build>-<SHA>` et `<docker-id>/smartcampus:frontend-ci-<build>-<SHA>`. Les envois sont successifs. Si le second échoue, la première image peut déjà être publiée et le déploiement s’arrête. Les tags locaux et distants partagent le même identifiant de build. Docker Desktop continue à déployer les images locales, sans secret de lecture du registre dans Kubernetes.
+- [Terraform](../../ci/demo/apply-test.ps1) lit le fichier d’état privé existant. Il accepte un plan vide ou une mise à jour sur place du namespace `smartcampus-test`. Toute modification du PVC `postgres-data`, création, suppression, substitution ou ressource supplémentaire bloque le déploiement. Jenkins extrait le module du commit testé, applique uniquement le plan vérifié et supprime le fichier de plan temporaire. Avant et après l’application, le job vérifie les UID du namespace et du PVC, le nom du volume et le statut Bound. Le message `0 added, 0 changed, 0 destroyed` est normal si l’infrastructure est déjà conforme.
+- Dans `smartcampus-demo`, seuls les déploiements backend et frontend changent d’image. Le volume de la démo reste indépendant de Terraform. Un échec après le déploiement n’effectue pas de retour arrière automatique.
+
+### Diagnostic rapide
+
+- Si SonarQube ne démarre pas, lire `docker compose -f ci/demo/sonar.compose.yaml logs --tail 80 sonarqube`. En cas d’erreur Elasticsearch sur les limites du noyau, consulter les [prérequis Linux](https://docs.sonarsource.com/sonarqube-community-build/server-installation/pre-installation/linux) de la VM Docker Desktop. Si le Quality Gate échoue, ouvrir le projet et examiner les conditions en échec.
+- Si le contrôle Docker Hub échoue, vérifier le nom du dépôt `smartcampus`, le Docker ID, les droits du jeton et la visibilité privée. Le code n’autorise aucun repli vers un dépôt public.
+- Si le plan est refusé, examiner localement les écarts dans [l’environnement Terraform](../../infra/terraform/environments/smartcampus-k8s/README.md) avant toute intervention. Ne pas forcer un apply.
+- Pour mettre en pause uniquement SonarQube, utiliser `docker compose -f ci/demo/sonar.compose.yaml stop`. Le redémarrer avant le build suivant avec `docker compose -f ci/demo/sonar.compose.yaml start`.
 
 ### Vérifier le déclenchement automatique
 
 1. Fusionner une pull request dans `main` et laisser Jenkins démarrer le build sans intervention.
 2. Dans la console, vérifier que la cause est `Started by an SCM change` et que le SHA correspond à la nouvelle révision de `main`.
-3. Après le succès des sept étapes, comparer le tag des deux images au numéro du build et au SHA.
+3. Après le succès des onze étapes, comparer le tag des deux images au numéro du build et au SHA.
 
 ```powershell
 kubectl --context docker-desktop -n smartcampus-demo get deployment smartcampus smartcampus-frontend -o 'custom-columns=NAME:.metadata.name,READY:.status.readyReplicas,IMAGE:.spec.template.spec.containers[0].image'

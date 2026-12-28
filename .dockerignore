@@ -74,3 +74,13 @@ k8s/.env.*
 **/*_override.tf.json
 **/.terraformrc
 **/terraform.rc
+
+# Utiliser les dependances et les fichiers generes dans le builder Linux.
+frontend/node_modules
+frontend/.next
+frontend/.next-*
+frontend/coverage
+frontend/playwright-report
+frontend/test-results
+frontend/*.tsbuildinfo
+frontend/.env*

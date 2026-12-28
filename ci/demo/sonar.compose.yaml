@@ -1,0 +1,19 @@
+name: smartcampus-tools
+services:
+  sonarqube:
+    image: sonarqube:26.12.0.136340-community
+    ports:
+      - "127.0.0.1:9000:9000"
+    restart: unless-stopped
+    volumes:
+      - sonar_data:/opt/sonarqube/data
+      - sonar_extensions:/opt/sonarqube/extensions
+      - sonar_logs:/opt/sonarqube/logs
+    networks: [analysis]
+networks:
+  analysis:
+    name: smartcampus-sonar
+volumes:
+  sonar_data:
+  sonar_extensions:
+  sonar_logs:
