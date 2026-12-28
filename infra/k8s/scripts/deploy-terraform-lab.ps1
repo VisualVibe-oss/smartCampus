@@ -6,16 +6,17 @@
       - Terraform gere le Namespace (smartcampus-test) et le PersistentVolumeClaim (postgres-data).
       - Ce script lit les outputs Terraform (ou utilise les parametres fournis en mode -RenderOnly),
         compose l'overlay Kustomize (infra/k8s/terraform-lab) sans recréer le PVC,
-        injecte une reference d'image Docker reelle (refuse sha-replace-me et latest),
-        verifie les invariants de securite et de deploiement (3 replicas, sondes, ressources, securityContext),
+        injecte les references immuables des images backend et frontend,
+        verifie les invariants de securite et de deploiement (images, replicas, sondes, ressources, securityContext),
         genere un Secret Kubernetes postgres isole s'il n'existe pas (sans jamais l'afficher),
-        puis deploie PostgreSQL puis Spring Boot avec attentes bornees sur le contexte docker-desktop uniquement.
+        puis deploie PostgreSQL, Spring Boot et Next.js avec attentes bornees sur docker-desktop.
 #>
 param(
     [Parameter(Mandatory = $true)]
     [ValidateNotNullOrEmpty()]
     [string]$ImageRef,
 
+    [string]$FrontendImageRef = "",
     [string]$WorkspaceRoot = "",
     [string]$TerraformDir = "",
     [string]$Namespace = "",
@@ -25,7 +26,8 @@ param(
     [switch]$AllowInitialSecretCreation,
     [string]$OutputYamlPath = "",
     [int]$PostgresRolloutTimeoutSeconds = 180,
-    [int]$BackendRolloutTimeoutSeconds = 240
+    [int]$BackendRolloutTimeoutSeconds = 240,
+    [int]$FrontendRolloutTimeoutSeconds = 240
 )
 
 $ErrorActionPreference = 'Stop'
@@ -187,6 +189,19 @@ if ($imageTag -eq 'sha-replace-me' -or $imageTag -eq 'latest') {
     throw "SECURITE : Tag d'image interdit ('$imageTag')."
 }
 
+if ([string]::IsNullOrWhiteSpace($FrontendImageRef)) {
+    $FrontendImageRef = "smartcampus-frontend:$imageTag"
+}
+$trimmedFrontendImage = $FrontendImageRef.Trim()
+if ($trimmedFrontendImage -match 'sha-replace-me' -or $trimmedFrontendImage -match ':latest$' -or $trimmedFrontendImage -notmatch '^([a-z0-9._/-]+):([A-Za-z0-9._-]+)$') {
+    throw "SECURITE : Reference d'image frontend invalide ou interdite ('$FrontendImageRef'). Utiliser un tag immuable (ex. smartcampus-frontend:sha-<git-sha>) et jamais sha-replace-me ni latest."
+}
+$frontendImageRepo = $Matches[1]
+$frontendImageTag  = $Matches[2]
+if ($frontendImageTag -eq 'sha-replace-me' -or $frontendImageTag -eq 'latest') {
+    throw "SECURITE : Tag d'image frontend interdit ('$frontendImageTag')."
+}
+
 # 3. Lire les outputs Terraform si non surcharges explicitement
 if ([string]::IsNullOrWhiteSpace($Namespace) -or [string]::IsNullOrWhiteSpace($PostgresPvcName) -or [string]::IsNullOrWhiteSpace($KubernetesContext)) {
     $tfExe = Resolve-TerraformBinary
@@ -213,6 +228,7 @@ Write-Output "Contexte K8s  : $KubernetesContext (explicit --context, contexte g
 Write-Output "Namespace     : $Namespace"
 Write-Output "PVC Terraform : $PostgresPvcName"
 Write-Output "Image Backend : $trimmedImage"
+Write-Output "Image Frontend: $trimmedFrontendImage"
 
 # 5. Composer un overlay ephemere frere de terraform-lab pour eviter tout cycle Kustomize
 $tempOverlayDir = Join-Path (Split-Path -Parent $overlayDir) (".tmp-render-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
@@ -244,6 +260,9 @@ images:
   - name: smartcampus-backend
     newName: $imageRepo
     newTag: $imageTag
+  - name: smartcampus-frontend
+    newName: $frontendImageRepo
+    newTag: $frontendImageTag
 $pvcPatchBlock
 "@
     Set-Content -Path (Join-Path $tempOverlayDir "kustomization.yaml") -Value $ephemeralKustomization -Encoding UTF8
@@ -260,8 +279,13 @@ $checks = @(
     @{ Name = "Absence totale de sha-replace-me";  Ok = ($renderedYaml -notmatch 'sha-replace-me') },
     @{ Name = "Namespace cible applique";          Ok = ($renderedYaml -match "(?m)^\s+namespace:\s*$([Regex]::Escape($Namespace))\s*$") },
     @{ Name = "Reutilisation du PVC Terraform";    Ok = ($renderedYaml -match "(?m)^\s+claimName:\s*$([Regex]::Escape($PostgresPvcName))\s*$") },
-    @{ Name = "Image Docker reelle injectee";      Ok = ($renderedYaml -match "(?m)^\s+image:\s*$([Regex]::Escape($trimmedImage))\s*$") },
-    @{ Name = "3 replicas Spring Boot preserves";  Ok = ($renderedYaml -match '(?m)^\s+replicas:\s*3\s*$') },
+    @{ Name = "Image Docker backend reelle injectee";  Ok = ($renderedYaml -match "(?m)^\s+image:\s*$([Regex]::Escape($trimmedImage))\s*$") },
+    @{ Name = "Image Docker frontend reelle injectee"; Ok = ($renderedYaml -match "(?m)^\s+image:\s*$([Regex]::Escape($trimmedFrontendImage))\s*$") },
+    @{ Name = "Deployment frontend present";          Ok = ($renderedYaml -match '(?m)^kind:\s*Deployment\s*$' -and $renderedYaml -match '(?m)^\s+name:\s*smartcampus-frontend\s*$') },
+    @{ Name = "Service frontend present";             Ok = ($renderedYaml -match '(?m)^kind:\s*Service\s*$' -and $renderedYaml -match '(?m)^\s+name:\s*smartcampus-frontend\s*$') },
+    @{ Name = "3 replicas Spring Boot preserves";     Ok = ($renderedYaml -match '(?m)^\s+replicas:\s*3\s*$') },
+    @{ Name = "Sonde frontend presente";              Ok = ($renderedYaml -match '/login') },
+
     @{ Name = "Probe readiness Actuator preservee";Ok = ($renderedYaml -match '/actuator/health/readiness') },
     @{ Name = "Probe liveness Actuator preservee"; Ok = ($renderedYaml -match '/actuator/health/liveness') },
     @{ Name = "SecurityContext non-root preserve"; Ok = ($renderedYaml -match 'runAsNonRoot:\s*true' -and $renderedYaml -match 'readOnlyRootFilesystem:\s*true') },
@@ -287,8 +311,10 @@ if ($RenderOnly) {
 
 # 7. Verifier la presence de l'image Docker localement
 Write-Output "=== Verification de l'image Docker et des ressources Terraform sur le cluster ==="
-$imgId = Invoke-NativeOutputChecked -FilePath "docker" -Arguments @("image", "inspect", "--format", "{{.Id}}", $trimmedImage) -Description "docker image inspect"
-Write-Output "[PASS] Image locale trouvee : $trimmedImage ($imgId)"
+$imgId = Invoke-NativeOutputChecked -FilePath "docker" -Arguments @("image", "inspect", "--format", "{{.Id}}", $trimmedImage) -Description "docker image inspect backend"
+Write-Output "[PASS] Image backend locale trouvee : $trimmedImage ($imgId)"
+$frontendImgId = Invoke-NativeOutputChecked -FilePath "docker" -Arguments @("image", "inspect", "--format", "{{.Id}}", $trimmedFrontendImage) -Description "docker image inspect frontend"
+Write-Output "[PASS] Image frontend locale trouvee : $trimmedFrontendImage ($frontendImgId)"
 
 # 8. Verifier que le namespace et le PVC Terraform existent et que le PVC est Bound
 $nsPhase = Invoke-NativeOutputChecked -FilePath "kubectl" -Arguments @("--context", $KubernetesContext, "get", "namespace", $Namespace, "-o", "jsonpath={.status.phase}") -Description "kubectl get namespace"
@@ -400,14 +426,17 @@ if ($secretCheck.ExitCode -eq 0) {
     }
 }
 
-# 10. Appliquer les manifestes en ordre maitrise : ConfigMap + PostgreSQL d'abord, puis Backend Spring Boot
+# 10. Appliquer dans l'ordre : socle PostgreSQL, backend, puis frontend
 Write-Output "=== Deploiement ordonne dans '$Namespace' ==="
 $docs = $renderedYaml -split '(?m)^---\s*$' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
 $stage1Docs = @()
 $stage2Docs = @()
+$stage3Docs = @()
 foreach ($doc in $docs) {
     if ($doc -match '(?m)^kind:\s*ConfigMap\s*$' -or $doc -match '(?m)^\s+name:\s*postgres\s*$') {
         $stage1Docs += $doc.Trim()
+    } elseif ($doc -match '(?m)^\s+name:\s*smartcampus-frontend\s*$') {
+        $stage3Docs += $doc.Trim()
     } else {
         $stage2Docs += $doc.Trim()
     }
@@ -415,6 +444,7 @@ foreach ($doc in $docs) {
 
 $stage1Yaml = $stage1Docs -join "`n---`n"
 $stage2Yaml = $stage2Docs -join "`n---`n"
+$stage3Yaml = $stage3Docs -join "`n---`n"
 
 $stage1Yaml | & kubectl --context $KubernetesContext apply -f -
 if ($LASTEXITCODE -ne 0) { throw "Echec kubectl apply (ConfigMap + PostgreSQL)" }
@@ -432,5 +462,13 @@ Invoke-NativeOutputChecked -FilePath "kubectl" -Arguments @(
     "rollout", "status", "deployment/smartcampus", "--timeout=${BackendRolloutTimeoutSeconds}s"
 ) -Description "rollout deployment/smartcampus" | Write-Output
 
-Write-Output "=== Deploiement SmartCampus termine avec succes dans '$Namespace' ==="
+$stage3Yaml | & kubectl --context $KubernetesContext apply -f -
+if ($LASTEXITCODE -ne 0) { throw "Echec kubectl apply (Frontend SmartCampus)" }
+
+Invoke-NativeOutputChecked -FilePath "kubectl" -Arguments @(
+    "--context", $KubernetesContext, "-n", $Namespace,
+    "rollout", "status", "deployment/smartcampus-frontend", "--timeout=${FrontendRolloutTimeoutSeconds}s"
+) -Description "rollout deployment/smartcampus-frontend" | Write-Output
+
+Write-Output "=== Deploiement SmartCampus (backend + frontend) termine avec succes dans '$Namespace' ==="
 exit 0
