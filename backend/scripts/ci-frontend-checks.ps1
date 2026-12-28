@@ -42,11 +42,15 @@ if ($parsed.Scheme -notin @('http', 'https') -or $parsed.AbsolutePath -ne '/' -o
     throw "SECURITE : SMARTCAMPUS_API_INTERNAL_URL doit etre une origine http(s) sans chemin (recu: '$InternalApiOrigin')."
 }
 
-$lock = Get-Content -LiteralPath $lockFile -Raw | ConvertFrom-Json -AsHashTable
-$lockfileVersion = [string]$lock['lockfileVersion']
-if ([string]::IsNullOrWhiteSpace($lockfileVersion)) {
-    throw "frontend/package-lock.json invalide : lockfileVersion absent."
+# Windows PowerShell 5.1 echoue sur ce package-lock avec ConvertFrom-Json.
+# On lit le champ de version racine; npm ci valide ensuite le JSON complet.
+$lockText = Get-Content -LiteralPath $lockFile -Raw
+$lockText = $lockText.TrimStart([char]0xFEFF)
+$lockVersionMatch = [regex]::Match($lockText, '(?m)^\s*"lockfileVersion"\s*:\s*(\d+)\s*,?\s*$')
+if (-not $lockVersionMatch.Success) {
+    throw "frontend/package-lock.json invalide : lockfileVersion absent ou illisible."
 }
+$lockfileVersion = $lockVersionMatch.Groups[1].Value
 
 if ([string]::IsNullOrWhiteSpace($JunitFile)) {
     $JunitFile = Join-Path $frontendDir "test-results\junit.xml"

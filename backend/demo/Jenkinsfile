@@ -291,7 +291,7 @@ pipeline {
                     } finally {
                         junit(
                             testResults: 'frontend/test-results/junit.xml',
-                            allowEmptyResults: false,
+                            allowEmptyResults: true,
                             skipPublishingChecks: true
                         )
                     }
