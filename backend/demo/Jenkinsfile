@@ -79,18 +79,14 @@ pipeline {
                         error("SECURITE : seul le job SmartCampus-CI associe a main est autorise.")
                     }
 
-                    // Nettoyer les bilans d'un build precedent avant de generer ceux de cette execution
-                    if (isUnix()) {
-                        sh "rm -rf \"${env.CI_ARTIFACTS_DIR}\" && mkdir -p \"${env.CI_ARTIFACTS_DIR}\""
-                    } else {
-                        pwsh """
-                            \$ErrorActionPreference = 'Stop'
-                            if (Test-Path -LiteralPath '${env.CI_ARTIFACTS_DIR}') {
-                                Remove-Item -LiteralPath '${env.CI_ARTIFACTS_DIR}' -Recurse -Force
-                            }
-                            New-Item -ItemType Directory -Path '${env.CI_ARTIFACTS_DIR}' -Force | Out-Null
-                        """
-                    }
+                    // Reinitialiser le dossier des rapports pour cette execution.
+                    powershell """
+                        \$ErrorActionPreference = 'Stop'
+                        if (Test-Path -LiteralPath '${env.CI_ARTIFACTS_DIR}') {
+                            Remove-Item -LiteralPath '${env.CI_ARTIFACTS_DIR}' -Recurse -Force
+                        }
+                        New-Item -ItemType Directory -Path '${env.CI_ARTIFACTS_DIR}' -Force | Out-Null
+                    """
 
                     // Checkout unique a la racine du depot (corrige le double checkout SCM)
                     def scmVars = checkout scm
@@ -113,17 +109,10 @@ pipeline {
                         }
                     }
 
-                    if (isUnix()) {
-                        env.GIT_FULL_SHA   = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
-                        env.GIT_SHORT_SHA  = sh(script: 'git rev-parse --short=7 HEAD', returnStdout: true).trim()
-                        env.GIT_REMOTE_URL = sh(script: 'git config --get remote.origin.url || true', returnStdout: true).trim()
-                        env.BUILD_DATE_UTC = sh(script: 'date -u +%Y-%m-%dT%H:%M:%SZ', returnStdout: true).trim()
-                    } else {
-                        env.GIT_FULL_SHA   = pwsh(script: '$ErrorActionPreference="Stop"; (git rev-parse HEAD).Trim()', returnStdout: true).trim()
-                        env.GIT_SHORT_SHA  = pwsh(script: '$ErrorActionPreference="Stop"; (git rev-parse --short=7 HEAD).Trim()', returnStdout: true).trim()
-                        env.GIT_REMOTE_URL = pwsh(script: '$ErrorActionPreference="Continue"; $u = (git config --get remote.origin.url); if ($u) { $u.Trim() } else { "" }', returnStdout: true).trim()
-                        env.BUILD_DATE_UTC = pwsh(script: '(Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")', returnStdout: true).trim()
-                    }
+                    env.GIT_FULL_SHA   = powershell(script: '$ErrorActionPreference="Stop"; (git rev-parse HEAD).Trim()', returnStdout: true).trim()
+                    env.GIT_SHORT_SHA  = powershell(script: '$ErrorActionPreference="Stop"; (git rev-parse --short=7 HEAD).Trim()', returnStdout: true).trim()
+                    env.GIT_REMOTE_URL = powershell(script: '$ErrorActionPreference="Continue"; $u = (git config --get remote.origin.url); if ($u) { $u.Trim() } else { "" }', returnStdout: true).trim()
+                    env.BUILD_DATE_UTC = powershell(script: '(Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")', returnStdout: true).trim()
                     env.GIT_BRANCH_REF = (scmVars?.GIT_BRANCH ?: env.GIT_BRANCH ?: env.BRANCH_NAME ?: 'unknown').trim()
                     if (!env.GIT_REMOTE_URL && scmVars?.GIT_URL) {
                         env.GIT_REMOTE_URL = scmVars.GIT_URL.trim()
@@ -152,10 +141,8 @@ pipeline {
                     env.SMARTCAMPUS_FRONTEND_IMAGE_REF = "${env.SMARTCAMPUS_FRONTEND_IMAGE_NAME}:${env.SMARTCAMPUS_FRONTEND_IMAGE_TAG}"
                     env.COMPOSE_PROJECT_NAME          = "smartcampus-ci-${jobSlug}-b${env.BUILD_NUMBER}-${env.GIT_SHORT_SHA}".toLowerCase()
 
-                    def tmpBase = env.WORKSPACE_TMP ?: (isUnix() ? '/tmp' : env.TEMP)
-                    env.COMPOSE_ENV_FILE = isUnix()
-                        ? "${tmpBase}/${env.COMPOSE_PROJECT_NAME}.env"
-                        : "${tmpBase}\\${env.COMPOSE_PROJECT_NAME}.env"
+                    def tmpBase = env.WORKSPACE_TMP ?: env.TEMP
+                    env.COMPOSE_ENV_FILE = "${tmpBase}\\${env.COMPOSE_PROJECT_NAME}.env"
 
                     echo "=== Revision retenue ==="
                     echo "Job           : ${env.JOB_NAME} (#${env.BUILD_NUMBER})"
@@ -176,16 +163,6 @@ pipeline {
             }
             steps {
                 script {
-                    // Sur Linux, pwsh doit etre executable; le script de prerequis impose ensuite PowerShell 7+.
-                    if (isUnix()) {
-                        sh '''
-                            if ! command -v pwsh >/dev/null 2>&1; then
-                                echo "ERREUR : pwsh (PowerShell 7+) est requis sur les agents Linux pour executer les scripts CI communs backend/scripts/ci-*.ps1." >&2
-                                exit 1
-                            fi
-                        '''
-                    }
-
                     runPsScript(
                         'backend/scripts/ci-check-prereqs.ps1',
                         "-WorkspaceRoot \"${env.WORKSPACE}\" -OutputJson \"${env.CI_ARTIFACTS_DIR}/prereqs-summary.json\""
@@ -220,27 +197,20 @@ pipeline {
                     }
 
                     try {
-                        if (isUnix()) {
-                            def mavenArgsSh = failureDrill
-                                ? '-B clean verify -Pci-failure-drill -Dsmartcampus.ci.injectFailure=true'
-                                : '-B clean verify -Ppostgres-it'
-                            sh "cd backend/demo && chmod +x ./mvnw && ./mvnw ${mavenArgsSh}"
-                        } else {
-                            def psArrayLiteral = failureDrill
-                                ? '@("-B", "clean", "verify", "-Pci-failure-drill", "-Dsmartcampus.ci.injectFailure=true")'
-                                : '@("-B", "clean", "verify", "-Ppostgres-it")'
-                            pwsh """
-                                \$ErrorActionPreference = 'Continue'
-                                Set-Location -LiteralPath (Join-Path \$env:WORKSPACE 'backend\\demo')
-                                \$mvnArgs = ${psArrayLiteral}
-                                & .\\mvnw.cmd @mvnArgs
-                                \$code = \$LASTEXITCODE
-                                if (\$code -ne 0) {
-                                    Write-Output "Maven a echoue avec le code de sortie : \$code"
-                                    exit \$code
-                                }
-                            """
-                        }
+                        def psArrayLiteral = failureDrill
+                            ? '@("-B", "clean", "verify", "-Pci-failure-drill", "-Dsmartcampus.ci.injectFailure=true")'
+                            : '@("-B", "clean", "verify", "-Ppostgres-it")'
+                        powershell """
+                            \$ErrorActionPreference = 'Continue'
+                            Set-Location -LiteralPath (Join-Path \$env:WORKSPACE 'backend\\demo')
+                            \$mvnArgs = ${psArrayLiteral}
+                            & .\\mvnw.cmd @mvnArgs
+                            \$code = \$LASTEXITCODE
+                            if (\$code -ne 0) {
+                                Write-Output "Maven a echoue avec le code de sortie : \$code"
+                                exit \$code
+                            }
+                        """
                     } finally {
                         // Publie systematiquement les rapports JUnit XML, y compris en cas d'echec
                         junit(
@@ -538,16 +508,10 @@ def writeCiSummary(String finalResult, String cleanupStatus, boolean cleanupAnom
 }
 
 def runPsScript(String psScript, String psArgs) {
-    if (isUnix()) {
-        sh """
-            pwsh -NoProfile -NonInteractive -File "${psScript}" ${psArgs}
-        """
-    } else {
-        def winScript = psScript.replace('/', '\\')
-        pwsh """
-            \$ErrorActionPreference = 'Stop'
-            & ".\\${winScript}" ${psArgs}
-            if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
-        """
-    }
+    def winScript = psScript.replace('/', '\\')
+    powershell """
+        \$ErrorActionPreference = 'Stop'
+        & ".\\${winScript}" ${psArgs}
+        if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
+    """
 }

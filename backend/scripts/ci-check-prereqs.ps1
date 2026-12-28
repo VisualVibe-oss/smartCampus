@@ -68,9 +68,14 @@ $whoami = Invoke-NativeCapture -FilePath "whoami" -Arguments @()
 $osName = if ($IsLinux) { "Linux" } elseif ($IsMacOS) { "macOS" } else { "Windows" }
 Add-CheckResult -Key "agent_identity" -Ok ($whoami.ExitCode -eq 0) -Detail "OS=$osName user=$($whoami.FirstLine)" -Required $true
 
-# PowerShell
-$pwshOk = $PSVersionTable.PSVersion.Major -ge 7
-Add-CheckResult -Key "powershell_7" -Ok $pwshOk -Detail "Version=$($PSVersionTable.PSVersion.ToString()) Edition=$($PSVersionTable.PSEdition)" -Required $true
+# Runtime PowerShell : Windows PowerShell 5.1 suffit sur l'agent Windows CI.
+# Sur Linux/macOS, les scripts communs exigent toujours PowerShell 7+.
+$isWindowsAgent = -not ($IsLinux -or $IsMacOS)
+$requiredPowerShellVersion = if ($isWindowsAgent) { [version]'5.1' } else { [version]'7.0' }
+$powerShellOk = $PSVersionTable.PSVersion -ge $requiredPowerShellVersion
+Add-CheckResult -Key "powershell_runtime" -Ok $powerShellOk `
+    -Detail "Requis>=$requiredPowerShellVersion, trouve=$($PSVersionTable.PSVersion.ToString()) Edition=$($PSVersionTable.PSEdition)" `
+    -Required $true
 
 # Git
 $gitRes = Invoke-NativeCapture -FilePath "git" -Arguments @("--version")
