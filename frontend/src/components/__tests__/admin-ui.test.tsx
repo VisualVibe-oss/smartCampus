@@ -74,6 +74,9 @@ beforeEach(() => {
 });
 
 describe("Administration réelle /admin — Salles, Réservations, Équipements (UI-05)", () => {
+  // Les parcours multi-étapes simulent chaque frappe et plusieurs mutations sous jsdom.
+  const workflowTimeoutMs = 15_000;
+
   it("gère le cycle de vie des salles (filtres, réponses tardives ignorées, création, PATCH minimal sans is_active, désactivation/réactivation)", async () => {
     const user = userEvent.setup();
     const slowFilterDeferred = createDeferred<Response>();
@@ -276,7 +279,7 @@ describe("Administration réelle /admin — Salles, Réservations, Équipements 
     await waitFor(() => {
       expect(screen.queryByTestId("admin-room-row-SCI-101")).not.toBeInTheDocument();
     });
-  });
+  }, workflowTimeoutMs);
 
   it("supprime une salle depuis l'espace administrateur et actualise la liste", async () => {
     const user = userEvent.setup();
@@ -351,9 +354,10 @@ describe("Administration réelle /admin — Salles, Réservations, Équipements 
     );
   });
 
-  it("gère les réservations admin (filtres [from, to), révocation préservant le titulaire, motif <= 1000) et les équipements (création, doublon 409, renommage, conflit suppression 409)", async () => {
+  async function renderReservationAndEquipmentAdmin() {
     const user = userEvent.setup();
     const sentRevokeBodies: Record<string, unknown>[] = [];
+    const requestedReservationUrls: string[] = [];
     let currentEquipments: EquipmentSummary[] = [{ id: EQ_PROJ, name: "Projecteur" }];
     let currentReservations: AdminReservationResponse[] = [
       {
@@ -406,6 +410,7 @@ describe("Administration réelle /admin — Salles, Réservations, Équipements 
         return jsonResponse([ADMIN_USER, STUDENT_USER]);
       }
       if (url.startsWith("/api/admin/reservations") && method === "GET") {
+        requestedReservationUrls.push(url);
         return jsonResponse(currentReservations);
       }
       if (url === `/api/admin/reservations/${RES_ACTIVE_ID}/revoke` && method === "PATCH") {
@@ -488,17 +493,11 @@ describe("Administration réelle /admin — Salles, Réservations, Équipements 
 
     await screen.findByTestId("admin-tab-reservations");
 
-    // Onglet Réservations : filtres avancés Période + validation intervalle invalide [from, to) + status vs displayStatus
-    const requestedReservationUrls: string[] = [];
-    const origImpl = fetchMock.getMockImplementation()!;
-    fetchMock.mockImplementation(async (input, init) => {
-      const url = String(input);
-      if (url.startsWith("/api/admin/reservations") && (init?.method ?? "GET") === "GET") {
-        requestedReservationUrls.push(url);
-      }
-      return origImpl(input, init);
-    });
+    return { user, sentRevokeBodies, requestedReservationUrls };
+  }
 
+  it("filtre les réservations et révoque en conservant le titulaire et le motif", async () => {
+    const { user, sentRevokeBodies, requestedReservationUrls } = await renderReservationAndEquipmentAdmin();
     await user.click(screen.getByTestId("admin-tab-reservations"));
     await screen.findByTestId(`admin-res-row-${RES_ACTIVE_ID}`);
 
@@ -548,8 +547,10 @@ describe("Administration réelle /admin — Salles, Réservations, Équipements 
       );
     });
     expect(sentRevokeBodies[0]).toEqual({ reason: "Maintenance sécurité" });
+  }, workflowTimeoutMs);
 
-    // Onglet Équipements : doublon 409, création, renommage, conflit suppression 409, suppression 204
+  it("crée, renomme et supprime un équipement et gère les conflits 409", async () => {
+    const { user } = await renderReservationAndEquipmentAdmin();
     await user.click(screen.getByTestId("admin-tab-equipments"));
     await screen.findByTestId(`admin-eq-row-${EQ_PROJ}`);
 
@@ -604,7 +605,7 @@ describe("Administration réelle /admin — Salles, Réservations, Équipements 
     await waitFor(() => {
       expect(screen.queryByTestId(`admin-eq-row-${EQ_HDMI}`)).not.toBeInTheDocument();
     });
-  });
+  }, workflowTimeoutMs);
 
   it("purge les données admin lors du changement de compte vers STUDENT (refus 403)", async () => {
     const user = userEvent.setup();
